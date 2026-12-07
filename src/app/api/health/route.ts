@@ -8,7 +8,7 @@ export async function GET() {
     {
       ok: true,
       service: 'collab-tool-technical-poc',
-      stage: 'C',
+      stage: 'D',
       envConfigured: getEnvStatus(),
       timestamp: new Date().toISOString(),
     },
