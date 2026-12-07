@@ -65,12 +65,17 @@ export async function POST(request: NextRequest) {
     { status: 200, headers: { 'Cache-Control': 'no-store' } }
   );
 
+  const isHttps =
+    process.env.VERCEL === '1' ||
+    request.headers.get('x-forwarded-proto') === 'https' ||
+    request.nextUrl.protocol === 'https:';
+
   response.cookies.set({
     name: MEMBER_SESSION_COOKIE_NAME,
     value: rawSessionToken,
     httpOnly: true,
     sameSite: 'lax',
-    secure: process.env.NODE_ENV === 'production',
+    secure: isHttps,
     path: '/',
     expires: new Date(data.expires_at),
   });

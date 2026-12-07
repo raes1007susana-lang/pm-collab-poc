@@ -4,7 +4,6 @@ export function getEnvStatus() {
     supabaseAnonKey: Boolean(process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim()),
     supabaseServiceRoleKey: Boolean(process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()),
     appBaseUrl: Boolean(process.env.APP_BASE_URL?.trim()),
-    stageBTestEntry: Boolean(process.env.POC_STAGE_B_TEST_SECRET?.trim()),
   };
 }
 
