@@ -26,9 +26,9 @@ export async function POST(
     );
   }
 
-  let body: { displayName?: unknown };
+  let body: { displayName?: unknown; specialty?: unknown };
   try {
-    body = (await request.json()) as { displayName?: unknown };
+    body = (await request.json()) as typeof body;
   } catch {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
   }
@@ -42,6 +42,9 @@ export async function POST(
     );
   }
 
+  const specialty =
+    typeof body.specialty === 'string' ? body.specialty.trim().slice(0, 60) : '';
+
   const admin = createSupabaseAdminClient();
   const { data: member, error } = await admin
     .from('members')
@@ -49,9 +52,10 @@ export async function POST(
       project_id: projectId,
       display_name: displayName,
       role: 'member',
+      specialty,
       user_id: null,
     })
-    .select('id, project_id, display_name, role, created_at')
+    .select('id, project_id, display_name, role, specialty, created_at')
     .single();
 
   if (error || !member) {

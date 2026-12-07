@@ -1,123 +1,59 @@
 'use client';
 
 import Link from 'next/link';
-import { useParams } from 'next/navigation';
+import { useParams, useRouter } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { GanttChart } from '@/components/GanttChart';
+import {
+  IconLeft,
+  IconRight,
+  IconTick,
+  IconX,
+} from '@/components/Icons';
+import {
+  addDays,
+  avatarColorFor,
+  diffDays,
+  formatMD,
+  formatMDW,
+  formatYMDW,
+  mondayOf,
+  todayIso,
+} from '@/lib/dates';
+import type {
+  InvitationRecord,
+  MemberRecord,
+  PlanMilestone,
+  ProgressStatus,
+  ProjectSnapshot,
+  SubtaskRecord,
+  TaskRecord,
+} from '@/lib/types';
 
-type ProgressStatus = 'todo' | 'in_progress' | 'blocked' | 'done';
-
-const PROGRESS_LABELS: Record<ProgressStatus, { label: string; badgeClass: string }> = {
-  todo: { label: '待開始', badgeClass: 'neutral' },
-  in_progress: { label: '進行中', badgeClass: 'info' },
-  blocked: { label: '卡關中', badgeClass: 'warn' },
-  done: { label: '已完成', badgeClass: 'ok' },
+const STATUS_LABELS: Record<ProgressStatus, string> = {
+  todo: '待開始',
+  in_progress: '進行中',
+  blocked: '卡關中',
+  done: '已完成',
 };
-
-interface ActorInfo {
-  role: 'pm' | 'member';
-  displayName: string;
-  email?: string;
-  memberId?: string;
-  projectId: string;
-  expiresAt?: string;
-}
-
-interface ProjectInfo {
-  id: string;
-  name: string;
-  created_at: string;
-  updated_at: string;
-}
-
-interface AssigneeOption {
-  id: string;
-  display_name: string;
-  role: 'pm' | 'member';
-}
-
-interface TaskRow {
-  id: string;
-  project_id: string;
-  title: string;
-  title_version: number;
-  due_date: string | null;
-  due_date_version: number;
-  assignee_member_id: string | null;
-  assignee_version: number;
-  progress_status: ProgressStatus;
-  progress_status_version: number;
-  progress_note: string;
-  progress_note_version: number;
-  created_at?: string;
-  updated_at: string;
-}
-
-interface SubtaskRow {
-  id: string;
-  task_id: string;
-  project_id: string;
-  title: string;
-  completed: boolean;
-  completed_version: number;
-  updated_at: string;
-}
-
-interface MemberRow {
-  id: string;
-  project_id: string;
-  display_name: string;
-  role: 'pm' | 'member';
-  created_at: string;
-}
-
-interface InvitationRow {
-  id: string;
-  project_id: string;
-  member_id: string;
-  expires_at: string;
-  revoked_at: string | null;
-  created_at: string;
-}
-
-interface PlanDraftRow {
-  id: string;
-  project_id: string;
-  task_id: string;
-  draft_due_date: string | null;
-  draft_note: string;
-  draft_version: number;
-  base_due_date_version: number;
-  status: 'draft' | 'published';
-  published_at: string | null;
-  updated_at: string;
-}
-
-interface ProjectSnapshot {
-  ok: boolean;
-  serverTime: string;
-  actor: ActorInfo;
-  project: ProjectInfo;
-  assignees: AssigneeOption[];
-  tasks: TaskRow[];
-  subtasks: SubtaskRow[];
-  members?: MemberRow[];
-  invitations?: InvitationRow[];
-  activeDrafts?: PlanDraftRow[];
-}
 
 type PatchableField =
   | 'title'
+  | 'start_date'
   | 'due_date'
   | 'assignee_member_id'
   | 'progress_status'
-  | 'progress_note';
+  | 'progress_note'
+  | 'blocker';
 
 const FIELD_LABELS: Record<PatchableField, string> = {
   title: '任務名稱',
+  start_date: '開始日期',
   due_date: '期限',
   assignee_member_id: '負責人',
   progress_status: '進度狀態',
-  progress_note: '進度回報說明',
+  progress_note: '進度說明',
+  blocker: '卡關說明',
 };
 
 interface FieldConflict {
@@ -145,8 +81,9 @@ function makeUuid(): string {
   });
 }
 
-export default function ProjectWorkspacePage() {
+export default function ProjectHomePage() {
   const params = useParams<{ projectId: string }>();
+  const router = useRouter();
   const projectId = params.projectId;
 
   const [snapshot, setSnapshot] = useState<ProjectSnapshot | null>(null);
@@ -155,44 +92,69 @@ export default function ProjectWorkspacePage() {
     message: string;
   } | null>(null);
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
-  const [feedback, setFeedback] = useState<string>('');
-  const [lastSyncedAt, setLastSyncedAt] = useState<string>('');
-  const [taskFilter, setTaskFilter] = useState<'all' | 'mine'>('all');
+  const [feedback, setFeedback] = useState('');
 
-  // PM: Create new task with assignee + due date
-  const [newTaskTitle, setNewTaskTitle] = useState('');
-  const [newTaskAssigneeId, setNewTaskAssigneeId] = useState('');
-  const [newTaskDueDate, setNewTaskDueDate] = useState('');
-  const [newTaskSubtask, setNewTaskSubtask] = useState('');
+  // UI view state (Direction D)
+  const [filterMember, setFilterMember] = useState<string>('all');
+  const [openTaskId, setOpenTaskId] = useState<string | null>(null);
+  const [memberDrawerOpen, setMemberDrawerOpen] = useState(false);
+  const [milestoneDrawerId, setMilestoneDrawerId] = useState<string | null>(null);
+  const [msChoice, setMsChoice] = useState<'pass' | 'fix' | null>(null);
+  const [msNote, setMsNote] = useState('');
 
-  // Field-level draft values & baselines (each field tracks dirty independently!)
+  // Weekly goal edit (PM)
+  const [weekEditing, setWeekEditing] = useState(false);
+  const [weekGoalInput, setWeekGoalInput] = useState('');
+  const [weekNoteInput, setWeekNoteInput] = useState('');
+
+  // Field-level edit state & hidden version baselines (never shown in UI)
   const [titleDrafts, setTitleDrafts] = useState<Record<string, string>>({});
+  const [startDateDrafts, setStartDateDrafts] = useState<Record<string, string>>({});
   const [dueDateDrafts, setDueDateDrafts] = useState<Record<string, string>>({});
   const [progressNoteDrafts, setProgressNoteDrafts] = useState<Record<string, string>>({});
+  const [blockerDrafts, setBlockerDrafts] = useState<Record<string, string>>({});
+  const [blockerEditingId, setBlockerEditingId] = useState<string | null>(null);
 
-  const [titleBaselines, setTitleBaselines] = useState<Record<string, number>>({});
-  const [dueDateBaselines, setDueDateBaselines] = useState<Record<string, number>>({});
-  const [progressNoteBaselines, setProgressNoteBaselines] = useState<Record<string, number>>({});
+  const baselinesRef = useRef<
+    Record<
+      string,
+      {
+        title: number;
+        start_date: number;
+        due_date: number;
+        assignee_member_id: number;
+        progress_status: number;
+        progress_note: number;
+        blocker: number;
+      }
+    >
+  >({});
 
-  const dirtyTitleRef = useRef<Record<string, boolean>>({});
-  const dirtyDueDateRef = useRef<Record<string, boolean>>({});
-  const dirtyProgressNoteRef = useRef<Record<string, boolean>>({});
+  const dirtyRef = useRef<{
+    title: Record<string, boolean>;
+    start_date: Record<string, boolean>;
+    due_date: Record<string, boolean>;
+    progress_note: Record<string, boolean>;
+    blocker: Record<string, boolean>;
+  }>({
+    title: {},
+    start_date: {},
+    due_date: {},
+    progress_note: {},
+    blocker: {},
+  });
 
-  // Same-field conflict panel state
   const [conflict, setConflict] = useState<FieldConflict | null>(null);
 
-  // Idempotent new-subtask state
+  // Idempotent subtask creation
+  const [addingSubtaskFor, setAddingSubtaskFor] = useState<string | null>(null);
   const [pendingSubtasks, setPendingSubtasks] = useState<
     Record<string, PendingSubtaskDraft>
   >({});
 
-  // PM planning draft state
-  const [planDraftDateInputs, setPlanDraftDateInputs] = useState<Record<string, string>>({});
-  const [planDraftNoteInputs, setPlanDraftNoteInputs] = useState<Record<string, string>>({});
-  const dirtyPlanDraftRef = useRef<Record<string, boolean>>({});
-
-  // PM member & invite management state
+  // Member management drawer state (PM only)
   const [newMemberName, setNewMemberName] = useState('');
+  const [newMemberSpecialty, setNewMemberSpecialty] = useState('');
   const [generatedLinks, setGeneratedLinks] = useState<
     Array<{ invitationId: string; memberName: string; inviteUrl: string; expiresAt: string }>
   >([]);
@@ -202,78 +164,71 @@ export default function ProjectWorkspacePage() {
 
   const applySnapshot = useCallback((data: ProjectSnapshot) => {
     setSnapshot(data);
-    setLastSyncedAt(new Date().toLocaleTimeString('zh-TW', { hour12: false }));
+
+    for (const t of data.tasks) {
+      const prevBase = baselinesRef.current[t.id] ?? {
+        title: t.title_version,
+        start_date: t.start_date_version,
+        due_date: t.due_date_version,
+        assignee_member_id: t.assignee_version,
+        progress_status: t.progress_status_version,
+        progress_note: t.progress_note_version,
+        blocker: t.blocker_version,
+      };
+      baselinesRef.current[t.id] = {
+        title: dirtyRef.current.title[t.id] ? prevBase.title : t.title_version,
+        start_date: dirtyRef.current.start_date[t.id]
+          ? prevBase.start_date
+          : t.start_date_version,
+        due_date: dirtyRef.current.due_date[t.id]
+          ? prevBase.due_date
+          : t.due_date_version,
+        assignee_member_id: t.assignee_version,
+        progress_status: t.progress_status_version,
+        progress_note: dirtyRef.current.progress_note[t.id]
+          ? prevBase.progress_note
+          : t.progress_note_version,
+        blocker: dirtyRef.current.blocker[t.id]
+          ? prevBase.blocker
+          : t.blocker_version,
+      };
+    }
 
     setTitleDrafts((prev) => {
       const next = { ...prev };
       for (const t of data.tasks) {
-        if (!dirtyTitleRef.current[t.id]) next[t.id] = t.title;
+        if (!dirtyRef.current.title[t.id]) next[t.id] = t.title;
       }
       return next;
     });
-    setTitleBaselines((prev) => {
+    setStartDateDrafts((prev) => {
       const next = { ...prev };
       for (const t of data.tasks) {
-        if (!dirtyTitleRef.current[t.id]) next[t.id] = t.title_version;
+        if (!dirtyRef.current.start_date[t.id]) next[t.id] = t.start_date ?? '';
       }
       return next;
     });
-
     setDueDateDrafts((prev) => {
       const next = { ...prev };
       for (const t of data.tasks) {
-        if (!dirtyDueDateRef.current[t.id]) next[t.id] = t.due_date ?? '';
+        if (!dirtyRef.current.due_date[t.id]) next[t.id] = t.due_date ?? '';
       }
       return next;
     });
-    setDueDateBaselines((prev) => {
-      const next = { ...prev };
-      for (const t of data.tasks) {
-        if (!dirtyDueDateRef.current[t.id]) next[t.id] = t.due_date_version;
-      }
-      return next;
-    });
-
     setProgressNoteDrafts((prev) => {
       const next = { ...prev };
       for (const t of data.tasks) {
-        if (!dirtyProgressNoteRef.current[t.id]) next[t.id] = t.progress_note ?? '';
+        if (!dirtyRef.current.progress_note[t.id]) next[t.id] = t.progress_note ?? '';
       }
       return next;
     });
-    setProgressNoteBaselines((prev) => {
+    setBlockerDrafts((prev) => {
       const next = { ...prev };
       for (const t of data.tasks) {
-        if (!dirtyProgressNoteRef.current[t.id]) next[t.id] = t.progress_note_version;
+        if (!dirtyRef.current.blocker[t.id]) next[t.id] = t.blocker ?? '';
       }
       return next;
     });
-
-    if (data.actor.role === 'pm') {
-      const draftByTask = new Map(
-        (data.activeDrafts ?? []).map((d) => [d.task_id, d])
-      );
-      setPlanDraftDateInputs((prev) => {
-        const next = { ...prev };
-        for (const t of data.tasks) {
-          if (!dirtyPlanDraftRef.current[t.id]) {
-            const d = draftByTask.get(t.id);
-            next[t.id] = d?.draft_due_date ?? t.due_date ?? '';
-          }
-        }
-        return next;
-      });
-      setPlanDraftNoteInputs((prev) => {
-        const next = { ...prev };
-        for (const t of data.tasks) {
-          if (!dirtyPlanDraftRef.current[t.id]) {
-            const d = draftByTask.get(t.id);
-            next[t.id] = d?.draft_note ?? '';
-          }
-        }
-        return next;
-      });
-    }
   }, []);
 
   const fetchSnapshot = useCallback(async () => {
@@ -298,14 +253,14 @@ export default function ProjectWorkspacePage() {
 
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
-        setFeedback(`同步讀取失敗（${res.status}）：${err.error ?? res.statusText}`);
+        setFeedback(`同步失敗：${err.error ?? res.statusText}`);
         return;
       }
 
       const data = (await res.json()) as ProjectSnapshot;
       applySnapshot(data);
     } catch {
-      setFeedback('網路暫時異常，將於下一次輪詢重試。');
+      setFeedback('網路暫時不穩定，稍後自動重試同步。');
     }
   }, [projectId, applySnapshot]);
 
@@ -320,70 +275,61 @@ export default function ProjectWorkspacePage() {
       }
     }, 3000);
 
-    const handleVisibility = () => {
+    const onVisibility = () => {
       if (document.visibilityState === 'visible' && !accessDeniedRef.current) {
         void fetchSnapshot();
       }
     };
 
-    document.addEventListener('visibilitychange', handleVisibility);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMemberDrawerOpen(false);
+        setMilestoneDrawerId(null);
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibility);
+    document.addEventListener('keydown', onKeyDown);
     return () => {
       window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', handleVisibility);
+      document.removeEventListener('visibilitychange', onVisibility);
+      document.removeEventListener('keydown', onKeyDown);
     };
   }, [fetchSnapshot]);
 
-  async function handleCreateTask(e: React.FormEvent) {
-    e.preventDefault();
-    const title = newTaskTitle.trim();
-    if (!title) return;
-    setSaveState('saving');
-    setFeedback('');
-
-    try {
-      const res = await fetch(`/api/projects/${projectId}/tasks`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title,
-          assigneeMemberId: newTaskAssigneeId || null,
-          dueDate: newTaskDueDate || null,
-          initialSubtaskTitle: newTaskSubtask.trim() || undefined,
-        }),
-      });
-
-      if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
-        setSaveState('error');
-        setFeedback(`建立任務失敗（${res.status}）：${err.error ?? res.statusText}`);
-        return;
-      }
-
-      setNewTaskTitle('');
-      setNewTaskAssigneeId('');
-      setNewTaskDueDate('');
-      setNewTaskSubtask('');
-      setSaveState('saved');
-      setFeedback(`已建立並指派任務「${title}」。`);
-      await fetchSnapshot();
-    } catch {
-      setSaveState('error');
-      setFeedback('網路錯誤，未能確認建立任務。');
-    }
-  }
-
   async function submitTaskFieldPatch(
-    task: TaskRow,
+    task: TaskRecord,
     field: PatchableField,
     valueToSend: string,
-    expectedVersion: number
+    overrideVersion?: number
   ) {
     setSaveState('saving');
     setFeedback('');
 
+    const expectedVersion =
+      overrideVersion ??
+      baselinesRef.current[task.id]?.[field] ??
+      (field === 'title'
+        ? task.title_version
+        : field === 'start_date'
+          ? task.start_date_version
+          : field === 'due_date'
+            ? task.due_date_version
+            : field === 'assignee_member_id'
+              ? task.assignee_version
+              : field === 'progress_status'
+                ? task.progress_status_version
+                : field === 'progress_note'
+                  ? task.progress_note_version
+                  : task.blocker_version);
+
     try {
       let payloadValue: string | null = valueToSend;
-      if (field === 'due_date' || field === 'assignee_member_id') {
+      if (
+        field === 'start_date' ||
+        field === 'due_date' ||
+        field === 'assignee_member_id'
+      ) {
         payloadValue = valueToSend.trim() === '' ? null : valueToSend.trim();
       } else if (field === 'title') {
         payloadValue = valueToSend.trim();
@@ -406,55 +352,55 @@ export default function ProjectWorkspacePage() {
         };
         setSaveState('error');
         if (err.code === 'forbidden_pm_only_field') {
-          setFeedback(err.error || '僅 PM 可修改負責人或期限。');
+          setFeedback(err.error || '僅 PM 可修改負責人或日期。');
           return;
         }
         accessDeniedRef.current = true;
         setAccessDenied({
           status: res.status,
-          message: err.error || '權限已失效或邀請已被撤銷，寫入遭後端拒絕。',
+          message: err.error || '存取已失效或邀請已被撤銷。',
         });
         return;
       }
 
       if (res.status === 409) {
         const data = (await res.json().catch(() => ({}))) as {
-          current_task?: TaskRow;
+          current_task?: TaskRecord;
         };
         setSaveState('error');
         if (data.current_task) {
           const ct = data.current_task;
-          let latestValue = '';
-          let latestVersion = 1;
-          if (field === 'title') {
-            latestValue = ct.title;
-            latestVersion = ct.title_version;
-          } else if (field === 'due_date') {
-            latestValue = ct.due_date ?? '';
-            latestVersion = ct.due_date_version;
-          } else if (field === 'assignee_member_id') {
-            latestValue = ct.assignee_member_id ?? '';
-            latestVersion = ct.assignee_version;
-          } else if (field === 'progress_status') {
-            latestValue = ct.progress_status;
-            latestVersion = ct.progress_status_version;
-          } else {
-            latestValue = ct.progress_note ?? '';
-            latestVersion = ct.progress_note_version;
-          }
-
+          const latestMap: Record<
+            PatchableField,
+            { val: string; ver: number }
+          > = {
+            title: { val: ct.title, ver: ct.title_version },
+            start_date: { val: ct.start_date ?? '', ver: ct.start_date_version },
+            due_date: { val: ct.due_date ?? '', ver: ct.due_date_version },
+            assignee_member_id: {
+              val: ct.assignee_member_id ?? '',
+              ver: ct.assignee_version,
+            },
+            progress_status: {
+              val: ct.progress_status,
+              ver: ct.progress_status_version,
+            },
+            progress_note: {
+              val: ct.progress_note ?? '',
+              ver: ct.progress_note_version,
+            },
+            blocker: { val: ct.blocker ?? '', ver: ct.blocker_version },
+          };
           setConflict({
             taskId: task.id,
             field,
-            latestValue,
-            latestVersion,
+            latestValue: latestMap[field].val,
+            latestVersion: latestMap[field].ver,
             pendingValue: valueToSend,
           });
           setFeedback(
-            `偵測到「${FIELD_LABELS[field]}」欄位衝突（409）：資料庫已更新為 v${latestVersion}，您的輸入已保留，請選擇保留現況或基於最新版重新確認。`
+            `「${FIELD_LABELS[field]}」剛被其他人修改，已保留你的輸入，請選擇要保留現況或改用你的內容。`
           );
-        } else {
-          setFeedback('偵測到版本衝突（409），您的輸入已保留。');
         }
         return;
       }
@@ -462,47 +408,52 @@ export default function ProjectWorkspacePage() {
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
         setSaveState('error');
-        setFeedback(`儲存失敗（${res.status}）：${err.error ?? res.statusText}`);
+        setFeedback(err.error || '儲存失敗，請重試。');
         return;
       }
 
-      if (field === 'title') dirtyTitleRef.current[task.id] = false;
-      if (field === 'due_date') dirtyDueDateRef.current[task.id] = false;
-      if (field === 'progress_note') dirtyProgressNoteRef.current[task.id] = false;
+      if (field === 'title') dirtyRef.current.title[task.id] = false;
+      if (field === 'start_date') dirtyRef.current.start_date[task.id] = false;
+      if (field === 'due_date') dirtyRef.current.due_date[task.id] = false;
+      if (field === 'progress_note') dirtyRef.current.progress_note[task.id] = false;
+      if (field === 'blocker') {
+        dirtyRef.current.blocker[task.id] = false;
+        setBlockerEditingId(null);
+      }
 
       setConflict((prev) =>
         prev && prev.taskId === task.id && prev.field === field ? null : prev
       );
       setSaveState('saved');
-      setFeedback(`「${FIELD_LABELS[field]}」已儲存。`);
+      setFeedback(`已儲存${FIELD_LABELS[field]}。`);
       await fetchSnapshot();
     } catch {
       setSaveState('error');
-      setFeedback('網路錯誤，未能確認儲存；您的輸入已保留，可重新送出。');
+      setFeedback('網路中斷，輸入已保留，可重新送出。');
     }
   }
 
   function handleConflictKeepCurrent() {
     if (!conflict) return;
     if (conflict.field === 'title') {
-      dirtyTitleRef.current[conflict.taskId] = false;
-      setTitleDrafts((prev) => ({ ...prev, [conflict.taskId]: conflict.latestValue }));
-      setTitleBaselines((prev) => ({ ...prev, [conflict.taskId]: conflict.latestVersion }));
+      dirtyRef.current.title[conflict.taskId] = false;
+      setTitleDrafts((p) => ({ ...p, [conflict.taskId]: conflict.latestValue }));
+    } else if (conflict.field === 'start_date') {
+      dirtyRef.current.start_date[conflict.taskId] = false;
+      setStartDateDrafts((p) => ({ ...p, [conflict.taskId]: conflict.latestValue }));
     } else if (conflict.field === 'due_date') {
-      dirtyDueDateRef.current[conflict.taskId] = false;
-      setDueDateDrafts((prev) => ({ ...prev, [conflict.taskId]: conflict.latestValue }));
-      setDueDateBaselines((prev) => ({ ...prev, [conflict.taskId]: conflict.latestVersion }));
+      dirtyRef.current.due_date[conflict.taskId] = false;
+      setDueDateDrafts((p) => ({ ...p, [conflict.taskId]: conflict.latestValue }));
     } else if (conflict.field === 'progress_note') {
-      dirtyProgressNoteRef.current[conflict.taskId] = false;
-      setProgressNoteDrafts((prev) => ({ ...prev, [conflict.taskId]: conflict.latestValue }));
-      setProgressNoteBaselines((prev) => ({
-        ...prev,
-        [conflict.taskId]: conflict.latestVersion,
-      }));
+      dirtyRef.current.progress_note[conflict.taskId] = false;
+      setProgressNoteDrafts((p) => ({ ...p, [conflict.taskId]: conflict.latestValue }));
+    } else if (conflict.field === 'blocker') {
+      dirtyRef.current.blocker[conflict.taskId] = false;
+      setBlockerDrafts((p) => ({ ...p, [conflict.taskId]: conflict.latestValue }));
     }
     setConflict(null);
     setSaveState('idle');
-    setFeedback('已保留資料庫最新版本。');
+    setFeedback('已採用最新內容。');
     void fetchSnapshot();
   }
 
@@ -518,7 +469,7 @@ export default function ProjectWorkspacePage() {
     );
   }
 
-  async function handleToggleSubtask(subtask: SubtaskRow) {
+  async function handleToggleSubtask(subtask: SubtaskRecord) {
     setSaveState('saving');
     setFeedback('');
     try {
@@ -539,23 +490,15 @@ export default function ProjectWorkspacePage() {
         accessDeniedRef.current = true;
         setAccessDenied({
           status: res.status,
-          message: err.error || '權限已失效或邀請已被撤銷，寫入遭後端拒絕。',
+          message: err.error || '存取已失效或邀請已被撤銷。',
         });
         setSaveState('error');
         return;
       }
 
-      if (res.status === 409) {
-        setSaveState('error');
-        setFeedback('子任務勾選狀態衝突（409），已重新同步最新狀態。');
-        await fetchSnapshot();
-        return;
-      }
-
       if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
         setSaveState('error');
-        setFeedback(`儲存失敗（${res.status}）：${err.error ?? res.statusText}`);
+        await fetchSnapshot();
         return;
       }
 
@@ -563,7 +506,7 @@ export default function ProjectWorkspacePage() {
       await fetchSnapshot();
     } catch {
       setSaveState('error');
-      setFeedback('網路錯誤，未能確認勾選儲存，請重試。');
+      setFeedback('網路錯誤，請重試勾選。');
     }
   }
 
@@ -592,7 +535,6 @@ export default function ProjectWorkspacePage() {
       ...prev,
       [taskId]: { title, clientRequestId, failed: false },
     }));
-
     setSaveState('saving');
     setFeedback('');
 
@@ -611,39 +553,28 @@ export default function ProjectWorkspacePage() {
         accessDeniedRef.current = true;
         setAccessDenied({
           status: res.status,
-          message: err.error || '權限已失效或邀請已被撤銷，無法新增子任務。',
+          message: err.error || '存取已失效或邀請已被撤銷。',
         });
         setSaveState('error');
         return;
       }
 
       if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
         setSaveState('error');
         setPendingSubtasks((prev) => ({
           ...prev,
           [taskId]: { title, clientRequestId, failed: true },
         }));
-        setFeedback(
-          `新增子任務失敗（${res.status}）：${err.error ?? res.statusText}。輸入已保留，可重試。`
-        );
+        setFeedback('新增子任務失敗，輸入已保留，請重試。');
         return;
       }
-
-      const data = (await res.json().catch(() => ({}))) as {
-        idempotentReplay?: boolean;
-      };
 
       setPendingSubtasks((prev) => ({
         ...prev,
         [taskId]: { title: '', clientRequestId: makeUuid(), failed: false },
       }));
+      setAddingSubtaskFor(null);
       setSaveState('saved');
-      setFeedback(
-        data.idempotentReplay
-          ? '重試已確認（未重複建立子任務）。'
-          : '已新增子任務。'
-      );
       await fetchSnapshot();
     } catch {
       setSaveState('error');
@@ -651,104 +582,77 @@ export default function ProjectWorkspacePage() {
         ...prev,
         [taskId]: { title, clientRequestId, failed: true },
       }));
-      setFeedback('網路中斷或回應遺失，輸入已保留，請點「重試新增」。');
+      setFeedback('網路中斷，輸入已保留，可安全重試。');
     }
   }
 
-  async function handleSavePlanDraft(task: TaskRow, activeDraft: PlanDraftRow | undefined) {
+  async function handleSaveWeeklyGoal(e: React.FormEvent) {
+    e.preventDefault();
     setSaveState('saving');
-    setFeedback('');
-
-    const draftDueDate = (planDraftDateInputs[task.id] ?? '').trim() || null;
-    const draftNote = planDraftNoteInputs[task.id] ?? '';
-
     try {
-      const res = await fetch(`/api/projects/${projectId}/draft`, {
-        method: 'POST',
+      const res = await fetch(`/api/projects/${projectId}`, {
+        method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          taskId: task.id,
-          draftDueDate,
-          draftNote,
-          baseDueDateVersion: activeDraft
-            ? activeDraft.base_due_date_version
-            : task.due_date_version,
-          draftId: activeDraft?.id ?? null,
-          expectedDraftVersion: activeDraft?.draft_version ?? null,
+          weeklyGoal: weekGoalInput.trim(),
+          weeklyNote: weekNoteInput.trim(),
         }),
       });
-
-      const data = (await res.json().catch(() => ({}))) as {
-        status?: string;
-        error?: string;
-      };
-
       if (!res.ok) {
         setSaveState('error');
-        setFeedback(
-          `儲存草稿失敗（${res.status}）：${data.error ?? data.status ?? res.statusText}`
-        );
-        await fetchSnapshot();
+        setFeedback('儲存本週目標失敗。');
         return;
       }
-
-      dirtyPlanDraftRef.current[task.id] = false;
+      setWeekEditing(false);
       setSaveState('saved');
-      setFeedback('規劃草稿已儲存（尚未影響正式期限）。');
       await fetchSnapshot();
     } catch {
       setSaveState('error');
-      setFeedback('網路錯誤，草稿未確認儲存。');
     }
   }
 
-  async function handlePublishPlanDraft(task: TaskRow, activeDraft: PlanDraftRow) {
-    setSaveState('saving');
-    setFeedback('');
+  async function handleSaveMilestoneAcceptance(milestone: PlanMilestone) {
+    if (!snapshot || !msChoice) return;
+    const today = todayIso();
+    const updatedMiles = snapshot.project.plan_json.milestones.map((m) =>
+      m.id === milestone.id
+        ? {
+            ...m,
+            st: (msChoice === 'pass' ? 'ok' : 'fix') as 'ok' | 'fix',
+            records: [
+              ...m.records,
+              {
+                when: `${formatMD(today)} 記錄`,
+                result: (msChoice === 'pass' ? '通過' : '需修正') as '通過' | '需修正',
+                note: msNote.trim(),
+              },
+            ],
+          }
+        : m
+    );
 
+    setSaveState('saving');
     try {
-      const res = await fetch(`/api/projects/${projectId}/draft`, {
-        method: 'PUT',
+      const res = await fetch(`/api/projects/${projectId}`, {
+        method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          draftId: activeDraft.id,
-          expectedDraftVersion: activeDraft.draft_version,
-          expectedDueDateVersion: activeDraft.base_due_date_version,
+          planJson: {
+            phases: snapshot.project.plan_json.phases,
+            milestones: updatedMiles,
+          },
         }),
       });
-
-      const data = (await res.json().catch(() => ({}))) as {
-        status?: string;
-        error?: string;
-        current_task?: TaskRow;
-      };
-
-      if (res.status === 409) {
-        setSaveState('error');
-        setFeedback(
-          `草稿發布衝突（409）：正式期限已更新為 ${
-            data.current_task?.due_date ?? '未設定'
-          } (v${data.current_task?.due_date_version ?? '?'})，未覆蓋正式資料。`
-        );
-        await fetchSnapshot();
-        return;
-      }
-
       if (!res.ok) {
         setSaveState('error');
-        setFeedback(
-          `發布草稿失敗（${res.status}）：${data.error ?? data.status ?? res.statusText}`
-        );
         return;
       }
-
-      dirtyPlanDraftRef.current[task.id] = false;
+      setMsChoice(null);
+      setMsNote('');
       setSaveState('saved');
-      setFeedback('已確認發布草稿期限（組員的進度與子任務更新均完整保留）。');
       await fetchSnapshot();
     } catch {
       setSaveState('error');
-      setFeedback('網路錯誤，未能確認發布草稿。');
     }
   }
 
@@ -762,23 +666,26 @@ export default function ProjectWorkspacePage() {
     const res = await fetch(`/api/projects/${projectId}/members`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ displayName: name }),
+      body: JSON.stringify({
+        displayName: name,
+        specialty: newMemberSpecialty.trim(),
+      }),
     });
 
     if (!res.ok) {
       const err = (await res.json().catch(() => ({}))) as { error?: string };
       setSaveState('error');
-      setFeedback(`新增組員失敗（${res.status}）：${err.error ?? res.statusText}`);
+      setFeedback(err.error || '新增成員失敗');
       return;
     }
 
     setNewMemberName('');
+    setNewMemberSpecialty('');
     setSaveState('saved');
-    setFeedback(`已新增組員「${name}」，現在可指派任務並產生專屬連結。`);
     await fetchSnapshot();
   }
 
-  async function handleGenerateInvite(member: MemberRow) {
+  async function handleGenerateInvite(member: MemberRecord) {
     setSaveState('saving');
     setFeedback('');
 
@@ -791,12 +698,12 @@ export default function ProjectWorkspacePage() {
     if (!res.ok) {
       const err = (await res.json().catch(() => ({}))) as { error?: string };
       setSaveState('error');
-      setFeedback(`產生連結失敗（${res.status}）：${err.error ?? res.statusText}`);
+      setFeedback(err.error || '產生連結失敗');
       return;
     }
 
     const data = (await res.json()) as {
-      invitation: InvitationRow;
+      invitation: InvitationRecord;
       inviteUrl: string;
     };
 
@@ -810,7 +717,6 @@ export default function ProjectWorkspacePage() {
       ...prev,
     ]);
     setSaveState('saved');
-    setFeedback(`已為「${member.display_name}」產生專屬連結（7 天有效，請私下分享）。`);
     await fetchSnapshot();
   }
 
@@ -826,15 +732,11 @@ export default function ProjectWorkspacePage() {
     if (!res.ok) {
       const err = (await res.json().catch(() => ({}))) as { error?: string };
       setSaveState('error');
-      setFeedback(`撤銷失敗（${res.status}）：${err.error ?? res.statusText}`);
+      setFeedback(err.error || '撤銷失敗');
       return;
     }
 
-    const data = (await res.json()) as { revoked_sessions?: number };
     setSaveState('saved');
-    setFeedback(
-      `已撤銷該專屬連結，並同步失效 ${data.revoked_sessions ?? 0} 個既有瀏覽器工作階段。`
-    );
     await fetchSnapshot();
   }
 
@@ -844,753 +746,1373 @@ export default function ProjectWorkspacePage() {
       setCopiedId(id);
       window.setTimeout(() => setCopiedId(null), 2000);
     } catch {
-      setFeedback('無法自動複製，請手動選取連結複製。');
+      setFeedback('無法自動複製，請手動複製連結。');
     }
   }
 
   if (accessDenied) {
     return (
-      <main>
-        <div className="card" data-testid="access-denied-panel">
-          <h1>無法存取此專案（HTTP {accessDenied.status}）</h1>
-          <p>
-            <span className="badge err">存取已拒絕／已停止自動同步</span>
+      <div className="lst">
+        <div className="sheet" data-testid="access-denied-panel">
+          <h1 style={{ fontSize: 22, marginBottom: 10 }}>
+            無法存取此專案（HTTP {accessDenied.status}）
+          </h1>
+          <p className="flash fx" style={{ marginTop: 0 }}>
+            存取已拒絕／已停止自動同步：{accessDenied.message}
           </p>
-          <p>{accessDenied.message}</p>
-          <p className="muted">
+          <p className="hint">
             若您是組員，表示您的專屬連結已過期或已被 PM 撤銷；若您是 PM，請確認已登入擁有此專案的帳號。
           </p>
-          <Link href="/">返回首頁</Link>
+          <div style={{ marginTop: 18 }}>
+            <Link href="/" className="btn">
+              返回我的專案
+            </Link>
+          </div>
         </div>
-      </main>
+      </div>
     );
   }
 
   if (!snapshot) {
     return (
-      <main>
-        <div className="card">
-          <h1>載入專案任務板...</h1>
-          <p className="muted">正在驗證身分並從資料庫讀取最新分工與進度。</p>
-        </div>
-      </main>
+      <div className="lst">
+        <p style={{ color: 'var(--ink3)' }}>載入專案主頁...</p>
+      </div>
     );
   }
 
   const isPm = snapshot.actor.role === 'pm';
-  const myMemberId = snapshot.actor.memberId ?? null;
+  const project = snapshot.project;
+  const phases = project.plan_json?.phases ?? [];
+  const milestones = project.plan_json?.milestones ?? [];
+  const today = todayIso();
+  const wkS = mondayOf(today);
+  const wkE = addDays(wkS, 6);
+
   const assigneeMap = new Map(
     snapshot.assignees.map((a) => [a.id, a.display_name])
   );
+  const milestoneMap = new Map(milestones.map((m) => [m.id, m]));
   const nonPmMembers = (snapshot.members ?? []).filter((m) => m.role === 'member');
-  const draftByTask = new Map(
-    (snapshot.activeDrafts ?? []).map((d) => [d.task_id, d])
+
+  const sortedMilesOf = (phId: string) =>
+    milestones
+      .filter((m) => m.ph === phId)
+      .slice()
+      .sort((a, b) =>
+        (a.date || '9999') < (b.date || '9999')
+          ? -1
+          : (a.date || '9999') > (b.date || '9999')
+            ? 1
+            : 0
+      );
+
+  const orderedMiles = phases.flatMap((ph) => sortedMilesOf(ph.id));
+  const nextMilestone = orderedMiles.find((m) => m.st !== 'ok') || null;
+  const totalMiles = milestones.length;
+  const acceptedMiles = milestones.filter((m) => m.st === 'ok').length;
+  const pct = totalMiles ? Math.round((acceptedMiles / totalMiles) * 100) : 0;
+
+  const blockedTasks = snapshot.tasks.filter(
+    (t) =>
+      (Boolean(t.blocker) || t.progress_status === 'blocked') &&
+      t.progress_status !== 'done'
   );
 
-  const totalTasks = snapshot.tasks.length;
-  const inProgressTasks = snapshot.tasks.filter(
-    (t) => t.progress_status === 'in_progress'
-  ).length;
-  const blockedTasks = snapshot.tasks.filter(
-    (t) => t.progress_status === 'blocked'
-  ).length;
-  const doneTasks = snapshot.tasks.filter(
-    (t) => t.progress_status === 'done'
-  ).length;
-  const myTasksCount = myMemberId
-    ? snapshot.tasks.filter((t) => t.assignee_member_id === myMemberId).length
-    : 0;
+  const filteredTasks = snapshot.tasks
+    .filter((t) => filterMember === 'all' || t.assignee_member_id === filterMember)
+    .slice()
+    .sort((a, b) => {
+      const aDone = a.progress_status === 'done' ? 1 : 0;
+      const bDone = b.progress_status === 'done' ? 1 : 0;
+      if (aDone !== bDone) return aDone - bDone;
+      return (a.due_date || '9999') < (b.due_date || '9999') ? -1 : 1;
+    });
 
-  const visibleTasks =
-    !isPm && taskFilter === 'mine' && myMemberId
-      ? snapshot.tasks.filter((t) => t.assignee_member_id === myMemberId)
-      : snapshot.tasks;
+  const activeMilestoneDrawer = milestoneDrawerId
+    ? milestones.find((m) => m.id === milestoneDrawerId) ?? null
+    : null;
+
+  const daysUntilDeadline = project.deadline
+    ? diffDays(today, project.deadline)
+    : null;
 
   return (
-    <main>
-      <div className="card">
-        <div className="row" style={{ justifyContent: 'space-between' }}>
-          <div>
-            <h1 data-testid="project-name">{snapshot.project.name}</h1>
-            <div className="row">
-              <span className="badge ok" data-testid="actor-badge">
-                身分：{isPm ? 'PM（專案負責）' : '組員'}｜{snapshot.actor.displayName}
-              </span>
-              {snapshot.actor.email && (
-                <span className="muted">{snapshot.actor.email}</span>
-              )}
-              <span className="muted" data-testid="sync-timestamp">
-                每 3 秒自動同步｜上次更新：{lastSyncedAt}
-              </span>
-              {saveState === 'saving' && (
-                <span className="badge warn" data-testid="save-state">
-                  儲存中...
-                </span>
-              )}
-              {saveState === 'saved' && (
-                <span className="badge ok" data-testid="save-state">
-                  已儲存
-                </span>
-              )}
-              {saveState === 'error' && (
-                <span className="badge err" data-testid="save-state">
-                  儲存失敗
-                </span>
-              )}
-            </div>
-          </div>
-          {isPm && <Link href="/">← 返回專案列表</Link>}
-        </div>
-
-        <div className="stats-grid">
-          <div className="stat-box">
-            <div className="stat-value">{totalTasks}</div>
-            <div className="stat-label">總任務數</div>
-          </div>
-          <div className="stat-box">
-            <div className="stat-value">{inProgressTasks}</div>
-            <div className="stat-label">進行中</div>
-          </div>
-          <div className="stat-box">
-            <div className="stat-value">{blockedTasks}</div>
-            <div className="stat-label">卡關中</div>
-          </div>
-          <div className="stat-box">
-            <div className="stat-value">{doneTasks}</div>
-            <div className="stat-label">已完成</div>
-          </div>
-          {!isPm && (
-            <div className="stat-box">
-              <div className="stat-value">{myTasksCount}</div>
-              <div className="stat-label">指派給我的任務</div>
-            </div>
+    <div className="hm" data-testid="project-home-page">
+      {/* ===== 左側欄：專案概況（方向 D） ===== */}
+      <aside className="side">
+        <div>
+          {isPm && (
+            <Link href="/" className="crumb" data-testid="back-to-projects">
+              <IconLeft />
+              我的專案
+            </Link>
           )}
-        </div>
-
-        {feedback && (
-          <p
-            className="muted"
-            data-testid="feedback-message"
-            style={{ marginTop: 12, marginBottom: 0 }}
-          >
-            {feedback}
-          </p>
-        )}
-      </div>
-
-      {conflict && (
-        <div
-          className="card"
-          data-testid="conflict-panel"
-          style={{ borderColor: '#dc2626', background: '#fef2f2' }}
-        >
-          <h2>同欄位衝突提醒：{FIELD_LABELS[conflict.field]}</h2>
-          <p style={{ margin: '6px 0' }}>
-            <strong>資料庫最新值（v{conflict.latestVersion}）：</strong>
-            <code data-testid="conflict-latest-value">
-              {conflict.latestValue || '（空白）'}
-            </code>
-          </p>
-          <p style={{ margin: '6px 0 12px' }}>
-            <strong>您的待提交值：</strong>
-            <code data-testid="conflict-pending-value">
-              {conflict.pendingValue || '（空白）'}
-            </code>
-          </p>
-          <div className="row">
-            <button
-              type="button"
-              className="secondary"
-              data-testid="conflict-keep-current"
-              onClick={handleConflictKeepCurrent}
-            >
-              保留現況（採用最新版）
-            </button>
-            <button
-              type="button"
-              data-testid="conflict-reconfirm"
-              onClick={() => void handleConflictReconfirm()}
-              disabled={saveState === 'saving'}
-            >
-              基於最新版重新確認修改
-            </button>
-          </div>
-        </div>
-      )}
-
-      {isPm && (
-        <div className="card" data-testid="pm-create-task-card">
-          <h2>派工建立新任務</h2>
-          <form onSubmit={handleCreateTask}>
-            <div className="row" style={{ marginBottom: 8 }}>
-              <input
-                data-testid="new-task-title"
-                style={{ flex: '2 1 240px' }}
-                value={newTaskTitle}
-                onChange={(e) => setNewTaskTitle(e.target.value)}
-                placeholder="輸入任務名稱（例如：整理臨床訪談重點）"
-                required
-              />
-              <select
-                data-testid="new-task-assignee"
-                value={newTaskAssigneeId}
-                onChange={(e) => setNewTaskAssigneeId(e.target.value)}
-                aria-label="指定負責人"
+          <h1 data-testid="project-name">{project.name}</h1>
+          <p className="pur">{project.purpose || '尚未填寫專案目的'}</p>
+          {isPm && (
+            <div className="side-actions">
+              <Link
+                href={`/project/${project.id}/plan?step=1`}
+                className="editplan"
+                data-testid="edit-plan-btn"
               >
-                <option value="">負責人：未指派</option>
-                {snapshot.assignees.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.display_name}（{a.role === 'pm' ? 'PM' : '組員'}）
-                  </option>
-                ))}
-              </select>
-              <input
-                type="date"
-                data-testid="new-task-duedate"
-                value={newTaskDueDate}
-                onChange={(e) => setNewTaskDueDate(e.target.value)}
-                aria-label="任務期限"
-              />
-            </div>
-            <div className="row">
-              <input
-                data-testid="new-task-subtask"
-                style={{ flex: '1 1 260px' }}
-                value={newTaskSubtask}
-                onChange={(e) => setNewTaskSubtask(e.target.value)}
-                placeholder="初始子任務（選填，例如：完成初稿）"
-              />
-              <button
-                type="submit"
-                data-testid="create-task-btn"
-                disabled={saveState === 'saving'}
-              >
-                指派並建立任務
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      <div className="card">
-        <div
-          className="row"
-          style={{ justifyContent: 'space-between', marginBottom: 12 }}
-        >
-          <h2 style={{ margin: 0 }}>
-            任務分工與進度清單（顯示 {visibleTasks.length} / {totalTasks} 筆）
-          </h2>
-          {!isPm && (
-            <div className="pill-tabs">
+                編輯專案規劃 <IconRight />
+              </Link>
               <button
                 type="button"
-                className={`secondary ${taskFilter === 'all' ? 'active' : ''}`}
-                data-testid="filter-all-tasks"
-                onClick={() => setTaskFilter('all')}
+                className="editplan"
+                data-testid="open-member-mgmt-btn"
+                onClick={() => setMemberDrawerOpen(true)}
               >
-                全部任務（{totalTasks}）
-              </button>
-              <button
-                type="button"
-                className={`secondary ${taskFilter === 'mine' ? 'active' : ''}`}
-                data-testid="filter-my-tasks"
-                onClick={() => setTaskFilter('mine')}
-              >
-                指派給我（{myTasksCount}）
+                成員管理
               </button>
             </div>
           )}
         </div>
 
-        {visibleTasks.length === 0 && (
-          <p className="muted">目前沒有符合條件的任務。</p>
-        )}
-
-        {visibleTasks.map((task) => {
-          const taskSubtasks = snapshot.subtasks.filter(
-            (st) => st.task_id === task.id
-          );
-          const pendingSub = pendingSubtasks[task.id];
-          const activeDraft = draftByTask.get(task.id);
-          const assigneeName = task.assignee_member_id
-            ? assigneeMap.get(task.assignee_member_id) ?? '未知成員'
-            : '未指派';
-          const isAssignedToMe =
-            Boolean(myMemberId) && task.assignee_member_id === myMemberId;
-          const progressMeta =
-            PROGRESS_LABELS[task.progress_status] ?? PROGRESS_LABELS.todo;
-
-          return (
-            <div
-              key={task.id}
-              className={`task-card ${isAssignedToMe ? 'mine' : ''}`}
-              data-testid={`task-card-${task.id}`}
-            >
-              {/* Header row: Task title + Assignee badge + Due Date + Progress badge */}
-              <div
-                className="row"
-                style={{ justifyContent: 'space-between', marginBottom: 10 }}
-              >
-                <div className="row">
-                  <strong
-                    style={{ fontSize: '1.05rem' }}
-                    data-testid="task-title-committed"
-                  >
-                    {task.title}
-                  </strong>
-                  {isAssignedToMe && (
-                    <span className="badge info" data-testid="assigned-to-me-badge">
-                      指派給我
-                    </span>
-                  )}
-                  <span
-                    className={`badge ${progressMeta.badgeClass}`}
-                    data-testid="task-progress-badge"
-                  >
-                    {progressMeta.label}
-                  </span>
-                </div>
-                <div className="row">
-                  <span className="muted" data-testid="task-assignee-display">
-                    負責人：<strong>{assigneeName}</strong>
-                  </span>
-                  <span className="muted" data-testid="task-duedate-committed">
-                    期限：<strong>{task.due_date ?? '未設定'}</strong> (v{task.due_date_version})
-                  </span>
-                </div>
-              </div>
-
-              {/* PM-only planning row: Reassign owner + Update due date + Rename */}
-              {isPm && (
-                <div
-                  style={{
-                    background: '#f8fafc',
-                    border: '1px solid #e2e8f0',
-                    borderRadius: 6,
-                    padding: '10px 12px',
-                    marginBottom: 10,
-                  }}
-                >
-                  <div className="row" style={{ marginBottom: 8 }}>
-                    <label className="muted">負責人：</label>
-                    <select
-                      data-testid="task-assignee-select"
-                      value={task.assignee_member_id ?? ''}
-                      onChange={(e) =>
-                        void submitTaskFieldPatch(
-                          task,
-                          'assignee_member_id',
-                          e.target.value,
-                          task.assignee_version
-                        )
-                      }
-                      disabled={saveState === 'saving'}
-                    >
-                      <option value="">未指派</option>
-                      {snapshot.assignees.map((a) => (
-                        <option key={a.id} value={a.id}>
-                          {a.display_name}（{a.role === 'pm' ? 'PM' : '組員'}）
-                        </option>
-                      ))}
-                    </select>
-
-                    <label className="muted" style={{ marginLeft: 8 }}>
-                      期限：
-                    </label>
-                    <input
-                      type="date"
-                      data-testid="task-duedate-input"
-                      value={dueDateDrafts[task.id] ?? task.due_date ?? ''}
-                      onChange={(e) => {
-                        dirtyDueDateRef.current[task.id] = true;
-                        setDueDateDrafts((prev) => ({
-                          ...prev,
-                          [task.id]: e.target.value,
-                        }));
-                      }}
-                    />
-                    <button
-                      type="button"
-                      data-testid="task-duedate-save"
-                      onClick={() =>
-                        void submitTaskFieldPatch(
-                          task,
-                          'due_date',
-                          dueDateDrafts[task.id] ?? '',
-                          dueDateBaselines[task.id] ?? task.due_date_version
-                        )
-                      }
-                      disabled={saveState === 'saving'}
-                    >
-                      儲存期限 (v{dueDateBaselines[task.id] ?? task.due_date_version})
-                    </button>
-                  </div>
-
-                  <div className="row">
-                    <label className="muted">任務名稱：</label>
-                    <input
-                      data-testid="task-title-input"
-                      style={{ flex: '1 1 240px' }}
-                      value={titleDrafts[task.id] ?? task.title}
-                      onChange={(e) => {
-                        dirtyTitleRef.current[task.id] = true;
-                        setTitleDrafts((prev) => ({
-                          ...prev,
-                          [task.id]: e.target.value,
-                        }));
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="secondary"
-                      data-testid="task-title-save"
-                      onClick={() =>
-                        void submitTaskFieldPatch(
-                          task,
-                          'title',
-                          titleDrafts[task.id] ?? '',
-                          titleBaselines[task.id] ?? task.title_version
-                        )
-                      }
-                      disabled={saveState === 'saving'}
-                    >
-                      更新名稱
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Shared Progress Reporting Section (Member & PM) */}
-              <div
-                style={{
-                  borderTop: '1px solid #eef2f6',
-                  paddingTop: 10,
-                  marginBottom: 10,
-                }}
-              >
-                <div className="row" style={{ marginBottom: 8 }}>
-                  <label className="muted">進度狀態：</label>
-                  <select
-                    data-testid="task-progress-select"
-                    value={task.progress_status}
-                    onChange={(e) =>
-                      void submitTaskFieldPatch(
-                        task,
-                        'progress_status',
-                        e.target.value,
-                        task.progress_status_version
-                      )
-                    }
-                    disabled={saveState === 'saving'}
-                  >
-                    <option value="todo">待開始</option>
-                    <option value="in_progress">進行中</option>
-                    <option value="blocked">卡關中</option>
-                    <option value="done">已完成</option>
-                  </select>
-                  <span className="muted" data-testid="task-progress-note-committed">
-                    目前進度說明：{task.progress_note || '（尚無回報）'}
-                  </span>
-                </div>
-
-                <div className="row">
-                  <input
-                    data-testid="task-progress-note-input"
-                    style={{ flex: '1 1 280px' }}
-                    value={progressNoteDrafts[task.id] ?? task.progress_note ?? ''}
-                    onChange={(e) => {
-                      dirtyProgressNoteRef.current[task.id] = true;
-                      setProgressNoteDrafts((prev) => ({
-                        ...prev,
-                        [task.id]: e.target.value,
-                      }));
-                    }}
-                    placeholder="輸入最新進度回報或卡關說明..."
-                  />
-                  <button
-                    type="button"
-                    data-testid="task-progress-note-save"
-                    onClick={() =>
-                      void submitTaskFieldPatch(
-                        task,
-                        'progress_note',
-                        progressNoteDrafts[task.id] ?? '',
-                        progressNoteBaselines[task.id] ?? task.progress_note_version
-                      )
-                    }
-                    disabled={saveState === 'saving'}
-                  >
-                    更新進度說明
-                  </button>
-                </div>
-              </div>
-
-              {/* Subtasks Checklist */}
-              <div style={{ borderTop: '1px solid #eef2f6', paddingTop: 10 }}>
-                <div className="muted" style={{ marginBottom: 6 }}>
-                  子任務清單（共 {taskSubtasks.length} 項，勾選立即自動儲存）：
-                </div>
-                {taskSubtasks.map((st) => (
-                  <label
-                    key={st.id}
-                    className="row"
-                    data-testid={`subtask-row-${st.id}`}
-                    style={{ marginBottom: 6, cursor: 'pointer' }}
-                  >
-                    <input
-                      type="checkbox"
-                      data-testid={`subtask-checkbox-${st.id}`}
-                      checked={st.completed}
-                      onChange={() => void handleToggleSubtask(st)}
-                    />
-                    <span
-                      data-testid="subtask-title"
-                      style={{
-                        textDecoration: st.completed ? 'line-through' : 'none',
-                        color: st.completed ? '#64748b' : '#0f172a',
-                      }}
-                    >
-                      {st.title}
-                    </span>
-                  </label>
-                ))}
-
-                <form
-                  onSubmit={(e) => void handleAddSubtask(e, task.id)}
-                  className="row"
-                  style={{ marginTop: 8 }}
-                >
-                  <input
-                    data-testid="new-subtask-input"
-                    style={{ flex: '1 1 220px' }}
-                    value={pendingSub?.title ?? ''}
-                    onChange={(e) =>
-                      handlePendingSubtaskInput(task.id, e.target.value)
-                    }
-                    placeholder="新增子任務..."
-                  />
-                  <button
-                    type="submit"
-                    className="secondary"
-                    data-testid="add-subtask-btn"
-                    disabled={saveState === 'saving'}
-                  >
-                    {pendingSub?.failed ? '重試新增子任務' : '新增子任務'}
-                  </button>
-                </form>
-              </div>
-
-              {/* Optional PM Planning Draft (collapsible) */}
-              {isPm && (
-                <details style={{ marginTop: 10 }}>
-                  <summary>
-                    PM 期限規劃草稿（確認發布前不影響正式期限）
-                  </summary>
-                  <div
-                    data-testid="pm-draft-panel"
-                    style={{
-                      marginTop: 8,
-                      padding: 10,
-                      borderRadius: 6,
-                      background: '#f8fafc',
-                      border: '1px solid #cbd5e1',
-                    }}
-                  >
-                    <div className="muted" style={{ marginBottom: 6 }}>
-                      {activeDraft
-                        ? `進行中草稿（v${activeDraft.draft_version}，基線期限 v${activeDraft.base_due_date_version}，草稿期限 ${activeDraft.draft_due_date ?? '未設定'}）`
-                        : `尚未建立草稿（基線期限 v${task.due_date_version}）`}
-                    </div>
-                    <div className="row" style={{ marginBottom: 6 }}>
-                      <input
-                        type="date"
-                        data-testid="draft-duedate-input"
-                        value={planDraftDateInputs[task.id] ?? ''}
-                        onChange={(e) => {
-                          dirtyPlanDraftRef.current[task.id] = true;
-                          setPlanDraftDateInputs((prev) => ({
-                            ...prev,
-                            [task.id]: e.target.value,
-                          }));
-                        }}
-                      />
-                      <input
-                        data-testid="draft-note-input"
-                        style={{ flex: '1 1 200px' }}
-                        value={planDraftNoteInputs[task.id] ?? ''}
-                        onChange={(e) => {
-                          dirtyPlanDraftRef.current[task.id] = true;
-                          setPlanDraftNoteInputs((prev) => ({
-                            ...prev,
-                            [task.id]: e.target.value,
-                          }));
-                        }}
-                        placeholder="草稿備註（選填）"
-                      />
-                    </div>
-                    <div className="row">
-                      <button
-                        type="button"
-                        className="secondary"
-                        data-testid="save-draft-btn"
-                        onClick={() => void handleSavePlanDraft(task, activeDraft)}
-                        disabled={saveState === 'saving'}
-                      >
-                        儲存草稿
-                      </button>
-                      {activeDraft && (
-                        <button
-                          type="button"
-                          data-testid="publish-draft-btn"
-                          onClick={() => void handlePublishPlanDraft(task, activeDraft)}
-                          disabled={saveState === 'saving'}
-                        >
-                          確認發布草稿期限
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </details>
-              )}
+        {/* 獨立專案 Deadline 倒數 */}
+        <div data-testid="sidebar-deadline">
+          {project.deadline && daysUntilDeadline !== null ? (
+            <div className="cd">
+              <b>{Math.abs(daysUntilDeadline)}</b>
+              <span>
+                {daysUntilDeadline >= 0
+                  ? `天後 ${project.deadline_label || 'Deadline'}`
+                  : `天前已過 ${project.deadline_label || 'Deadline'}`}
+                <br />
+                <span style={{ color: 'var(--ink3)' }}>
+                  {formatYMDW(project.deadline)}
+                </span>
+              </span>
             </div>
-          );
-        })}
-      </div>
-
-      {isPm && (
-        <div className="card" data-testid="pm-members-card">
-          <h2>組員管理與專屬邀請連結</h2>
-          <p className="muted">
-            新增組員後即可在上方派工指定負責人，並產生該組員的專屬連結（點連結免登入直入任務板，7 天有效，可隨時撤銷）。
-          </p>
-
-          <form onSubmit={handleAddMember} className="row" style={{ marginBottom: 14 }}>
-            <input
-              data-testid="new-member-input"
-              value={newMemberName}
-              onChange={(e) => setNewMemberName(e.target.value)}
-              placeholder="輸入組員姓名／角色（例如：組員 A - 設計）"
-            />
-            <button
-              type="submit"
-              data-testid="add-member-btn"
-              disabled={saveState === 'saving'}
-            >
-              新增組員
-            </button>
-          </form>
-
-          {nonPmMembers.length === 0 ? (
-            <p className="muted">尚未新增組員，請先新增組員以便派工與發送專屬連結。</p>
           ) : (
-            <div style={{ marginBottom: 16 }}>
-              {nonPmMembers.map((member) => (
-                <div
-                  key={member.id}
-                  className="row"
-                  style={{
-                    justifyContent: 'space-between',
-                    borderTop: '1px solid #e2e8f0',
-                    padding: '8px 0',
-                  }}
-                >
-                  <strong>{member.display_name}</strong>
-                  <button
-                    type="button"
-                    data-testid={`generate-invite-${member.display_name}`}
-                    onClick={() => void handleGenerateInvite(member)}
-                    disabled={saveState === 'saving'}
-                  >
-                    產生專屬連結
-                  </button>
-                </div>
-              ))}
-            </div>
+            <div style={{ fontSize: 20, fontWeight: 700 }}>無固定期限</div>
           )}
+        </div>
 
-          {generatedLinks.length > 0 && (
-            <div style={{ marginBottom: 16 }}>
-              <h3>本次產生的組員專屬連結（請複製後私下傳給對應組員）</h3>
-              {generatedLinks.map((item) => (
-                <div
-                  key={item.invitationId}
-                  style={{
-                    background: '#f8fafc',
-                    border: '1px solid #cbd5e1',
-                    borderRadius: 6,
-                    padding: 10,
-                    marginBottom: 8,
-                  }}
-                >
-                  <div className="row" style={{ justifyContent: 'space-between' }}>
-                    <strong>{item.memberName}</strong>
-                    <button
-                      type="button"
-                      className="secondary"
-                      onClick={() => void copyLink(item.invitationId, item.inviteUrl)}
-                    >
-                      {copiedId === item.invitationId ? '已複製' : '複製連結'}
-                    </button>
-                  </div>
-                  <code
-                    data-testid={`invite-url-${item.memberName}`}
-                    style={{
-                      display: 'block',
-                      wordBreak: 'break-all',
-                      fontSize: '0.8rem',
-                      marginTop: 6,
-                    }}
-                  >
-                    {item.inviteUrl}
-                  </code>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {(snapshot.invitations ?? []).length > 0 && (
-            <>
-              <h3>已發放的專屬連結（共 {(snapshot.invitations ?? []).length} 筆）</h3>
-              {(snapshot.invitations ?? []).map((inv) => {
-                const isRevoked = Boolean(inv.revoked_at);
-                const mName = assigneeMap.get(inv.member_id) ?? inv.member_id;
+        {/* 里程碑達成進度 */}
+        <div>
+          <div className="msh">
+            <b>里程碑達成</b>
+            <span>
+              {totalMiles ? `${acceptedMiles}／${totalMiles} 已驗收` : '尚無里程碑'}
+            </span>
+          </div>
+          <div className="pct">
+            <b>{totalMiles ? `${pct}%` : '—'}</b>
+            <span>
+              <i style={{ width: `${pct}%` }} />
+            </span>
+          </div>
+          {phases.length === 0 ? (
+            <p style={{ fontSize: 14, color: 'var(--ink3)' }}>
+              尚未設定階段與里程碑
+            </p>
+          ) : (
+            <div className="lad">
+              {phases.map((ph) => {
+                const phMiles = sortedMilesOf(ph.id);
                 return (
-                  <div
-                    key={inv.id}
-                    className="row"
-                    style={{
-                      justifyContent: 'space-between',
-                      borderTop: '1px solid #e2e8f0',
-                      padding: '8px 0',
-                    }}
-                  >
-                    <div>
-                      <strong>{mName}</strong>{' '}
-                      <span className={`badge ${isRevoked ? 'err' : 'ok'}`}>
-                        {isRevoked ? '已撤銷' : '有效中'}
-                      </span>
-                      <div className="muted">
-                        到期：{new Date(inv.expires_at).toLocaleString('zh-TW')}
-                      </div>
-                    </div>
-                    {!isRevoked && (
-                      <button
-                        type="button"
-                        className="danger"
-                        data-testid={`revoke-invite-${inv.id}`}
-                        onClick={() => void handleRevokeInvitation(inv.id)}
-                        disabled={saveState === 'saving'}
-                      >
-                        撤銷連結
-                      </button>
+                  <div key={ph.id} style={{ marginBottom: 12 }}>
+                    <div className="lph">{ph.name || '未命名階段'}</div>
+                    {phMiles.length === 0 ? (
+                      <p style={{ fontSize: 13, color: 'var(--mute)', margin: '2px 0' }}>
+                        尚無里程碑
+                      </p>
+                    ) : (
+                      phMiles.map((m) => {
+                        const isNext = nextMilestone && nextMilestone.id === m.id;
+                        const cls =
+                          m.st === 'ok'
+                            ? 'ok'
+                            : m.st === 'fix'
+                              ? 'fx'
+                              : isNext
+                                ? 'nx'
+                                : '';
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            className={`lms ${cls}`}
+                            onClick={() => {
+                              setMilestoneDrawerId(m.id);
+                              setMsChoice(null);
+                              setMsNote('');
+                            }}
+                          >
+                            <i className="nd" />
+                            {m.name || '未命名里程碑'}
+                            {m.st === 'fix' ? (
+                              <small>需修正</small>
+                            ) : isNext ? (
+                              <small>
+                                {m.date
+                                  ? `${formatMD(m.date)}・還有 ${diffDays(today, m.date)} 天`
+                                  : '未排程'}
+                              </small>
+                            ) : m.st !== 'ok' && !m.date ? (
+                              <small className="mu">未排程</small>
+                            ) : null}
+                          </button>
+                        );
+                      })
                     )}
                   </div>
                 );
               })}
-            </>
+            </div>
           )}
         </div>
+      </aside>
+
+      {/* ===== 右側主區：本週目標、甘特圖、任務清單 ===== */}
+      <main className="main">
+        <div className="mainin">
+          {/* 本週目標區 */}
+          <section aria-label="本週目標">
+            <div className="wkr">
+              <span className="l">
+                本週　{formatMD(wkS)}–{formatMD(wkE)}
+              </span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 12 }}>
+                {saveState === 'saving' && (
+                  <span
+                    className="saved"
+                    data-testid="save-state"
+                    style={{ color: 'var(--brand)' }}
+                  >
+                    儲存中...
+                  </span>
+                )}
+                {saveState === 'saved' && (
+                  <span
+                    className="saved"
+                    data-testid="save-state"
+                    style={{ color: 'var(--ok)' }}
+                  >
+                    已儲存
+                  </span>
+                )}
+                {saveState === 'error' && (
+                  <span
+                    className="saved"
+                    data-testid="save-state"
+                    style={{ color: 'var(--warn)' }}
+                  >
+                    儲存失敗
+                  </span>
+                )}
+                <span className="actor-pill" data-testid="actor-badge">
+                  {isPm ? 'PM' : '組員'}｜{snapshot.actor.displayName}
+                </span>
+              </span>
+            </div>
+
+            {weekEditing ? (
+              <form onSubmit={handleSaveWeeklyGoal} className="wf">
+                <input
+                  className="fi"
+                  value={weekGoalInput}
+                  onChange={(e) => setWeekGoalInput(e.target.value)}
+                  placeholder="輸入本週主要目標"
+                  style={{ fontSize: 18, fontWeight: 700, borderRadius: 10 }}
+                />
+                <input
+                  className="fi"
+                  value={weekNoteInput}
+                  onChange={(e) => setWeekNoteInput(e.target.value)}
+                  placeholder="補充說明（選填）"
+                  style={{ borderRadius: 10 }}
+                />
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button className="btn dark" type="submit" disabled={saveState === 'saving'}>
+                    儲存
+                  </button>
+                  <button
+                    className="btn"
+                    type="button"
+                    onClick={() => setWeekEditing(false)}
+                  >
+                    取消
+                  </button>
+                </div>
+              </form>
+            ) : project.weekly_goal ? (
+              <>
+                <div className="wg">
+                  <p>{project.weekly_goal}</p>
+                  {isPm && (
+                    <button
+                      className="link"
+                      type="button"
+                      onClick={() => {
+                        setWeekGoalInput(project.weekly_goal);
+                        setWeekNoteInput(project.weekly_note);
+                        setWeekEditing(true);
+                      }}
+                    >
+                      編輯
+                    </button>
+                  )}
+                </div>
+                {project.weekly_note && <p className="wn">{project.weekly_note}</p>}
+              </>
+            ) : (
+              <div className="wg">
+                <p className="none">尚未設定本週目標</p>
+                {isPm && (
+                  <button
+                    className="link"
+                    type="button"
+                    style={{ fontSize: 15 }}
+                    onClick={() => {
+                      setWeekGoalInput('');
+                      setWeekNoteInput('');
+                      setWeekEditing(true);
+                    }}
+                  >
+                    ＋ 設定本週目標
+                  </button>
+                )}
+              </div>
+            )}
+
+            {blockedTasks.length > 0 && (
+              <div className="wl">
+                <button
+                  type="button"
+                  className="bk"
+                  onClick={() => {
+                    setFilterMember('all');
+                    setOpenTaskId(blockedTasks[0].id);
+                  }}
+                >
+                  {blockedTasks.length} 項卡關 ›
+                </button>
+              </div>
+            )}
+
+            {feedback && (
+              <p
+                data-testid="feedback-message"
+                style={{ fontSize: 13, color: 'var(--ink3)', marginTop: 8 }}
+              >
+                {feedback}
+              </p>
+            )}
+
+            {conflict && (
+              <div className="conflict-box" data-testid="conflict-panel">
+                <p style={{ fontWeight: 700, color: 'var(--warn)', marginBottom: 6 }}>
+                  {FIELD_LABELS[conflict.field]}剛被他人更新，請確認要採用哪個版本
+                </p>
+                <p style={{ fontSize: 14, marginBottom: 4 }}>
+                  目前最新內容：
+                  <strong data-testid="conflict-latest-value">
+                    {conflict.latestValue || '（空白）'}
+                  </strong>
+                </p>
+                <p style={{ fontSize: 14, marginBottom: 12 }}>
+                  你的待送出內容：
+                  <strong data-testid="conflict-pending-value">
+                    {conflict.pendingValue || '（空白）'}
+                  </strong>
+                </p>
+                <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="conflict-keep-current"
+                    onClick={handleConflictKeepCurrent}
+                  >
+                    保留現況
+                  </button>
+                  <button
+                    type="button"
+                    className="btn dark"
+                    data-testid="conflict-reconfirm"
+                    onClick={() => void handleConflictReconfirm()}
+                  >
+                    以我的內容更新
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* 任務清單（原型主頁：本週目標後先看任務或時程；依使用者指示先看本週目標和任務，再接甘特圖） */}
+          <section className="hsec" aria-label="任務">
+            <div className="hsech">
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: 14 }}>
+                <h2>任務</h2>
+                {isPm && (
+                  <Link
+                    href={`/project/${project.id}/plan?step=4`}
+                    style={{ fontSize: 14, fontWeight: 500 }}
+                  >
+                    ＋ 到規劃頁新增任務
+                  </Link>
+                )}
+              </div>
+              <div className="chips">
+                <button
+                  type="button"
+                  className={`chip ${filterMember === 'all' ? 'on' : ''}`}
+                  onClick={() => setFilterMember('all')}
+                >
+                  全部
+                </button>
+                {snapshot.assignees.map((m, idx) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className={`avb ${
+                      filterMember === m.id
+                        ? 'on'
+                        : filterMember === 'all'
+                          ? ''
+                          : 'dim'
+                    }`}
+                    style={{ background: avatarColorFor(m.id, idx) }}
+                    title={m.display_name}
+                    aria-label={m.display_name}
+                    onClick={() =>
+                      setFilterMember((prev) => (prev === m.id ? 'all' : m.id))
+                    }
+                  >
+                    {(m.display_name || '?')[0]}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {filteredTasks.length === 0 ? (
+              <div className="tempty">
+                <span>
+                  {snapshot.tasks.length === 0
+                    ? '尚無主要任務'
+                    : '這位成員目前沒有被指派的任務'}
+                </span>
+                {isPm && snapshot.tasks.length === 0 && (
+                  <Link
+                    href={`/project/${project.id}/plan?step=4`}
+                    className="btn"
+                    style={{ textDecoration: 'none' }}
+                  >
+                    到規劃流程新增
+                  </Link>
+                )}
+              </div>
+            ) : (
+              <div className="tl">
+                {filteredTasks.map((t) => {
+                  const isOpen = openTaskId === t.id;
+                  const taskSubs = snapshot.subtasks.filter(
+                    (s) => s.task_id === t.id
+                  );
+                  const subDone = taskSubs.filter((s) => s.completed).length;
+                  const subTotal = taskSubs.length;
+                  const isDone = t.progress_status === 'done';
+                  const isBlocked =
+                    (Boolean(t.blocker) || t.progress_status === 'blocked') && !isDone;
+                  const ownerName = t.assignee_member_id
+                    ? assigneeMap.get(t.assignee_member_id) ?? '未分配'
+                    : '未分配';
+                  const linkedMs = t.milestone_id
+                    ? milestoneMap.get(t.milestone_id) ?? null
+                    : null;
+                  const pendingSub = pendingSubtasks[t.id];
+
+                  return (
+                    <div
+                      key={t.id}
+                      className="tw"
+                      data-testid={`task-row-${t.id}`}
+                    >
+                      {/* 預設收合列：只顯示名稱、子任務數、負責人、期限與狀態（不顯示版本號） */}
+                      <div className="tr">
+                        <span>
+                          {isDone ? (
+                            <i className="tbox ok" aria-label="已完成">
+                              <IconTick />
+                            </i>
+                          ) : (
+                            <i className="tbox" aria-label="進行中" />
+                          )}
+                        </span>
+                        <button
+                          className="tname"
+                          type="button"
+                          data-testid={`task-toggle-${t.id}`}
+                          aria-expanded={isOpen}
+                          onClick={() =>
+                            setOpenTaskId((prev) => (prev === t.id ? null : t.id))
+                          }
+                        >
+                          <span className={`n ${isDone ? 'ok' : ''}`}>{t.title}</span>
+                          {isBlocked && <span className="flag">卡關</span>}
+                        </button>
+                        <button
+                          className={`tcnt ${isOpen ? 'open' : ''}`}
+                          type="button"
+                          aria-label={isOpen ? '收合任務' : '展開任務'}
+                          onClick={() =>
+                            setOpenTaskId((prev) => (prev === t.id ? null : t.id))
+                          }
+                        >
+                          <IconRight />
+                          {subTotal ? `${subDone}/${subTotal}` : '—'}
+                        </button>
+                        <span className="c" data-testid={`task-owner-${t.id}`}>
+                          {ownerName}
+                        </span>
+                        <span className="c" data-testid={`task-due-${t.id}`}>
+                          {isDone
+                            ? '已交付'
+                            : t.due_date
+                              ? formatMD(t.due_date)
+                              : '未排程'}
+                        </span>
+                        <span
+                          className={`st-tag ${t.progress_status}`}
+                          data-testid={`task-status-${t.id}`}
+                        >
+                          {STATUS_LABELS[t.progress_status]}
+                        </span>
+                      </div>
+
+                      {/* 點開才顯示編輯、回報與子任務 */}
+                      {isOpen && (
+                        <div className="td" data-testid={`task-detail-${t.id}`}>
+                          <div className="tmeta">
+                            <span>
+                              負責人　<b>{ownerName}</b>
+                            </span>
+                            <span>
+                              排程　
+                              <b>
+                                {t.start_date && t.due_date
+                                  ? `${formatMDW(t.start_date)} – ${formatMDW(t.due_date)}`
+                                  : t.due_date
+                                    ? `期限 ${formatMDW(t.due_date)}`
+                                    : '未排程'}
+                              </b>
+                            </span>
+                            {linkedMs && (
+                              <span>
+                                里程碑　<b>{linkedMs.name}</b>
+                              </span>
+                            )}
+                          </div>
+
+                          {/* PM 專用編輯區：負責人、開始日、期限、名稱（改日期絕不影響專案 Deadline） */}
+                          {isPm && (
+                            <div
+                              style={{
+                                background: 'var(--bg)',
+                                borderRadius: 12,
+                                padding: '12px 14px',
+                                marginBottom: 14,
+                              }}
+                            >
+                              <div className="prow" style={{ marginBottom: 8 }}>
+                                <span>負責人</span>
+                                <select
+                                  className="fi sm"
+                                  data-testid="detail-assignee-select"
+                                  style={{ width: 150 }}
+                                  value={t.assignee_member_id ?? ''}
+                                  onChange={(e) =>
+                                    void submitTaskFieldPatch(
+                                      t,
+                                      'assignee_member_id',
+                                      e.target.value
+                                    )
+                                  }
+                                >
+                                  <option value="">未分配</option>
+                                  {snapshot.assignees.map((a) => (
+                                    <option key={a.id} value={a.id}>
+                                      {a.display_name}
+                                    </option>
+                                  ))}
+                                </select>
+
+                                <span>開始日</span>
+                                <input
+                                  className="fi sm"
+                                  type="date"
+                                  data-testid="detail-start-date-input"
+                                  value={startDateDrafts[t.id] ?? t.start_date ?? ''}
+                                  onChange={(e) => {
+                                    dirtyRef.current.start_date[t.id] = true;
+                                    setStartDateDrafts((p) => ({
+                                      ...p,
+                                      [t.id]: e.target.value,
+                                    }));
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  data-testid="detail-start-date-save"
+                                  style={{ minHeight: 36, padding: '4px 12px', fontSize: 13 }}
+                                  onClick={() =>
+                                    void submitTaskFieldPatch(
+                                      t,
+                                      'start_date',
+                                      startDateDrafts[t.id] ?? ''
+                                    )
+                                  }
+                                >
+                                  儲存開始日
+                                </button>
+
+                                <span>期限</span>
+                                <input
+                                  className="fi sm"
+                                  type="date"
+                                  data-testid="detail-due-date-input"
+                                  value={dueDateDrafts[t.id] ?? t.due_date ?? ''}
+                                  onChange={(e) => {
+                                    dirtyRef.current.due_date[t.id] = true;
+                                    setDueDateDrafts((p) => ({
+                                      ...p,
+                                      [t.id]: e.target.value,
+                                    }));
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  className="btn dark"
+                                  data-testid="detail-due-date-save"
+                                  style={{ minHeight: 36, padding: '4px 12px', fontSize: 13 }}
+                                  onClick={() =>
+                                    void submitTaskFieldPatch(
+                                      t,
+                                      'due_date',
+                                      dueDateDrafts[t.id] ?? ''
+                                    )
+                                  }
+                                >
+                                  儲存期限
+                                </button>
+                              </div>
+
+                              <div className="inl" style={{ padding: 0 }}>
+                                <input
+                                  className="fi sm"
+                                  data-testid="detail-title-input"
+                                  value={titleDrafts[t.id] ?? t.title}
+                                  onChange={(e) => {
+                                    dirtyRef.current.title[t.id] = true;
+                                    setTitleDrafts((p) => ({
+                                      ...p,
+                                      [t.id]: e.target.value,
+                                    }));
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  data-testid="detail-title-save"
+                                  style={{ minHeight: 36, padding: '4px 12px', fontSize: 13 }}
+                                  onClick={() =>
+                                    void submitTaskFieldPatch(
+                                      t,
+                                      'title',
+                                      titleDrafts[t.id] ?? ''
+                                    )
+                                  }
+                                >
+                                  更新名稱
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          {/* 進度與回報區（組員與 PM 皆可操作） */}
+                          <div className="tlk" style={{ marginTop: 0, paddingTop: 0, borderTop: 0 }}>
+                            <span>進度狀態</span>
+                            <div>
+                              <select
+                                className="fi sm"
+                                data-testid="detail-status-select"
+                                style={{ width: 150 }}
+                                value={t.progress_status}
+                                onChange={(e) =>
+                                  void submitTaskFieldPatch(
+                                    t,
+                                    'progress_status',
+                                    e.target.value
+                                  )
+                                }
+                              >
+                                <option value="todo">待開始</option>
+                                <option value="in_progress">進行中</option>
+                                <option value="blocked">卡關中</option>
+                                <option value="done">已完成</option>
+                              </select>
+                            </div>
+
+                            <span>進度回報</span>
+                            <div>
+                              <div className="inl" style={{ padding: 0 }}>
+                                <input
+                                  className="fi sm"
+                                  data-testid="detail-progress-note-input"
+                                  value={progressNoteDrafts[t.id] ?? t.progress_note ?? ''}
+                                  onChange={(e) => {
+                                    dirtyRef.current.progress_note[t.id] = true;
+                                    setProgressNoteDrafts((p) => ({
+                                      ...p,
+                                      [t.id]: e.target.value,
+                                    }));
+                                  }}
+                                  placeholder="填寫目前進度或交付連結說明"
+                                />
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  data-testid="detail-progress-note-save"
+                                  style={{ minHeight: 36, padding: '4px 14px', fontSize: 14 }}
+                                  onClick={() =>
+                                    void submitTaskFieldPatch(
+                                      t,
+                                      'progress_note',
+                                      progressNoteDrafts[t.id] ?? ''
+                                    )
+                                  }
+                                >
+                                  儲存回報
+                                </button>
+                              </div>
+                              {t.progress_note && (
+                                <div
+                                  data-testid="detail-progress-note-committed"
+                                  style={{
+                                    fontSize: 13,
+                                    color: 'var(--ink3)',
+                                    marginTop: 4,
+                                  }}
+                                >
+                                  目前紀錄：{t.progress_note}
+                                </div>
+                              )}
+                            </div>
+
+                            <span>卡關</span>
+                            <div>
+                              {t.blocker && blockerEditingId !== t.id ? (
+                                <span
+                                  style={{
+                                    display: 'inline-flex',
+                                    gap: 12,
+                                    alignItems: 'center',
+                                    flexWrap: 'wrap',
+                                  }}
+                                >
+                                  <span style={{ color: 'var(--warn)' }}>{t.blocker}</span>
+                                  <button
+                                    className="ul"
+                                    type="button"
+                                    style={{ textDecoration: 'none' }}
+                                    onClick={() =>
+                                      void submitTaskFieldPatch(t, 'blocker', '')
+                                    }
+                                  >
+                                    已解除
+                                  </button>
+                                </span>
+                              ) : blockerEditingId === t.id ? (
+                                <div className="inl" style={{ padding: 0 }}>
+                                  <input
+                                    className="fi sm"
+                                    value={blockerDrafts[t.id] ?? ''}
+                                    onChange={(e) => {
+                                      dirtyRef.current.blocker[t.id] = true;
+                                      setBlockerDrafts((p) => ({
+                                        ...p,
+                                        [t.id]: e.target.value,
+                                      }));
+                                    }}
+                                    placeholder="卡在哪裡、需要誰協助"
+                                  />
+                                  <button
+                                    type="button"
+                                    className="btn dark"
+                                    style={{ minHeight: 36, padding: '4px 14px', fontSize: 14 }}
+                                    onClick={() =>
+                                      void submitTaskFieldPatch(
+                                        t,
+                                        'blocker',
+                                        blockerDrafts[t.id] ?? ''
+                                      )
+                                    }
+                                  >
+                                    送出
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="link"
+                                    style={{ color: 'var(--ink3)' }}
+                                    onClick={() => setBlockerEditingId(null)}
+                                  >
+                                    取消
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="link"
+                                  onClick={() => setBlockerEditingId(t.id)}
+                                >
+                                  回報卡關
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* 子任務清單 */}
+                          <div className="tsub">
+                            <div className="tsubh">
+                              <b>子任務</b>
+                              {subTotal > 0 && (
+                                <>
+                                  <span>
+                                    {subDone}/{subTotal}
+                                  </span>
+                                  <span className="bar">
+                                    <i
+                                      style={{
+                                        width: `${Math.round((subDone / subTotal) * 100)}%`,
+                                      }}
+                                    />
+                                  </span>
+                                </>
+                              )}
+                            </div>
+
+                            {taskSubs.map((st) => (
+                              <div key={st.id} className="sb">
+                                <label>
+                                  <input
+                                    type="checkbox"
+                                    data-testid={`subtask-checkbox-${st.id}`}
+                                    checked={st.completed}
+                                    onChange={() => void handleToggleSubtask(st)}
+                                  />
+                                  <span className={st.completed ? 'sd' : ''}>
+                                    {st.title}
+                                  </span>
+                                </label>
+                              </div>
+                            ))}
+
+                            {addingSubtaskFor === t.id ? (
+                              <form
+                                onSubmit={(e) => void handleAddSubtask(e, t.id)}
+                                className="inl"
+                              >
+                                <input
+                                  className="fi sm"
+                                  data-testid="detail-new-subtask-input"
+                                  value={pendingSub?.title ?? ''}
+                                  onChange={(e) =>
+                                    handlePendingSubtaskInput(t.id, e.target.value)
+                                  }
+                                  placeholder="子任務名稱"
+                                  autoComplete="off"
+                                />
+                                <button
+                                  className="btn dark"
+                                  type="submit"
+                                  data-testid="detail-new-subtask-save"
+                                  style={{ minHeight: 36, padding: '4px 14px', fontSize: 14 }}
+                                >
+                                  {pendingSub?.failed ? '重試新增' : '新增'}
+                                </button>
+                                <button
+                                  className="link"
+                                  type="button"
+                                  style={{ color: 'var(--ink3)' }}
+                                  onClick={() => setAddingSubtaskFor(null)}
+                                >
+                                  取消
+                                </button>
+                              </form>
+                            ) : (
+                              <button
+                                className="link"
+                                type="button"
+                                data-testid="detail-add-subtask-trigger"
+                                onClick={() => setAddingSubtaskFor(t.id)}
+                              >
+                                ＋ 新增子任務
+                              </button>
+                            )}
+                          </div>
+
+                          {/* 交付按鈕 */}
+                          <div className="tact">
+                            {isDone ? (
+                              <div className="dn">
+                                <b>已確認交付</b>
+                                <span>等待團隊共同驗收里程碑</span>
+                                <button
+                                  className="ul"
+                                  type="button"
+                                  onClick={() =>
+                                    void submitTaskFieldPatch(
+                                      t,
+                                      'progress_status',
+                                      'in_progress'
+                                    )
+                                  }
+                                >
+                                  撤回
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                className="deliver"
+                                type="button"
+                                onClick={() =>
+                                  void submitTaskFieldPatch(
+                                    t,
+                                    'progress_status',
+                                    'done'
+                                  )
+                                }
+                              >
+                                確認交付
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* 時程甘特圖（含獨立專案 Deadline 標線；移除 Deadline 後已排程任務仍正常顯示） */}
+          <section className="hsec" aria-label="時程">
+            <div className="hsech">
+              <h2>時程</h2>
+              {isPm && (
+                <Link
+                  href={`/project/${project.id}/plan?step=5`}
+                  style={{ fontSize: 14, fontWeight: 500 }}
+                >
+                  調整排程與期限 ›
+                </Link>
+              )}
+            </div>
+            <GanttChart
+              phases={phases}
+              milestones={milestones}
+              tasks={snapshot.tasks}
+              assignees={snapshot.assignees}
+              projectDeadline={project.deadline}
+              projectDeadlineLabel={project.deadline_label || 'Deadline'}
+              filterMemberId={filterMember}
+              isPm={isPm}
+              onEditSchedule={() =>
+                router.push(`/project/${project.id}/plan?step=5`)
+              }
+            />
+          </section>
+        </div>
+      </main>
+
+      {/* ===== PM 成員管理與專屬邀請連結抽屜 ===== */}
+      {isPm && memberDrawerOpen && (
+        <div className="ov" data-testid="member-mgmt-drawer">
+          <button
+            className="bg"
+            type="button"
+            aria-label="關閉成員管理"
+            onClick={() => setMemberDrawerOpen(false)}
+          />
+          <section className="dr" role="dialog" aria-modal="true" aria-label="成員管理">
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                marginBottom: 8,
+              }}
+            >
+              <h2>成員管理</h2>
+              <button
+                className="ib"
+                type="button"
+                aria-label="關閉"
+                onClick={() => setMemberDrawerOpen(false)}
+              >
+                <IconX />
+              </button>
+            </div>
+            <p style={{ fontSize: 14, color: 'var(--ink3)' }}>
+              新增組員並產生專屬連結（7 天有效，點連結即可免登入進入本專案主頁，可隨時撤銷）。
+            </p>
+
+            <div className="drs">
+              <h3>新增組員</h3>
+              <form onSubmit={handleAddMember} className="inl">
+                <input
+                  className="fi sm"
+                  data-testid="drawer-new-member-input"
+                  value={newMemberName}
+                  onChange={(e) => setNewMemberName(e.target.value)}
+                  placeholder="組員姓名"
+                  style={{ maxWidth: 160 }}
+                />
+                <input
+                  className="fi sm"
+                  value={newMemberSpecialty}
+                  onChange={(e) => setNewMemberSpecialty(e.target.value)}
+                  placeholder="專業（選填）"
+                  style={{ maxWidth: 140 }}
+                />
+                <button
+                  className="btn dark"
+                  type="submit"
+                  data-testid="drawer-add-member-btn"
+                  disabled={saveState === 'saving' || !newMemberName.trim()}
+                  style={{ minHeight: 38, padding: '4px 16px', fontSize: 14 }}
+                >
+                  加入
+                </button>
+              </form>
+            </div>
+
+            <div className="drs">
+              <h3>產生組員專屬連結</h3>
+              {nonPmMembers.length === 0 ? (
+                <p style={{ fontSize: 14, color: 'var(--mute)' }}>尚未新增組員。</p>
+              ) : (
+                nonPmMembers.map((m) => (
+                  <div
+                    key={m.id}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      padding: '8px 0',
+                      borderBottom: '1px solid var(--row)',
+                    }}
+                  >
+                    <div>
+                      <strong>{m.display_name}</strong>
+                      {m.specialty && (
+                        <span
+                          style={{
+                            fontSize: 13,
+                            color: 'var(--mute)',
+                            marginLeft: 8,
+                          }}
+                        >
+                          {m.specialty}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn"
+                      data-testid={`generate-invite-${m.display_name}`}
+                      style={{ minHeight: 34, padding: '4px 14px', fontSize: 13 }}
+                      onClick={() => void handleGenerateInvite(m)}
+                      disabled={saveState === 'saving'}
+                    >
+                      產生專屬連結
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+
+            {generatedLinks.length > 0 && (
+              <div className="drs">
+                <h3>剛產生的專屬連結（請複製私下傳給組員）</h3>
+                {generatedLinks.map((item) => (
+                  <div
+                    key={item.invitationId}
+                    style={{
+                      background: 'var(--bg)',
+                      borderRadius: 10,
+                      padding: 12,
+                      marginBottom: 10,
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        marginBottom: 6,
+                      }}
+                    >
+                      <strong>{item.memberName}</strong>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ minHeight: 32, padding: '2px 12px', fontSize: 13 }}
+                        onClick={() =>
+                          void copyLink(item.invitationId, item.inviteUrl)
+                        }
+                      >
+                        {copiedId === item.invitationId ? '已複製' : '複製連結'}
+                      </button>
+                    </div>
+                    <code
+                      data-testid={`invite-url-${item.memberName}`}
+                      style={{
+                        display: 'block',
+                        wordBreak: 'break-all',
+                        fontSize: 12,
+                        color: 'var(--ink2)',
+                      }}
+                    >
+                      {item.inviteUrl}
+                    </code>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {(snapshot.invitations ?? []).length > 0 && (
+              <div className="drs">
+                <h3>已發放的邀請紀錄</h3>
+                {(snapshot.invitations ?? []).map((inv) => {
+                  const revoked = Boolean(inv.revoked_at);
+                  const mName = assigneeMap.get(inv.member_id) ?? '組員';
+                  return (
+                    <div
+                      key={inv.id}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        padding: '8px 0',
+                        borderBottom: '1px solid var(--row)',
+                        gap: 8,
+                      }}
+                    >
+                      <div>
+                        <strong>{mName}</strong>{' '}
+                        <span className={`pill ${revoked ? 'fx' : 'ok'}`}>
+                          {revoked ? '已撤銷' : '有效中'}
+                        </span>
+                        <div style={{ fontSize: 12, color: 'var(--mute)', marginTop: 2 }}>
+                          到期：{new Date(inv.expires_at).toLocaleDateString('zh-TW')}
+                        </div>
+                      </div>
+                      {!revoked && (
+                        <button
+                          type="button"
+                          className="btn danger"
+                          data-testid={`revoke-invite-${inv.id}`}
+                          style={{ minHeight: 34, padding: '4px 12px', fontSize: 13 }}
+                          onClick={() => void handleRevokeInvitation(inv.id)}
+                          disabled={saveState === 'saving'}
+                        >
+                          撤銷連結
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
       )}
-    </main>
+
+      {/* ===== 里程碑驗收抽屜 ===== */}
+      {activeMilestoneDrawer && (
+        <div className="ov">
+          <button
+            className="bg"
+            type="button"
+            aria-label="關閉里程碑面板"
+            onClick={() => setMilestoneDrawerId(null)}
+          />
+          <section className="dr" role="dialog" aria-modal="true" aria-label="里程碑驗收">
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+              }}
+            >
+              <span style={{ fontSize: 13, color: 'var(--ink3)', fontWeight: 700 }}>
+                {phases.find((x) => x.id === activeMilestoneDrawer.ph)?.name || ''}
+              </span>
+              <button
+                className="ib"
+                type="button"
+                aria-label="關閉"
+                onClick={() => setMilestoneDrawerId(null)}
+              >
+                <IconX />
+              </button>
+            </div>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: 12,
+                marginTop: 6,
+              }}
+            >
+              <div style={{ flex: 1 }}>
+                <h2>{activeMilestoneDrawer.name || '未命名里程碑'}</h2>
+                <div style={{ fontSize: 14, color: 'var(--ink3)', marginTop: 2 }}>
+                  {activeMilestoneDrawer.date
+                    ? `預計 ${formatMDW(activeMilestoneDrawer.date)} 達成`
+                    : '尚未設定目標日期'}
+                </div>
+              </div>
+              <span
+                className={`pill ${
+                  activeMilestoneDrawer.st === 'ok'
+                    ? 'ok'
+                    : activeMilestoneDrawer.st === 'fix'
+                      ? 'fx'
+                      : ''
+                }`}
+              >
+                {activeMilestoneDrawer.st === 'ok'
+                  ? '已驗收通過'
+                  : activeMilestoneDrawer.st === 'fix'
+                    ? '需修正'
+                    : '待驗收'}
+              </span>
+            </div>
+
+            {activeMilestoneDrawer.cr && (
+              <div className="drs">
+                <h3>驗收標準</h3>
+                <p style={{ fontSize: 14, color: 'var(--ink2)' }}>
+                  {activeMilestoneDrawer.cr}
+                </p>
+              </div>
+            )}
+
+            <div className="drs">
+              <h3>相關主要任務</h3>
+              {snapshot.tasks
+                .filter((t) => t.milestone_id === activeMilestoneDrawer.id)
+                .map((t) => {
+                  const done = t.progress_status === 'done';
+                  return (
+                    <div key={t.id} className="rel">
+                      <span className={`ic ${done ? 'ok' : ''}`}>
+                        {done && <IconTick />}
+                      </span>
+                      <span style={{ flex: 1 }}>
+                        {t.title}
+                        <span
+                          style={{
+                            fontSize: 13,
+                            color: 'var(--ink3)',
+                            marginLeft: 8,
+                          }}
+                        >
+                          {(t.assignee_member_id &&
+                            assigneeMap.get(t.assignee_member_id)) ||
+                            '未分配'}
+                        </span>
+                      </span>
+                      <span
+                        style={{
+                          fontSize: 13,
+                          color: done ? 'var(--ok)' : 'var(--ink3)',
+                        }}
+                      >
+                        {STATUS_LABELS[t.progress_status]}
+                      </span>
+                    </div>
+                  );
+                })}
+            </div>
+
+            {activeMilestoneDrawer.records.length > 0 && (
+              <div className="drs">
+                <h3>驗收紀錄</h3>
+                {activeMilestoneDrawer.records.map((r, i) => (
+                  <div key={i} style={{ padding: '6px 0' }}>
+                    <div style={{ display: 'flex', gap: 10, fontSize: 14 }}>
+                      <span style={{ color: 'var(--ink3)' }}>{r.when}</span>
+                      <strong
+                        style={{
+                          color: r.result === '通過' ? 'var(--ok)' : 'var(--warn)',
+                        }}
+                      >
+                        {r.result}
+                      </strong>
+                    </div>
+                    <div style={{ fontSize: 14, marginTop: 2 }}>
+                      {r.note || '（未填寫說明）'}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {isPm && activeMilestoneDrawer.st !== 'ok' && (
+              <div className="drs">
+                <h3>記錄驗收結果</h3>
+                <div className="choice">
+                  <button
+                    type="button"
+                    className="ps"
+                    aria-pressed={msChoice === 'pass'}
+                    onClick={() => setMsChoice('pass')}
+                  >
+                    驗收通過
+                  </button>
+                  <button
+                    type="button"
+                    className="fx"
+                    aria-pressed={msChoice === 'fix'}
+                    onClick={() => setMsChoice('fix')}
+                  >
+                    需修正
+                  </button>
+                </div>
+                <label className="lbl" htmlFor="ms-acc-note">
+                  決策紀錄（選填）
+                </label>
+                <textarea
+                  id="ms-acc-note"
+                  className="fi"
+                  value={msNote}
+                  onChange={(e) => setMsNote(e.target.value)}
+                  placeholder="會議共識或需修正事項"
+                />
+                <button
+                  type="button"
+                  className="deliver"
+                  style={{ marginTop: 14, maxWidth: 'none' }}
+                  disabled={!msChoice || saveState === 'saving'}
+                  onClick={() =>
+                    void handleSaveMilestoneAcceptance(activeMilestoneDrawer)
+                  }
+                >
+                  儲存驗收紀錄
+                </button>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+    </div>
   );
 }

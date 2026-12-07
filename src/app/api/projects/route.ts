@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import {
   getAuthenticatedMemberSession,
@@ -6,8 +5,11 @@ import {
 } from '@/lib/auth';
 import { verifySameOrigin } from '@/lib/csrf';
 import { createSupabaseAdminClient } from '@/lib/supabase/admin';
+import { normalizePlanJson } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export async function GET(request: NextRequest) {
   const pm = await getAuthenticatedPmUser();
@@ -20,7 +22,7 @@ export async function GET(request: NextRequest) {
       );
     }
     return NextResponse.json(
-      { error: 'Unauthorized: PM Google login required' },
+      { error: 'Unauthorized: PM login required' },
       { status: 401, headers: { 'Cache-Control': 'no-store' } }
     );
   }
@@ -28,7 +30,9 @@ export async function GET(request: NextRequest) {
   const admin = createSupabaseAdminClient();
   const { data: projects, error } = await admin
     .from('projects')
-    .select('id, name, owner_user_id, created_at, updated_at')
+    .select(
+      'id, name, purpose, deadline, deadline_label, planned, owner_user_id, created_at, updated_at'
+    )
     .eq('owner_user_id', pm.userId)
     .order('created_at', { ascending: false });
 
@@ -64,16 +68,21 @@ export async function POST(request: NextRequest) {
       );
     }
     return NextResponse.json(
-      { error: 'Unauthorized: PM Google login required' },
+      { error: 'Unauthorized: PM login required' },
       { status: 401, headers: { 'Cache-Control': 'no-store' } }
     );
   }
 
   let body: {
     name?: unknown;
-    initialTaskTitle?: unknown;
-    initialDueDate?: unknown;
-    initialSubtaskTitle?: unknown;
+    purpose?: unknown;
+    scopeIn?: unknown;
+    scopeOut?: unknown;
+    deliverable?: unknown;
+    deadline?: unknown;
+    deadlineLabel?: unknown;
+    planned?: unknown;
+    planJson?: unknown;
   };
   try {
     body = (await request.json()) as typeof body;
@@ -89,19 +98,16 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const initialTaskTitle =
-    typeof body.initialTaskTitle === 'string' && body.initialTaskTitle.trim()
-      ? body.initialTaskTitle.trim()
-      : '虛構測試任務 #1';
-  const initialDueDate =
-    typeof body.initialDueDate === 'string' &&
-    /^\d{4}-\d{2}-\d{2}$/.test(body.initialDueDate)
-      ? body.initialDueDate
-      : '2026-12-31';
-  const initialSubtaskTitle =
-    typeof body.initialSubtaskTitle === 'string' && body.initialSubtaskTitle.trim()
-      ? body.initialSubtaskTitle.trim()
-      : '虛構測試子任務 #1';
+  let deadline: string | null = null;
+  if (body.deadline !== undefined && body.deadline !== null && body.deadline !== '') {
+    if (typeof body.deadline !== 'string' || !DATE_RE.test(body.deadline.trim())) {
+      return NextResponse.json(
+        { error: 'deadline must be YYYY-MM-DD or null' },
+        { status: 400 }
+      );
+    }
+    deadline = body.deadline.trim();
+  }
 
   const admin = createSupabaseAdminClient();
   const { data: created, error: createErr } = await admin.rpc(
@@ -122,38 +128,34 @@ export async function POST(request: NextRequest) {
 
   const projectId: string = created.project.id;
 
-  const { data: task, error: taskErr } = await admin
-    .from('tasks')
-    .insert({
-      project_id: projectId,
-      title: initialTaskTitle,
-      due_date: initialDueDate,
-    })
+  const updateFields = {
+    purpose: typeof body.purpose === 'string' ? body.purpose.trim().slice(0, 1000) : '',
+    scope_in: typeof body.scopeIn === 'string' ? body.scopeIn.trim().slice(0, 1000) : '',
+    scope_out: typeof body.scopeOut === 'string' ? body.scopeOut.trim().slice(0, 1000) : '',
+    deliverable:
+      typeof body.deliverable === 'string' ? body.deliverable.trim().slice(0, 500) : '',
+    deadline,
+    deadline_label:
+      typeof body.deadlineLabel === 'string' && body.deadlineLabel.trim()
+        ? body.deadlineLabel.trim().slice(0, 40)
+        : 'Deadline',
+    planned: typeof body.planned === 'boolean' ? body.planned : false,
+    plan_json: normalizePlanJson(body.planJson),
+  };
+
+  const { data: updatedProject, error: updErr } = await admin
+    .from('projects')
+    .update(updateFields)
+    .eq('id', projectId)
+    .eq('owner_user_id', pm.userId)
     .select(
-      'id, project_id, title, title_version, due_date, due_date_version, updated_at'
+      'id, name, purpose, scope_in, scope_out, deliverable, deadline, deadline_label, weekly_goal, weekly_note, planned, plan_json, created_at, updated_at'
     )
     .single();
 
-  if (taskErr || !task) {
+  if (updErr || !updatedProject) {
     return NextResponse.json(
-      { error: taskErr?.message ?? 'Failed to create initial task' },
-      { status: 500, headers: { 'Cache-Control': 'no-store' } }
-    );
-  }
-
-  const { data: subtaskRpc, error: subErr } = await admin.rpc(
-    'poc_create_subtask_idempotent',
-    {
-      p_project_id: projectId,
-      p_task_id: task.id,
-      p_title: initialSubtaskTitle,
-      p_client_request_id: randomUUID(),
-    }
-  );
-
-  if (subErr || !subtaskRpc?.subtask) {
-    return NextResponse.json(
-      { error: subErr?.message ?? 'Failed to create initial subtask' },
+      { error: updErr?.message ?? 'Failed to initialize project metadata' },
       { status: 500, headers: { 'Cache-Control': 'no-store' } }
     );
   }
@@ -161,9 +163,7 @@ export async function POST(request: NextRequest) {
   return NextResponse.json(
     {
       ok: true,
-      project: created.project,
-      task,
-      subtask: subtaskRpc.subtask,
+      project: updatedProject,
     },
     { status: 201, headers: { 'Cache-Control': 'no-store' } }
   );

@@ -6,8 +6,10 @@ import { createSupabaseAdminClient } from '@/lib/supabase/admin';
 
 export const dynamic = 'force-dynamic';
 
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
 /**
- * PM-only: Create a new task with optional assignee, due date, and initial subtask.
+ * PM-only: Create a new task with optional milestone, assignee, start/due dates, and initial subtask.
  */
 export async function POST(
   request: NextRequest,
@@ -32,7 +34,9 @@ export async function POST(
 
   let body: {
     title?: unknown;
+    milestoneId?: unknown;
     assigneeMemberId?: unknown;
+    startDate?: unknown;
     dueDate?: unknown;
     initialSubtaskTitle?: unknown;
   };
@@ -50,8 +54,17 @@ export async function POST(
     );
   }
 
+  const milestoneId =
+    typeof body.milestoneId === 'string' && body.milestoneId.trim()
+      ? body.milestoneId.trim().slice(0, 80)
+      : null;
+
   let assigneeMemberId: string | null = null;
-  if (body.assigneeMemberId !== undefined && body.assigneeMemberId !== null && body.assigneeMemberId !== '') {
+  if (
+    body.assigneeMemberId !== undefined &&
+    body.assigneeMemberId !== null &&
+    body.assigneeMemberId !== ''
+  ) {
     if (
       typeof body.assigneeMemberId !== 'string' ||
       !UUID_REGEX.test(body.assigneeMemberId.trim())
@@ -64,12 +77,20 @@ export async function POST(
     assigneeMemberId = body.assigneeMemberId.trim();
   }
 
+  let startDate: string | null = null;
+  if (body.startDate !== undefined && body.startDate !== null && body.startDate !== '') {
+    if (typeof body.startDate !== 'string' || !DATE_RE.test(body.startDate.trim())) {
+      return NextResponse.json(
+        { error: 'startDate must be YYYY-MM-DD or null' },
+        { status: 400 }
+      );
+    }
+    startDate = body.startDate.trim();
+  }
+
   let dueDate: string | null = null;
   if (body.dueDate !== undefined && body.dueDate !== null && body.dueDate !== '') {
-    if (
-      typeof body.dueDate !== 'string' ||
-      !/^\d{4}-\d{2}-\d{2}$/.test(body.dueDate.trim())
-    ) {
+    if (typeof body.dueDate !== 'string' || !DATE_RE.test(body.dueDate.trim())) {
       return NextResponse.json(
         { error: 'dueDate must be YYYY-MM-DD or null' },
         { status: 400 }
@@ -103,14 +124,17 @@ export async function POST(
     .from('tasks')
     .insert({
       project_id: projectId,
+      milestone_id: milestoneId,
       title,
+      start_date: startDate,
       due_date: dueDate,
       assignee_member_id: assigneeMemberId,
       progress_status: 'todo',
       progress_note: '',
+      blocker: '',
     })
     .select(
-      'id, project_id, title, title_version, due_date, due_date_version, assignee_member_id, assignee_version, progress_status, progress_status_version, progress_note, progress_note_version, created_at, updated_at'
+      'id, project_id, milestone_id, title, title_version, start_date, start_date_version, due_date, due_date_version, assignee_member_id, assignee_version, progress_status, progress_status_version, progress_note, progress_note_version, blocker, blocker_version, created_at, updated_at'
     )
     .single();
 

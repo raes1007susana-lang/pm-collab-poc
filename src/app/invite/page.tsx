@@ -15,7 +15,7 @@ function extractFragmentToken(hash: string): string {
 export default function InviteExchangePage() {
   const router = useRouter();
   const [status, setStatus] = useState<'loading' | 'error'>('loading');
-  const [message, setMessage] = useState('正在驗證專屬邀請連結，請稍候...');
+  const [message, setMessage] = useState('正在驗證專屬連結並進入專案主頁...');
 
   useEffect(() => {
     let active = true;
@@ -23,7 +23,6 @@ export default function InviteExchangePage() {
     async function runExchange() {
       const token = extractFragmentToken(window.location.hash);
 
-      // Immediately strip the #token from the browser address bar & history
       if (window.location.hash) {
         window.history.replaceState(null, '', '/invite');
       }
@@ -75,20 +74,17 @@ export default function InviteExchangePage() {
   }, [router]);
 
   return (
-    <main>
-      <div className="card">
-        <h1>成員專屬連結驗證</h1>
+    <div className="loginbox">
+      <div className="sheet">
+        <h1 style={{ fontSize: 22, marginBottom: 8 }}>成員專屬連結驗證</h1>
         {status === 'loading' ? (
-          <p className="muted">{message}</p>
+          <p style={{ color: 'var(--ink3)' }}>{message}</p>
         ) : (
-          <>
-            <p>
-              <span className="badge err">無法進入專案</span>
-            </p>
-            <p>{message}</p>
-          </>
+          <p className="flash fx" style={{ marginTop: 8 }}>
+            {message}
+          </p>
         )}
       </div>
-    </main>
+    </div>
   );
 }

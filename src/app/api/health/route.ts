@@ -7,8 +7,8 @@ export async function GET() {
   return NextResponse.json(
     {
       ok: true,
-      service: 'collab-tool-internal-trial',
-      stage: 'internal-trial-v1',
+      service: 'collab-tool-prototype-integrated',
+      stage: 'prototype-v1',
       envConfigured: getEnvStatus(),
       timestamp: new Date().toISOString(),
     },

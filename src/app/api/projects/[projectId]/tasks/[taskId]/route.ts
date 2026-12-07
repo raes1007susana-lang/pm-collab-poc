@@ -7,13 +7,21 @@ export const dynamic = 'force-dynamic';
 
 const ALLOWED_FIELDS = new Set([
   'title',
+  'start_date',
   'due_date',
   'assignee_member_id',
   'progress_status',
   'progress_note',
+  'blocker',
+  'milestone_id',
 ]);
 
-const PM_ONLY_FIELDS = new Set(['due_date', 'assignee_member_id']);
+const PM_ONLY_FIELDS = new Set([
+  'start_date',
+  'due_date',
+  'assignee_member_id',
+  'milestone_id',
+]);
 
 const VALID_PROGRESS_STATUSES = new Set([
   'todo',
@@ -21,6 +29,8 @@ const VALID_PROGRESS_STATUSES = new Set([
   'blocked',
   'done',
 ]);
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export async function PATCH(
   request: NextRequest,
@@ -43,18 +53,55 @@ export async function PATCH(
     );
   }
 
-  let body: { field?: unknown; expectedVersion?: unknown; value?: unknown };
+  let body: {
+    field?: unknown;
+    expectedVersion?: unknown;
+    value?: unknown;
+    archive?: unknown;
+  };
   try {
     body = (await request.json()) as typeof body;
   } catch {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
   }
 
+  // PM-only soft archive (preserves zero-DELETE privilege on service_role)
+  if (body.archive === true) {
+    if (auth.actor.role !== 'pm') {
+      return NextResponse.json(
+        { error: '僅 PM 可移除任務', code: 'forbidden_pm_only_field' },
+        { status: 403, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+    const admin = createSupabaseAdminClient();
+    const { data, error } = await admin
+      .from('tasks')
+      .update({ archived_at: new Date().toISOString() })
+      .eq('id', taskId)
+      .eq('project_id', projectId)
+      .is('archived_at', null)
+      .select('id')
+      .maybeSingle();
+
+    if (error) {
+      return NextResponse.json({ error: error.message }, { status: 500 });
+    }
+    if (!data) {
+      return NextResponse.json({ error: 'Task not found' }, { status: 404 });
+    }
+    return NextResponse.json(
+      { ok: true, status: 'archived', taskId },
+      { status: 200, headers: { 'Cache-Control': 'no-store' } }
+    );
+  }
+
   const field = typeof body.field === 'string' ? body.field : '';
   const expectedVersion =
     typeof body.expectedVersion === 'number'
       ? Math.trunc(body.expectedVersion)
-      : NaN;
+      : field === 'milestone_id'
+        ? 1
+        : NaN;
 
   if (
     !ALLOWED_FIELDS.has(field) ||
@@ -67,11 +114,10 @@ export async function PATCH(
     );
   }
 
-  // Enforce PM-only planning/assignment fields
   if (PM_ONLY_FIELDS.has(field) && auth.actor.role !== 'pm') {
     return NextResponse.json(
       {
-        error: '僅 PM 可調整任務負責人或期限',
+        error: '僅 PM 可調整任務負責人、排程日期或所屬里程碑',
         code: 'forbidden_pm_only_field',
       },
       { status: 403, headers: { 'Cache-Control': 'no-store' } }
@@ -84,31 +130,44 @@ export async function PATCH(
     p_field: field,
     p_expected_version: expectedVersion,
     p_new_title: null,
+    p_new_start_date: null,
     p_new_due_date: null,
     p_new_assignee_member_id: null,
     p_new_progress_status: null,
     p_new_progress_note: null,
+    p_new_blocker: null,
+    p_new_milestone_id: null,
   };
 
   if (field === 'title') {
     if (typeof body.value !== 'string' || !body.value.trim()) {
+      return NextResponse.json({ error: '任務名稱不可為空' }, { status: 400 });
+    }
+    rpcParams.p_new_title = body.value.trim();
+  } else if (field === 'start_date') {
+    if (
+      body.value !== null &&
+      body.value !== '' &&
+      (typeof body.value !== 'string' || !DATE_RE.test(body.value))
+    ) {
       return NextResponse.json(
-        { error: '任務名稱不可為空' },
+        { error: 'start_date must be YYYY-MM-DD or null' },
         { status: 400 }
       );
     }
-    rpcParams.p_new_title = body.value.trim();
+    rpcParams.p_new_start_date = body.value ? body.value : null;
   } else if (field === 'due_date') {
     if (
       body.value !== null &&
-      (typeof body.value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(body.value))
+      body.value !== '' &&
+      (typeof body.value !== 'string' || !DATE_RE.test(body.value))
     ) {
       return NextResponse.json(
         { error: 'due_date must be YYYY-MM-DD or null' },
         { status: 400 }
       );
     }
-    rpcParams.p_new_due_date = body.value;
+    rpcParams.p_new_due_date = body.value ? body.value : null;
   } else if (field === 'assignee_member_id') {
     if (body.value !== null && body.value !== '') {
       if (typeof body.value !== 'string' || !UUID_REGEX.test(body.value)) {
@@ -135,11 +194,24 @@ export async function PATCH(
   } else if (field === 'progress_note') {
     if (typeof body.value !== 'string' || body.value.length > 500) {
       return NextResponse.json(
-        { error: '進度說明須為 500 字以內字串' },
+        { error: '進度說明須為 500 字以內' },
         { status: 400 }
       );
     }
     rpcParams.p_new_progress_note = body.value;
+  } else if (field === 'blocker') {
+    if (typeof body.value !== 'string' || body.value.length > 500) {
+      return NextResponse.json(
+        { error: '卡關說明須為 500 字以內' },
+        { status: 400 }
+      );
+    }
+    rpcParams.p_new_blocker = body.value;
+  } else if (field === 'milestone_id') {
+    rpcParams.p_new_milestone_id =
+      typeof body.value === 'string' && body.value.trim()
+        ? body.value.trim().slice(0, 80)
+        : null;
   }
 
   const admin = createSupabaseAdminClient();
