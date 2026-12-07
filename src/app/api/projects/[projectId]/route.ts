@@ -23,7 +23,7 @@ export async function GET(
 
   const admin = createSupabaseAdminClient();
 
-  const [projRes, tasksRes, subtasksRes] = await Promise.all([
+  const [projRes, tasksRes, subtasksRes, assigneesRes] = await Promise.all([
     admin
       .from('projects')
       .select('id, name, created_at, updated_at')
@@ -32,7 +32,7 @@ export async function GET(
     admin
       .from('tasks')
       .select(
-        'id, project_id, title, title_version, due_date, due_date_version, updated_at'
+        'id, project_id, title, title_version, due_date, due_date_version, assignee_member_id, assignee_version, progress_status, progress_status_version, progress_note, progress_note_version, created_at, updated_at'
       )
       .eq('project_id', projectId)
       .order('created_at', { ascending: true }),
@@ -43,15 +43,26 @@ export async function GET(
       )
       .eq('project_id', projectId)
       .order('created_at', { ascending: true }),
+    admin
+      .from('members')
+      .select('id, display_name, role')
+      .eq('project_id', projectId)
+      .order('created_at', { ascending: true }),
   ]);
 
-  if (projRes.error || tasksRes.error || subtasksRes.error) {
+  if (
+    projRes.error ||
+    tasksRes.error ||
+    subtasksRes.error ||
+    assigneesRes.error
+  ) {
     return NextResponse.json(
       {
         error:
           projRes.error?.message ||
           tasksRes.error?.message ||
           subtasksRes.error?.message ||
+          assigneesRes.error?.message ||
           'Database error',
       },
       { status: 500, headers: { 'Cache-Control': 'no-store' } }
@@ -66,7 +77,7 @@ export async function GET(
   let invitations: unknown[] | undefined;
   let activeDrafts: unknown[] | undefined;
 
-  // PM-only management data is NEVER returned to members
+  // PM-only management data (invitations, full member admin, drafts) is NEVER returned to members
   if (auth.actor.role === 'pm') {
     const [memRes, invRes, draftRes] = await Promise.all([
       admin
@@ -127,6 +138,7 @@ export async function GET(
               expiresAt: auth.actor.expiresAt,
             },
       project: projRes.data,
+      assignees: assigneesRes.data ?? [],
       tasks: tasksRes.data ?? [],
       subtasks: subtasksRes.data ?? [],
       ...(auth.actor.role === 'pm'

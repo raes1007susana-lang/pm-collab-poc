@@ -26,15 +26,13 @@ export default function HomePage() {
   const [signingIn, setSigningIn] = useState(false);
   const [creating, setCreating] = useState(false);
 
-  // Email + Password test login (Supabase Auth, NT$0 without GCP billing)
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
 
-  // Create project form
-  const [projectName, setProjectName] = useState('主測試專案（虛構）');
-  const [initialTaskTitle, setInitialTaskTitle] = useState('虛構任務：跨專業協作驗證');
-  const [initialDueDate, setInitialDueDate] = useState('2026-12-31');
-  const [initialSubtaskTitle, setInitialSubtaskTitle] = useState('虛構子任務：同步勾選確認');
+  const [projectName, setProjectName] = useState('');
+  const [initialTaskTitle, setInitialTaskTitle] = useState('');
+  const [initialDueDate, setInitialDueDate] = useState('');
+  const [initialSubtaskTitle, setInitialSubtaskTitle] = useState('');
 
   const loadState = useCallback(async () => {
     setLoading(true);
@@ -94,7 +92,7 @@ export default function HomePage() {
       }
 
       setPassword('');
-      setStatusMessage('已透過 Supabase Auth 登入。');
+      setStatusMessage('登入成功，請選擇專案或建立新專案開始派工。');
       await loadState();
     } catch {
       setAuthError('網路錯誤，無法連線登入 API。');
@@ -139,9 +137,9 @@ export default function HomePage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: projectName.trim(),
-          initialTaskTitle: initialTaskTitle.trim(),
-          initialDueDate,
-          initialSubtaskTitle: initialSubtaskTitle.trim(),
+          initialTaskTitle: initialTaskTitle.trim() || '專案啟動確認',
+          initialDueDate: initialDueDate || undefined,
+          initialSubtaskTitle: initialSubtaskTitle.trim() || '確認分工與成員連結',
         }),
       });
 
@@ -151,7 +149,11 @@ export default function HomePage() {
         return;
       }
 
-      setStatusMessage('已建立測試專案（並自動建立初始任務與子任務）。');
+      setProjectName('');
+      setInitialTaskTitle('');
+      setInitialDueDate('');
+      setInitialSubtaskTitle('');
+      setStatusMessage('已建立專案，請點選進入進行派工與發放組員連結。');
       await loadState();
     } finally {
       setCreating(false);
@@ -161,28 +163,35 @@ export default function HomePage() {
   return (
     <main>
       <div className="card">
-        <h1>輕量化跨專業專案協作工具｜Technical POC（階段 C）</h1>
-        <p className="muted">
-          僅存放虛構測試資料。PM 使用 Supabase Auth 登入管理自己的專案；成員無需登入，直接點擊 PM 分享的專屬邀請連結進入。
-        </p>
+        <div className="row" style={{ justifyContent: 'space-between' }}>
+          <div>
+            <h1>輕量化跨專業專案協作工具</h1>
+            <p className="muted" style={{ margin: 0 }}>
+              內部試用版｜PM 登入建立分工與期限，組員透過專屬連結免登入回報進度（限低敏感度專案，不含個資／臨床資料）
+            </p>
+          </div>
+          <span className="badge info">內部試用版 v1</span>
+        </div>
 
         {authError && (
-          <p>
+          <p style={{ marginTop: 12 }}>
             <span className="badge err">登入錯誤：{authError}</span>
           </p>
         )}
 
         {loading ? (
-          <p className="muted">正在檢查登入狀態...</p>
+          <p className="muted" style={{ marginTop: 14 }}>
+            正在檢查登入狀態...
+          </p>
         ) : !pmUser ? (
-          <div>
-            <h2 style={{ marginTop: 12 }}>PM 測試帳號登入（Supabase Auth Email＋密碼）</h2>
+          <div style={{ marginTop: 16 }}>
+            <h2>PM 登入入口</h2>
             <form onSubmit={handleEmailLogin} className="row" style={{ marginBottom: 12 }}>
               <input
                 type="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="測試帳號 Email"
+                placeholder="PM 帳號 Email"
                 autoComplete="username"
                 required
               />
@@ -195,7 +204,7 @@ export default function HomePage() {
                 required
               />
               <button type="submit" disabled={signingIn}>
-                {signingIn ? '登入中...' : '登入 PM 入口'}
+                {signingIn ? '登入中...' : '登入'}
               </button>
             </form>
             <div className="row">
@@ -203,24 +212,24 @@ export default function HomePage() {
                 type="button"
                 className="secondary"
                 onClick={() => void handleGoogleLogin()}
-                title="Google OAuth 本輪列為待測（尚未設定 GCP 以維持 NT$0 不綁卡）"
+                title="若尚未在 Supabase 啟用 Google OAuth，請使用上方 Email＋密碼登入"
               >
-                Google OAuth 登入（本輪待測）
+                Google 登入（待啟用）
               </button>
               <span className="muted">
-                不開放公開註冊；測試帳號由管理者於 Supabase Auth 建立。
+                組員不需登入此頁，直接點擊 PM 提供的專屬邀請連結即可進入任務板。
               </span>
             </div>
           </div>
         ) : (
-          <div className="row" style={{ justifyContent: 'space-between' }}>
+          <div
+            className="row"
+            style={{ justifyContent: 'space-between', marginTop: 14 }}
+          >
             <div>
-              <span className="badge ok">已登入 Supabase Auth</span>{' '}
+              <span className="badge ok">已登入 PM</span>{' '}
               <strong>{pmUser.displayName}</strong>{' '}
               <span className="muted">({pmUser.email})</span>
-              <div className="muted">
-                Auth UID: <code>{pmUser.id}</code>
-              </div>
             </div>
             <button
               type="button"
@@ -231,26 +240,31 @@ export default function HomePage() {
             </button>
           </div>
         )}
-        {statusMessage && <p className="muted">{statusMessage}</p>}
+        {statusMessage && (
+          <p className="muted" style={{ marginBottom: 0 }}>
+            {statusMessage}
+          </p>
+        )}
       </div>
 
       {pmUser && (
         <>
           <div className="card">
-            <h2>建立測試專案（僅此登入帳號取得 Owner 權限）</h2>
+            <h2>建立新專案</h2>
             <form onSubmit={handleCreateProject}>
               <div className="row" style={{ marginBottom: 8 }}>
                 <input
-                  style={{ minWidth: 220 }}
+                  style={{ flex: '1 1 240px' }}
                   value={projectName}
                   onChange={(e) => setProjectName(e.target.value)}
-                  placeholder="專案名稱"
+                  placeholder="輸入專案名稱（例如：創投課程 MVP 試作）"
+                  required
                 />
                 <input
-                  style={{ minWidth: 240 }}
+                  style={{ flex: '1 1 240px' }}
                   value={initialTaskTitle}
                   onChange={(e) => setInitialTaskTitle(e.target.value)}
-                  placeholder="初始任務名稱"
+                  placeholder="第一項任務名稱（選填）"
                 />
               </div>
               <div className="row">
@@ -258,26 +272,25 @@ export default function HomePage() {
                   type="date"
                   value={initialDueDate}
                   onChange={(e) => setInitialDueDate(e.target.value)}
+                  aria-label="初始任務期限"
                 />
                 <input
-                  style={{ minWidth: 240 }}
+                  style={{ flex: '1 1 240px' }}
                   value={initialSubtaskTitle}
                   onChange={(e) => setInitialSubtaskTitle(e.target.value)}
-                  placeholder="初始子任務名稱"
+                  placeholder="初始子任務（選填）"
                 />
                 <button type="submit" disabled={creating}>
-                  {creating ? '建立中...' : '建立測試專案'}
+                  {creating ? '建立中...' : '建立專案'}
                 </button>
               </div>
             </form>
           </div>
 
           <div className="card">
-            <h2>我擁有的測試專案（共 {projects.length} 個）</h2>
+            <h2>我的專案列表（共 {projects.length} 個）</h2>
             {projects.length === 0 ? (
-              <p className="muted">
-                目前此帳號尚無擁有的專案（若您是以非 Owner 測試帳號登入，這裡應為空白，且直接訪問他人專案會被後端拒絕）。
-              </p>
+              <p className="muted">尚無專案，請在上方建立第一個專案開始派工。</p>
             ) : (
               projects.map((p) => (
                 <div
@@ -285,17 +298,17 @@ export default function HomePage() {
                   className="row"
                   style={{
                     justifyContent: 'space-between',
-                    borderTop: '1px solid #e5e7eb',
-                    padding: '10px 0',
+                    borderTop: '1px solid #e2e8f0',
+                    padding: '12px 0',
                   }}
                 >
                   <div>
                     <strong>{p.name}</strong>
                     <div className="muted">
-                      Project ID: <code>{p.id}</code>
+                      建立於 {new Date(p.created_at).toLocaleString('zh-TW')}
                     </div>
                   </div>
-                  <Link href={`/project/${p.id}`}>進入專案管理 →</Link>
+                  <Link href={`/project/${p.id}`}>進入派工與任務板 →</Link>
                 </div>
               ))
             )}
