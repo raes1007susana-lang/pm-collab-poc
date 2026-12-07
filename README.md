@@ -27,6 +27,7 @@
 ## 資料庫 Migration
 - 初始 Schema：[`supabase/migrations/001_poc_schema.sql`](./supabase/migrations/001_poc_schema.sql)
 - 內部試用版（派工、負責人、進度狀態與回報、統一草稿鎖定順序）：[`supabase/migrations/002_internal_trial_assignment.sql`](./supabase/migrations/002_internal_trial_assignment.sql)
+- 整合原型版（獨立專案 Deadline、階段／里程碑、任務排程起訖日、甘特圖與軟封存）：[`supabase/migrations/003_prototype_planning_and_gantt.sql`](./supabase/migrations/003_prototype_planning_and_gantt.sql)
 - 套用前請先確認目標為專用的 Supabase 免費測試專案，於 Supabase Dashboard 的 **SQL Editor** 依序執行。
 - 所有資料表皆啟用 RLS 且撤銷 `anon`／`authenticated` 直接存取權限；`service_role` 僅授予 `SELECT / INSERT / UPDATE`。
 

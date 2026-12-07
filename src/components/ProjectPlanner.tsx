@@ -144,7 +144,11 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     if (phases.length > 0 && !phases.some((x) => x.id === selPh3)) {
       setSelPh3(phases[0].id);
     }
-    if (phases.length > 0 && !phases.some((x) => x.id === selPh5)) {
+    if (
+      phases.length > 0 &&
+      selPh5 !== UNGROUPED_MS_ID &&
+      !phases.some((x) => x.id === selPh5)
+    ) {
       setSelPh5(phases[0].id);
     }
     const orderedMs = phases.flatMap((ph) =>
@@ -153,8 +157,8 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     if (selMs4 !== UNGROUPED_MS_ID) {
       if (orderedMs.length > 0 && !orderedMs.some((m) => m.id === selMs4)) {
         setSelMs4(orderedMs[0].id);
-      } else if (orderedMs.length === 0) {
-        setSelMs4(UNGROUPED_MS_ID);
+      } else if (orderedMs.length === 0 && selMs4 !== null) {
+        setSelMs4(null);
       }
     }
   }, [phases, milestones, selPh3, selMs4, selPh5]);
