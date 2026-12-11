@@ -212,7 +212,9 @@ async function main() {
     await pmPage.waitForSelector(`input[value="${taskTitle}"]`, { timeout: 15000 });
     await pmPage.click('[data-testid="plan-next-btn"]');
 
-    // Step 5: 時程與分工 (加入成員 + 指派負責人 + 任務起訖日)
+    // Step 5: 時程與分工 (點「新增成員」入口 -> 加入成員 + 指派負責人 + 任務起訖日)
+    await pmPage.waitForSelector('[data-testid="plan-open-add-member"]', { timeout: 10000 });
+    await pmPage.click('[data-testid="plan-open-add-member"]');
     await pmPage.waitForSelector('[data-testid="plan-member-name"]', { timeout: 10000 });
     await pmPage.fill('[data-testid="plan-member-name"]', '組員 A');
     await pmPage.fill('[data-testid="plan-member-specialty"]', '工程');

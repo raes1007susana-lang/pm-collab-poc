@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { CascadeRescheduleModal } from '@/components/CascadeRescheduleModal';
 import { GanttChart } from '@/components/GanttChart';
 import {
   IconLeft,
@@ -20,6 +21,14 @@ import {
   mondayOf,
   todayIso,
 } from '@/lib/dates';
+import {
+  computeCascadeImpact,
+  getPredecessors,
+  getSuccessors,
+  getValidMilestones,
+  type CascadeImpactResult,
+  type ImpactedTaskItem,
+} from '@/lib/dependencies';
 import type {
   InvitationRecord,
   MemberRecord,
@@ -145,6 +154,12 @@ export default function ProjectHomePage() {
   });
 
   const [conflict, setConflict] = useState<FieldConflict | null>(null);
+  const [pendingCascade, setPendingCascade] = useState<{
+    task: TaskRecord;
+    field: 'start_date' | 'due_date';
+    value: string;
+    impact: CascadeImpactResult;
+  } | null>(null);
 
   // Idempotent subtask creation
   const [addingSubtaskFor, setAddingSubtaskFor] = useState<string | null>(null);
@@ -433,6 +448,69 @@ export default function ProjectHomePage() {
     }
   }
 
+  async function handleSaveDateWithCascadeCheck(
+    task: TaskRecord,
+    field: 'start_date' | 'due_date',
+    valueToSend: string
+  ) {
+    if (snapshot) {
+      const nextStart =
+        field === 'start_date' ? valueToSend.trim() || null : task.start_date;
+      const nextDue =
+        field === 'due_date' ? valueToSend.trim() || null : task.due_date;
+      const deps = snapshot.project.plan_json?.dependencies ?? {};
+      const validMs = getValidMilestones(
+        snapshot.project.plan_json?.milestones ?? []
+      );
+      const aMap = new Map(
+        snapshot.assignees.map((a) => [a.id, a.display_name])
+      );
+
+      const impact = computeCascadeImpact({
+        changedTaskId: task.id,
+        newStartDate: nextStart,
+        newDueDate: nextDue,
+        tasks: snapshot.tasks,
+        dependencies: deps,
+        milestones: validMs,
+        projectDeadline: snapshot.project.deadline,
+        projectDeadlineLabel: snapshot.project.deadline_label || 'Deadline',
+        assigneeMap: aMap,
+      });
+
+      if (impact && impact.impactedTasks.length > 0) {
+        setPendingCascade({ task, field, value: valueToSend, impact });
+        return;
+      }
+    }
+
+    await submitTaskFieldPatch(task, field, valueToSend);
+  }
+
+  async function handleConfirmHomeCascade(selectedItems: ImpactedTaskItem[]) {
+    if (!pendingCascade || !snapshot) return;
+    const { task, field, value } = pendingCascade;
+    setPendingCascade(null);
+    await submitTaskFieldPatch(task, field, value);
+    for (const item of selectedItems) {
+      const target = snapshot.tasks.find((t) => t.id === item.taskId);
+      if (!target) continue;
+      await submitTaskFieldPatch(target, 'start_date', item.newStartDate);
+      await submitTaskFieldPatch(target, 'due_date', item.newDueDate);
+    }
+    if (selectedItems.length > 0) {
+      setFeedback(`已更新日期並同步順延 ${selectedItems.length} 項後續任務。`);
+    }
+    await fetchSnapshot();
+  }
+
+  async function handleHomeCascadeOnlyTrigger() {
+    if (!pendingCascade) return;
+    const { task, field, value } = pendingCascade;
+    setPendingCascade(null);
+    await submitTaskFieldPatch(task, field, value);
+  }
+
   function handleConflictKeepCurrent() {
     if (!conflict) return;
     if (conflict.field === 'title') {
@@ -640,6 +718,7 @@ export default function ProjectHomePage() {
           planJson: {
             phases: snapshot.project.plan_json.phases,
             milestones: updatedMiles,
+            dependencies: snapshot.project.plan_json.dependencies ?? {},
           },
         }),
       });
@@ -785,6 +864,9 @@ export default function ProjectHomePage() {
   const project = snapshot.project;
   const phases = project.plan_json?.phases ?? [];
   const milestones = project.plan_json?.milestones ?? [];
+  const dependencies = project.plan_json?.dependencies ?? {};
+  const validMilestones = getValidMilestones(milestones);
+  const phaseIdSet = new Set(phases.map((p) => p.id));
   const today = todayIso();
   const wkS = mondayOf(today);
   const wkE = addDays(wkS, 6);
@@ -792,12 +874,12 @@ export default function ProjectHomePage() {
   const assigneeMap = new Map(
     snapshot.assignees.map((a) => [a.id, a.display_name])
   );
-  const milestoneMap = new Map(milestones.map((m) => [m.id, m]));
+  const taskTitleMap = new Map(snapshot.tasks.map((t) => [t.id, t.title]));
+  const milestoneMap = new Map(validMilestones.map((m) => [m.id, m]));
   const nonPmMembers = (snapshot.members ?? []).filter((m) => m.role === 'member');
 
-  const sortedMilesOf = (phId: string) =>
-    milestones
-      .filter((m) => m.ph === phId)
+  const sortMiles = (list: PlanMilestone[]) =>
+    list
       .slice()
       .sort((a, b) =>
         (a.date || '9999') < (b.date || '9999')
@@ -807,10 +889,20 @@ export default function ProjectHomePage() {
             : 0
       );
 
-  const orderedMiles = phases.flatMap((ph) => sortedMilesOf(ph.id));
+  const sortedMilesOf = (phId: string) =>
+    sortMiles(validMilestones.filter((m) => m.ph === phId));
+
+  const directMiles = sortMiles(
+    validMilestones.filter((m) => !m.ph || !phaseIdSet.has(m.ph))
+  );
+
+  const orderedMiles = [
+    ...phases.flatMap((ph) => sortedMilesOf(ph.id)),
+    ...directMiles,
+  ];
   const nextMilestone = orderedMiles.find((m) => m.st !== 'ok') || null;
-  const totalMiles = milestones.length;
-  const acceptedMiles = milestones.filter((m) => m.st === 'ok').length;
+  const totalMiles = validMilestones.length;
+  const acceptedMiles = validMilestones.filter((m) => m.st === 'ok').length;
   const pct = totalMiles ? Math.round((acceptedMiles / totalMiles) * 100) : 0;
 
   const blockedTasks = snapshot.tasks.filter(
@@ -905,7 +997,7 @@ export default function ProjectHomePage() {
               <i style={{ width: `${pct}%` }} />
             </span>
           </div>
-          {phases.length === 0 ? (
+          {phases.length === 0 && directMiles.length === 0 ? (
             <p style={{ fontSize: 14, color: 'var(--ink3)' }}>
               尚未設定階段與里程碑
             </p>
@@ -962,6 +1054,49 @@ export default function ProjectHomePage() {
                   </div>
                 );
               })}
+
+              {directMiles.length > 0 && (
+                <div style={{ marginBottom: 12 }}>
+                  {phases.length > 0 && <div className="lph">專案里程碑</div>}
+                  {directMiles.map((m) => {
+                    const isNext = nextMilestone && nextMilestone.id === m.id;
+                    const cls =
+                      m.st === 'ok'
+                        ? 'ok'
+                        : m.st === 'fix'
+                          ? 'fx'
+                          : isNext
+                            ? 'nx'
+                            : '';
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        className={`lms ${cls}`}
+                        onClick={() => {
+                          setMilestoneDrawerId(m.id);
+                          setMsChoice(null);
+                          setMsNote('');
+                        }}
+                      >
+                        <i className="nd" />
+                        {m.name || '未命名里程碑'}
+                        {m.st === 'fix' ? (
+                          <small>需修正</small>
+                        ) : isNext ? (
+                          <small>
+                            {m.date
+                              ? `${formatMD(m.date)}・還有 ${diffDays(today, m.date)} 天`
+                              : '未排程'}
+                          </small>
+                        ) : m.st !== 'ok' && !m.date ? (
+                          <small className="mu">未排程</small>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1305,6 +1440,28 @@ export default function ProjectHomePage() {
                                 里程碑　<b>{linkedMs.name}</b>
                               </span>
                             )}
+                            {(() => {
+                              const predNames = getPredecessors(t.id, dependencies)
+                                .map((id) => taskTitleMap.get(id))
+                                .filter(Boolean);
+                              const succNames = getSuccessors(t.id, dependencies)
+                                .map((id) => taskTitleMap.get(id))
+                                .filter(Boolean);
+                              return (
+                                <>
+                                  {predNames.length > 0 && (
+                                    <span>
+                                      前置任務　<b>{predNames.join('、')}</b>
+                                    </span>
+                                  )}
+                                  {succNames.length > 0 && (
+                                    <span>
+                                      後續任務　<b>{succNames.join('、')}</b>
+                                    </span>
+                                  )}
+                                </>
+                              );
+                            })()}
                           </div>
 
                           {/* PM 專用編輯區：負責人、開始日、期限、名稱（改日期絕不影響專案 Deadline） */}
@@ -1360,7 +1517,7 @@ export default function ProjectHomePage() {
                                   data-testid="detail-start-date-save"
                                   style={{ minHeight: 36, padding: '4px 12px', fontSize: 13 }}
                                   onClick={() =>
-                                    void submitTaskFieldPatch(
+                                    void handleSaveDateWithCascadeCheck(
                                       t,
                                       'start_date',
                                       startDateDrafts[t.id] ?? ''
@@ -1390,7 +1547,7 @@ export default function ProjectHomePage() {
                                   data-testid="detail-due-date-save"
                                   style={{ minHeight: 36, padding: '4px 12px', fontSize: 13 }}
                                   onClick={() =>
-                                    void submitTaskFieldPatch(
+                                    void handleSaveDateWithCascadeCheck(
                                       t,
                                       'due_date',
                                       dueDateDrafts[t.id] ?? ''
@@ -1718,6 +1875,7 @@ export default function ProjectHomePage() {
               milestones={milestones}
               tasks={snapshot.tasks}
               assignees={snapshot.assignees}
+              dependencies={dependencies}
               projectDeadline={project.deadline}
               projectDeadlineLabel={project.deadline_label || 'Deadline'}
               filterMemberId={filterMember}
@@ -2112,6 +2270,16 @@ export default function ProjectHomePage() {
             )}
           </section>
         </div>
+      )}
+
+      {pendingCascade && (
+        <CascadeRescheduleModal
+          impact={pendingCascade.impact}
+          saving={saveState === 'saving'}
+          onConfirm={(selected) => void handleConfirmHomeCascade(selected)}
+          onOnlyTrigger={() => void handleHomeCascadeOnlyTrigger()}
+          onCancel={() => setPendingCascade(null)}
+        />
       )}
     </div>
   );

@@ -2,7 +2,8 @@
 
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { CascadeRescheduleModal } from '@/components/CascadeRescheduleModal';
 import { GanttChart } from '@/components/GanttChart';
 import {
   IconChev,
@@ -12,6 +13,14 @@ import {
   IconX,
 } from '@/components/Icons';
 import { avatarColorFor, formatMD } from '@/lib/dates';
+import {
+  computeCascadeImpact,
+  getValidMilestones,
+  pruneDependencies,
+  wouldCreateCycle,
+  type CascadeImpactResult,
+  type ImpactedTaskItem,
+} from '@/lib/dependencies';
 import type {
   AssigneeOption,
   PlanMilestone,
@@ -21,16 +30,41 @@ import type {
   TaskRecord,
 } from '@/lib/types';
 
-const STEPS: Array<[string, string]> = [
-  ['專案定義', '你想完成什麼專案？'],
-  ['階段規劃', '這個專案分成哪些階段？'],
-  ['里程碑', '每個階段要達成什麼成果？'],
-  ['主要任務', '達成這些成果需要哪些主要任務？'],
-  ['時程與分工', '安排時程與分工'],
-  ['規劃預覽', '確認規劃'],
+const STEPS: Array<{ label: string; title: string; hint: string }> = [
+  {
+    label: '專案定義',
+    title: '你想完成什麼專案？',
+    hint: '填寫專案名稱、目的與期限，只有專案名稱是必填，其他都可以之後補上。',
+  },
+  {
+    label: '階段規劃',
+    title: '這個專案分成哪些階段？',
+    hint: '把專案分成幾個大段，例如 MVP 1.0',
+  },
+  {
+    label: '里程碑',
+    title: '每個階段要達成什麼成果？',
+    hint: '寫下可驗收的成果，例如遊戲介紹網頁上線',
+  },
+  {
+    label: '主要任務',
+    title: '達成這些成果需要哪些主要任務？',
+    hint: '把成果拆成可指派的工作，例如畫網頁線框圖',
+  },
+  {
+    label: '時程與分工',
+    title: '安排時程與分工',
+    hint: '設定團隊成員、任務起訖日與前置任務，調整任務日期不會改動專案 Deadline。',
+  },
+  {
+    label: '規劃預覽',
+    title: '確認規劃',
+    hint: '確認結構與甘特圖時程，按「完成規劃」即可進入專案主頁。',
+  },
 ];
 
 const UNGROUPED_MS_ID = '__ungrouped__';
+const DIRECT_PH_ID = '__direct_project__';
 
 function makeLocalId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
@@ -38,6 +72,13 @@ function makeLocalId(prefix: string): string {
 
 interface ProjectPlannerProps {
   projectId: string | null; // null when creating a brand-new project at /plan/new
+}
+
+interface PendingCascadeContext {
+  task: TaskRecord;
+  field: 'start_date' | 'due_date';
+  value: string;
+  impact: CascadeImpactResult;
 }
 
 export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
@@ -54,6 +95,10 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
   const [saving, setSaving] = useState(false);
   const [savedLabel, setSavedLabel] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [finishMissing, setFinishMissing] = useState<{
+    needMilestone: boolean;
+    needTask: boolean;
+  } | null>(null);
 
   // Project definition fields (Step 1)
   const [activeProjectId, setActiveProjectId] = useState<string | null>(projectId);
@@ -67,9 +112,10 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
   const [noDeadline, setNoDeadline] = useState(false);
   const [deadlineLabel, setDeadlineLabel] = useState('Deadline');
 
-  // Plan structure (Steps 2–3)
+  // Plan structure (Steps 2–3, plus dependencies in Step 5)
   const [phases, setPhases] = useState<PlanPhase[]>([]);
   const [milestones, setMilestones] = useState<PlanMilestone[]>([]);
+  const [dependencies, setDependencies] = useState<Record<string, string[]>>({});
   const [extraOpen, setExtraOpen] = useState<Record<string, boolean>>({});
   const [treeClosed, setTreeClosed] = useState<Record<string, boolean>>({});
 
@@ -78,14 +124,20 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
   const [assignees, setAssignees] = useState<AssigneeOption[]>([]);
 
   // Selection state for split panels
-  const [selPh3, setSelPh3] = useState<string | null>(null);
-  const [selMs4, setSelMs4] = useState<string | null>(null);
-  const [selPh5, setSelPh5] = useState<string | null>(null);
+  const [selPh3, setSelPh3] = useState<string>(DIRECT_PH_ID);
+  const [selMs4, setSelMs4] = useState<string>(UNGROUPED_MS_ID);
+  const [newTaskMsId, setNewTaskMsId] = useState<string>(UNGROUPED_MS_ID);
+  const [selPh5, setSelPh5] = useState<string>(DIRECT_PH_ID);
 
-  // Inputs for adding task (Step 4) & adding member (Step 5)
+  // Inputs for adding task (Step 4) & collapsible member form (Step 5)
   const [newTaskName, setNewTaskName] = useState('');
+  const [showAddMemberForm, setShowAddMemberForm] = useState(false);
   const [newMemberName, setNewMemberName] = useState('');
   const [newMemberSpecialty, setNewMemberSpecialty] = useState('');
+
+  // Cascade reschedule modal state (Step 5)
+  const [pendingCascade, setPendingCascade] =
+    useState<PendingCascadeContext | null>(null);
 
   const hydrateFromSnapshot = useCallback((snap: ProjectSnapshot) => {
     const p: ProjectRecord = snap.project;
@@ -101,6 +153,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     setDeadlineLabel(p.deadline_label || 'Deadline');
     setPhases(p.plan_json?.phases ?? []);
     setMilestones(p.plan_json?.milestones ?? []);
+    setDependencies(p.plan_json?.dependencies ?? {});
     setTasks(snap.tasks ?? []);
     setAssignees(snap.assignees ?? []);
   }, []);
@@ -139,34 +192,105 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     }
   }, [projectId, loadExistingProject]);
 
-  // Keep split panel selections valid
-  useEffect(() => {
-    if (phases.length > 0 && !phases.some((x) => x.id === selPh3)) {
-      setSelPh3(phases[0].id);
-    }
-    if (
-      phases.length > 0 &&
-      selPh5 !== UNGROUPED_MS_ID &&
-      !phases.some((x) => x.id === selPh5)
-    ) {
-      setSelPh5(phases[0].id);
-    }
-    const orderedMs = phases.flatMap((ph) =>
-      milestones.filter((m) => m.ph === ph.id)
-    );
-    if (selMs4 !== UNGROUPED_MS_ID) {
-      if (orderedMs.length > 0 && !orderedMs.some((m) => m.id === selMs4)) {
-        setSelMs4(orderedMs[0].id);
-      } else if (orderedMs.length === 0 && selMs4 !== null) {
-        setSelMs4(null);
-      }
-    }
-  }, [phases, milestones, selPh3, selMs4, selPh5]);
+  const phaseIdSet = useMemo(() => new Set(phases.map((p) => p.id)), [phases]);
+  const directMilestones = useMemo(
+    () => milestones.filter((m) => !m.ph || !phaseIdSet.has(m.ph)),
+    [milestones, phaseIdSet]
+  );
+  const validMilestones = useMemo(
+    () => getValidMilestones(milestones),
+    [milestones]
+  );
+  const orderedMilestones = useMemo(
+    () => [
+      ...phases.flatMap((ph) => milestones.filter((m) => m.ph === ph.id)),
+      ...directMilestones,
+    ],
+    [phases, milestones, directMilestones]
+  );
 
-  const markSaved = () => {
+  // Keep split panel selections valid across phase/milestone additions & deletions
+  const ungroupedCount = tasks.filter(
+    (t) => !t.milestone_id || !milestones.some((m) => m.id === t.milestone_id)
+  ).length;
+
+  useEffect(() => {
+    if (phases.length > 0) {
+      const validSel3 =
+        phases.some((x) => x.id === selPh3) ||
+        (selPh3 === DIRECT_PH_ID && directMilestones.length > 0);
+      if (!validSel3) {
+        setSelPh3(phases[0].id);
+      }
+    } else if (selPh3 !== DIRECT_PH_ID) {
+      setSelPh3(DIRECT_PH_ID);
+    }
+
+    if (phases.length > 0) {
+      const validSel5 =
+        phases.some((x) => x.id === selPh5) ||
+        (selPh5 === DIRECT_PH_ID && directMilestones.length > 0) ||
+        (selPh5 === UNGROUPED_MS_ID && ungroupedCount > 0);
+      if (!validSel5) {
+        setSelPh5(phases[0].id);
+      }
+    } else if (directMilestones.length > 0) {
+      const validSel5 =
+        selPh5 === DIRECT_PH_ID ||
+        (selPh5 === UNGROUPED_MS_ID && ungroupedCount > 0);
+      if (!validSel5) {
+        setSelPh5(DIRECT_PH_ID);
+      }
+    } else if (selPh5 !== UNGROUPED_MS_ID) {
+      setSelPh5(UNGROUPED_MS_ID);
+    }
+
+    if (selMs4 !== UNGROUPED_MS_ID) {
+      if (
+        orderedMilestones.length > 0 &&
+        !orderedMilestones.some((m) => m.id === selMs4)
+      ) {
+        setSelMs4(orderedMilestones[0].id);
+        setNewTaskMsId(orderedMilestones[0].id);
+      } else if (orderedMilestones.length === 0) {
+        setSelMs4(UNGROUPED_MS_ID);
+        setNewTaskMsId(UNGROUPED_MS_ID);
+      }
+    } else if (
+      orderedMilestones.length > 0 &&
+      tasks.length === 0 &&
+      step === 4
+    ) {
+      // Auto-select first milestone when entering Step 4 with no tasks yet
+      setSelMs4(orderedMilestones[0].id);
+      setNewTaskMsId(orderedMilestones[0].id);
+    }
+  }, [
+    phases,
+    directMilestones.length,
+    orderedMilestones,
+    selPh3,
+    selMs4,
+    selPh5,
+    tasks.length,
+    ungroupedCount,
+    step,
+  ]);
+
+  // Clear finish validation banner once requirements are satisfied
+  useEffect(() => {
+    if (!finishMissing) return;
+    const stillNeedMs = validMilestones.length === 0;
+    const stillNeedTask = tasks.length === 0;
+    if (!stillNeedMs && !stillNeedTask) {
+      setFinishMissing(null);
+    }
+  }, [finishMissing, validMilestones.length, tasks.length]);
+
+  const markSaved = (prefix = '已儲存') => {
     const d = new Date();
     setSavedLabel(
-      `已儲存 ${String(d.getHours()).padStart(2, '0')}:${String(
+      `${prefix} ${String(d.getHours()).padStart(2, '0')}:${String(
         d.getMinutes()
       ).padStart(2, '0')}`
     );
@@ -175,9 +299,11 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
   async function saveProjectMeta(overrides?: {
     phases?: PlanPhase[];
     milestones?: PlanMilestone[];
+    dependencies?: Record<string, string[]>;
     planned?: boolean;
     noDeadline?: boolean;
     deadline?: string;
+    labelPrefix?: string;
   }): Promise<string | null> {
     const trimmedName = name.trim();
     if (!trimmedName) {
@@ -189,6 +315,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     const effDl = effNoDl ? null : (overrides?.deadline ?? deadline).trim() || null;
     const effPhases = overrides?.phases ?? phases;
     const effMiles = overrides?.milestones ?? milestones;
+    const effDeps = overrides?.dependencies ?? dependencies;
     const effPlanned = overrides?.planned ?? planned;
 
     setSaving(true);
@@ -208,7 +335,11 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
             deadline: effDl,
             deadlineLabel: deadlineLabel.trim() || 'Deadline',
             planned: effPlanned,
-            planJson: { phases: effPhases, milestones: effMiles },
+            planJson: {
+              phases: effPhases,
+              milestones: effMiles,
+              dependencies: effDeps,
+            },
           }),
         });
         const data = (await res.json().catch(() => ({}))) as {
@@ -221,7 +352,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           return null;
         }
         setActiveProjectId(data.project.id);
-        markSaved();
+        markSaved(overrides?.labelPrefix ?? '已儲存草稿');
         return data.project.id;
       }
 
@@ -237,7 +368,11 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           deadline: effDl,
           deadlineLabel: deadlineLabel.trim() || 'Deadline',
           planned: effPlanned,
-          planJson: { phases: effPhases, milestones: effMiles },
+          planJson: {
+            phases: effPhases,
+            milestones: effMiles,
+            dependencies: effDeps,
+          },
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
@@ -248,7 +383,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
         setErrorMsg(data.error || '儲存專案規劃失敗');
         return null;
       }
-      markSaved();
+      markSaved(overrides?.labelPrefix ?? '已儲存');
       return activeProjectId;
     } catch {
       setErrorMsg('網路錯誤，儲存失敗。');
@@ -263,11 +398,10 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
       setErrorMsg('請先填寫專案名稱再繼續。');
       return;
     }
-    const savedId = await saveProjectMeta();
+    const savedId = await saveProjectMeta({ labelPrefix: '已儲存草稿' });
     if (!savedId) return;
 
     if (!projectId) {
-      // Transition cleanly from /plan/new to /project/[id]/plan?step=N
       router.replace(`/project/${savedId}/plan?step=${targetStep}`);
       setStep(targetStep);
       return;
@@ -277,8 +411,30 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     window.scrollTo({ top: 0 });
   }
 
+  async function handleSaveDraft() {
+    const savedId = await saveProjectMeta({ labelPrefix: '草稿已儲存' });
+    if (!savedId) return;
+    if (!projectId) {
+      router.replace(`/project/${savedId}/plan?step=${step}`);
+    }
+  }
+
   async function handleFinishPlan() {
-    const savedId = await saveProjectMeta({ planned: true });
+    const needMilestone = validMilestones.length === 0;
+    const needTask = tasks.length === 0;
+    if (needMilestone || needTask) {
+      setFinishMissing({ needMilestone, needTask });
+      setErrorMsg('');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+
+    setFinishMissing(null);
+    const savedId = await saveProjectMeta({
+      planned: true,
+      milestones: validMilestones,
+      labelPrefix: '已完成規劃',
+    });
     if (!savedId) return;
     router.push(`/project/${savedId}`);
   }
@@ -314,14 +470,17 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
 
   function removePhase(id: string) {
     setPhases((prev) => prev.filter((x) => x.id !== id));
-    setMilestones((prev) => prev.filter((m) => m.ph !== id));
+    // Reassign milestones in deleted phase to direct project milestones instead of losing them
+    setMilestones((prev) =>
+      prev.map((m) => (m.ph === id ? { ...m, ph: '' } : m))
+    );
   }
 
   // Step 3: Milestone helpers
   function addMilestone(phId: string) {
     const nextMs: PlanMilestone = {
       id: makeLocalId('ms'),
-      ph: phId,
+      ph: phId === DIRECT_PH_ID ? '' : phId,
       name: '',
       date: '',
       st: 'plan',
@@ -350,6 +509,9 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     const pid = activeProjectId || (await saveProjectMeta());
     if (!pid) return;
 
+    const resolvedMsId =
+      milestoneId && milestoneId !== UNGROUPED_MS_ID ? milestoneId : null;
+
     setSaving(true);
     setErrorMsg('');
     try {
@@ -358,7 +520,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           title,
-          milestoneId: milestoneId === UNGROUPED_MS_ID ? null : milestoneId,
+          milestoneId: resolvedMsId,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
@@ -371,18 +533,25 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
       }
       setTasks((prev) => [...prev, data.task!]);
       setNewTaskName('');
+      // Switch active left-nav selection to the chosen milestone so user sees the newly created task immediately
+      setSelMs4(resolvedMsId ?? UNGROUPED_MS_ID);
       markSaved();
     } finally {
       setSaving(false);
     }
   }
 
-  async function handlePatchTask(
+  async function patchTaskRaw(
     task: TaskRecord,
-    field: 'title' | 'start_date' | 'due_date' | 'assignee_member_id',
+    field:
+      | 'title'
+      | 'start_date'
+      | 'due_date'
+      | 'assignee_member_id'
+      | 'milestone_id',
     value: string
-  ) {
-    if (!activeProjectId) return;
+  ): Promise<TaskRecord | null> {
+    if (!activeProjectId) return null;
     const expectedVersion =
       field === 'title'
         ? task.title_version
@@ -390,44 +559,145 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           ? task.start_date_version
           : field === 'due_date'
             ? task.due_date_version
-            : task.assignee_version;
+            : field === 'assignee_member_id'
+              ? task.assignee_version
+              : 1;
+
+    const res = await fetch(
+      `/api/projects/${activeProjectId}/tasks/${task.id}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          field,
+          expectedVersion,
+          value: value === '' ? null : value,
+        }),
+      }
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      task?: TaskRecord;
+      current_task?: TaskRecord;
+      error?: string;
+    };
+    if (res.status === 409 && data.current_task) {
+      setTasks((prev) =>
+        prev.map((t) => (t.id === task.id ? data.current_task! : t))
+      );
+      setErrorMsg('該欄位剛被更新，已同步為最新版本，請再次確認。');
+      return null;
+    }
+    if (!res.ok || !data.task) {
+      setErrorMsg(data.error || '更新任務失敗');
+      return null;
+    }
+    setTasks((prev) => prev.map((t) => (t.id === task.id ? data.task! : t)));
+    return data.task;
+  }
+
+  async function handlePatchTask(
+    task: TaskRecord,
+    field:
+      | 'title'
+      | 'start_date'
+      | 'due_date'
+      | 'assignee_member_id'
+      | 'milestone_id',
+    value: string
+  ) {
+    if (!activeProjectId) return;
+
+    // Check finish-to-start dependency impact when changing start_date or due_date
+    if (field === 'due_date' || field === 'start_date') {
+      const nextStart =
+        field === 'start_date' ? value || null : task.start_date;
+      const nextDue = field === 'due_date' ? value || null : task.due_date;
+      const effDeadline = noDeadline ? null : deadline.trim() || null;
+
+      const impact = computeCascadeImpact({
+        changedTaskId: task.id,
+        newStartDate: nextStart,
+        newDueDate: nextDue,
+        tasks,
+        dependencies,
+        milestones: validMilestones,
+        projectDeadline: effDeadline,
+        projectDeadlineLabel: deadlineLabel.trim() || 'Deadline',
+        assigneeMap,
+      });
+
+      if (impact && impact.impactedTasks.length > 0) {
+        setPendingCascade({ task, field, value, impact });
+        return;
+      }
+    }
 
     setSaving(true);
     setErrorMsg('');
     try {
-      const res = await fetch(
-        `/api/projects/${activeProjectId}/tasks/${task.id}`,
-        {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            field,
-            expectedVersion,
-            value: value === '' ? null : value,
-          }),
-        }
-      );
-      const data = (await res.json().catch(() => ({}))) as {
-        task?: TaskRecord;
-        current_task?: TaskRecord;
-        error?: string;
-      };
-      if (res.status === 409 && data.current_task) {
-        setTasks((prev) =>
-          prev.map((t) => (t.id === task.id ? data.current_task! : t))
+      const updated = await patchTaskRaw(task, field, value);
+      if (updated) markSaved();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleConfirmCascade(selectedItems: ImpactedTaskItem[]) {
+    if (!pendingCascade) return;
+    const { task, field, value } = pendingCascade;
+    setSaving(true);
+    setErrorMsg('');
+    try {
+      await patchTaskRaw(task, field, value);
+      for (const item of selectedItems) {
+        const curTask = tasks.find((t) => t.id === item.taskId);
+        if (!curTask) continue;
+        const afterStart = await patchTaskRaw(
+          curTask,
+          'start_date',
+          item.newStartDate
         );
-        setErrorMsg('該欄位剛被更新，已同步為最新版本，請再次確認。');
-        return;
+        const taskForDue = afterStart ?? curTask;
+        await patchTaskRaw(taskForDue, 'due_date', item.newDueDate);
       }
-      if (!res.ok || !data.task) {
-        setErrorMsg(data.error || '更新任務失敗');
-        return;
-      }
-      setTasks((prev) => prev.map((t) => (t.id === task.id ? data.task! : t)));
+      setPendingCascade(null);
+      markSaved(
+        selectedItems.length > 0
+          ? `已同步順延 ${selectedItems.length} 項任務`
+          : '已儲存'
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleCascadeOnlyTrigger() {
+    if (!pendingCascade) return;
+    const { task, field, value } = pendingCascade;
+    setSaving(true);
+    setErrorMsg('');
+    try {
+      await patchTaskRaw(task, field, value);
+      setPendingCascade(null);
       markSaved();
     } finally {
       setSaving(false);
     }
+  }
+
+  async function handleSetPredecessor(taskId: string, predId: string) {
+    const nextDeps = { ...dependencies };
+    if (!predId) {
+      delete nextDeps[taskId];
+    } else {
+      if (wouldCreateCycle(taskId, predId, dependencies)) {
+        setErrorMsg('不能設定此前置任務，否則會造成循環依賴。');
+        return;
+      }
+      nextDeps[taskId] = [predId];
+    }
+    setDependencies(nextDeps);
+    await saveProjectMeta({ dependencies: nextDeps });
   }
 
   async function handleArchiveTask(taskId: string) {
@@ -448,8 +718,18 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
         setErrorMsg(err.error || '移除任務失敗');
         return;
       }
-      setTasks((prev) => prev.filter((t) => t.id !== taskId));
-      markSaved();
+      const nextTasks = tasks.filter((t) => t.id !== taskId);
+      setTasks(nextTasks);
+      const nextDeps = pruneDependencies(
+        dependencies,
+        new Set(nextTasks.map((t) => t.id))
+      );
+      if (JSON.stringify(nextDeps) !== JSON.stringify(dependencies)) {
+        setDependencies(nextDeps);
+        await saveProjectMeta({ dependencies: nextDeps });
+      } else {
+        markSaved();
+      }
     } finally {
       setSaving(false);
     }
@@ -495,22 +775,38 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
   const stepFilled = (n: number): boolean => {
     if (n === 1) return Boolean(name.trim());
     if (n === 2) return phases.some((x) => x.name.trim());
-    if (n === 3) return milestones.length > 0;
+    if (n === 3) return validMilestones.length > 0;
     if (n === 4) return tasks.length > 0;
     if (n === 5)
       return (
         tasks.some((t) => t.start_date || t.due_date || t.assignee_member_id) ||
         phases.some((x) => x.s || x.e) ||
-        milestones.some((m) => m.date)
+        milestones.some((m) => m.date) ||
+        Object.keys(dependencies).length > 0
       );
+    if (n === 6) return planned;
     return false;
   };
 
-  const milestoneIdSet = new Set(milestones.map((m) => m.id));
-  const ungroupedTasks = tasks.filter(
-    (t) => !t.milestone_id || !milestoneIdSet.has(t.milestone_id)
+  const milestoneIdSet = useMemo(
+    () => new Set(milestones.map((m) => m.id)),
+    [milestones]
   );
-  const assigneeMap = new Map(assignees.map((a) => [a.id, a.display_name]));
+  const ungroupedTasks = useMemo(
+    () =>
+      tasks.filter(
+        (t) => !t.milestone_id || !milestoneIdSet.has(t.milestone_id)
+      ),
+    [tasks, milestoneIdSet]
+  );
+  const assigneeMap = useMemo(
+    () => new Map(assignees.map((a) => [a.id, a.display_name])),
+    [assignees]
+  );
+  const taskTitleMap = useMemo(
+    () => new Map(tasks.map((t) => [t.id, t.title])),
+    [tasks]
+  );
 
   if (loading) {
     return (
@@ -521,6 +817,172 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
   }
 
   const effectiveDeadline = noDeadline ? null : deadline.trim() || null;
+
+  // Reusable Step 5 task schedule row with Predecessor selector
+  const renderStep5TaskList = (list: TaskRecord[]) => (
+    <>
+      <div className="thd">
+        <span>主要任務</span>
+        <span>負責人</span>
+        <span>開始日期</span>
+        <span>結束日期／期限</span>
+      </div>
+      {list.map((t) => {
+        const bad = Boolean(
+          t.start_date && t.due_date && t.start_date > t.due_date
+        );
+        const currentPredId = (dependencies[t.id] ?? [])[0] ?? '';
+        const currentPredTitle = currentPredId
+          ? taskTitleMap.get(currentPredId) ?? ''
+          : '';
+        const candidatePreds = tasks.filter(
+          (other) =>
+            other.id !== t.id &&
+            (!wouldCreateCycle(t.id, other.id, dependencies) ||
+              other.id === currentPredId)
+        );
+
+        return (
+          <div
+            key={t.id}
+            className="trow-block"
+            data-testid={`plan-task-row-${t.id}`}
+          >
+            <div className="trow">
+              <span className="tn">{t.title}</span>
+              <select
+                className="fi sm"
+                data-testid={`plan-task-assignee-${t.id}`}
+                value={t.assignee_member_id ?? ''}
+                onChange={(e) =>
+                  void handlePatchTask(t, 'assignee_member_id', e.target.value)
+                }
+              >
+                <option value="">未分配</option>
+                {assignees.map((mem) => (
+                  <option key={mem.id} value={mem.id}>
+                    {mem.display_name}
+                  </option>
+                ))}
+              </select>
+              <input
+                className="fi sm"
+                type="date"
+                data-testid={`plan-task-start-${t.id}`}
+                value={t.start_date ?? ''}
+                onChange={(e) =>
+                  void handlePatchTask(t, 'start_date', e.target.value)
+                }
+              />
+              <input
+                className="fi sm"
+                type="date"
+                data-testid={`plan-task-due-${t.id}`}
+                value={t.due_date ?? ''}
+                onChange={(e) =>
+                  void handlePatchTask(t, 'due_date', e.target.value)
+                }
+              />
+              {bad && <span className="warn">結束日期早於開始日期</span>}
+            </div>
+
+            <div className="tdep-row">
+              <label className="tdep-lbl" htmlFor={`pred-${t.id}`}>
+                前置任務
+              </label>
+              <select
+                id={`pred-${t.id}`}
+                className="fi sm tdep-sel"
+                data-testid={`plan-task-predecessor-${t.id}`}
+                value={currentPredId}
+                onChange={(e) => void handleSetPredecessor(t.id, e.target.value)}
+              >
+                <option value="">無前置任務</option>
+                {candidatePreds.map((other) => (
+                  <option key={other.id} value={other.id}>
+                    {other.title}
+                    {other.due_date ? `（${formatMD(other.due_date)}）` : ''}
+                  </option>
+                ))}
+              </select>
+              {currentPredTitle && (
+                <span className="tdep-preview">
+                  {currentPredTitle} → {t.title}
+                </span>
+              )}
+            </div>
+          </div>
+        );
+      })}
+    </>
+  );
+
+  // Reusable milestone list renderer for Step 3 (works for both a phase and direct project milestones)
+  const renderMilestoneEditorList = (phId: string, list: PlanMilestone[]) => (
+    <>
+      <div style={{ marginTop: 14 }}>
+        {list.length === 0 && (
+          <p className="hint">
+            還沒有里程碑。寫下這個階段或專案要驗收的具體成果。
+          </p>
+        )}
+        {list.map((m, mIdx) => (
+          <div key={m.id}>
+            <div className="irow">
+              <i className="dia" aria-hidden="true" />
+              <input
+                className="fi"
+                data-testid={`milestone-name-${mIdx}`}
+                value={m.name}
+                onChange={(e) => updateMilestone(m.id, 'name', e.target.value)}
+                placeholder="要達成的成果，例如：遊戲介紹網頁上線"
+                autoComplete="off"
+              />
+              <button
+                className="more"
+                type="button"
+                onClick={() =>
+                  setExtraOpen((prev) => ({
+                    ...prev,
+                    [m.id]: !prev[m.id],
+                  }))
+                }
+              >
+                {m.cr ? '驗收標準 ✓' : '＋ 驗收標準'}
+              </button>
+              <button
+                className="ib"
+                type="button"
+                aria-label="刪除里程碑"
+                onClick={() => removeMilestone(m.id)}
+              >
+                <IconX />
+              </button>
+            </div>
+            {extraOpen[m.id] && (
+              <div className="extra">
+                <input
+                  className="fi sm"
+                  value={m.cr}
+                  onChange={(e) => updateMilestone(m.id, 'cr', e.target.value)}
+                  placeholder="怎樣算達成（選填）"
+                  autoComplete="off"
+                />
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+      <button
+        className="add"
+        type="button"
+        data-testid="plan-add-milestone"
+        onClick={() => addMilestone(phId)}
+      >
+        ＋ 新增里程碑
+      </button>
+    </>
+  );
 
   return (
     <div data-testid="project-planner-page">
@@ -539,29 +1001,38 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           <div className="ttl">
             專案規劃｜<b>{name.trim() || '未命名專案'}</b>
           </div>
-          <span className="saved" aria-live="polite">
+          <span className="saved" aria-live="polite" data-testid="plan-saved-label">
             {saving ? '儲存中...' : savedLabel}
           </span>
         </div>
+
+        {/* 6-Step Progress Bar:
+            目前步驟 = 深藍 #01497C + 粗體
+            已填步驟 = 淺藍 #A9D6E5 + ✓
+            待填步驟 = 淺灰 */}
         <nav className="steps" aria-label="規劃步驟">
-          {STEPS.map(([label], i) => {
+          {STEPS.map((stInfo, i) => {
             const n = i + 1;
-            const cls =
-              n === step ? 'cur' : n < step || stepFilled(n) ? 'done' : '';
+            const isCur = n === step;
+            const isFilled = !isCur && stepFilled(n);
+            const stateClass = isCur ? 'cur' : isFilled ? 'done' : 'pending';
             return (
               <button
                 key={n}
                 type="button"
-                className={`st ${cls}`}
+                className={`st ${stateClass}`}
                 data-testid={`plan-step-${n}`}
-                aria-current={n === step ? 'step' : undefined}
+                data-step-state={stateClass}
+                aria-current={isCur ? 'step' : undefined}
                 disabled={!name.trim() && n > 1}
                 onClick={() => void goToStep(n)}
               >
                 <i />
-                <span>
-                  <em>{n}</em>
-                  {label}
+                <span className="st-lbl">
+                  <em className="st-badge" aria-hidden="true">
+                    {isFilled ? '✓' : n}
+                  </em>
+                  <span className="st-txt">{stInfo.label}</span>
                 </span>
               </button>
             );
@@ -576,15 +1047,69 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           </p>
         )}
 
-        {/* STEP 1: 專案定義（含獨立的專案 Deadline / 無固定期限） */}
+        {finishMissing && (
+          <div
+            className="finish-alert"
+            role="alert"
+            data-testid="finish-validation-error"
+          >
+            <div className="finish-alert-title">
+              尚無法完成規劃，請先補齊必填步驟：
+            </div>
+            <ul className="finish-alert-list">
+              {finishMissing.needMilestone && (
+                <li>
+                  缺少<strong>里程碑</strong>：請回到<strong>第 3 步「里程碑」</strong>
+                  新增至少 1 個有效里程碑。
+                </li>
+              )}
+              {finishMissing.needTask && (
+                <li>
+                  缺少<strong>主要任務</strong>：請回到<strong>第 4 步「主要任務」</strong>
+                  新增至少 1 項主要任務。
+                </li>
+              )}
+            </ul>
+            <div className="finish-alert-actions">
+              {finishMissing.needMilestone && (
+                <button
+                  type="button"
+                  className="btn dark"
+                  data-testid="goto-fix-step-3"
+                  style={{ minHeight: 36, fontSize: 14, padding: '4px 16px' }}
+                  onClick={() => {
+                    setFinishMissing(null);
+                    setStep(3);
+                  }}
+                >
+                  回到第 3 步補里程碑
+                </button>
+              )}
+              {finishMissing.needTask && (
+                <button
+                  type="button"
+                  className="btn dark"
+                  data-testid="goto-fix-step-4"
+                  style={{ minHeight: 36, fontSize: 14, padding: '4px 16px' }}
+                  onClick={() => {
+                    setFinishMissing(null);
+                    setStep(4);
+                  }}
+                >
+                  回到第 4 步補主要任務
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* STEP 1: 專案定義 */}
         {step === 1 && (
           <div>
             <div className="qhead">
               <div>
-                <h1 className="q">{STEPS[0][1]}</h1>
-                <p className="qs">
-                  只有專案名稱是必填，其他都可以之後補上。專案 Deadline 獨立於各筆任務日期。
-                </p>
+                <h1 className="q">{STEPS[0].title}</h1>
+                <p className="qs">{STEPS[0].hint}</p>
               </div>
             </div>
             <div className="sheet">
@@ -692,21 +1217,30 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           </div>
         )}
 
-        {/* STEP 2: 階段規劃 */}
+        {/* STEP 2: 階段規劃（可略過） */}
         {step === 2 && (
           <div>
             <div className="qhead">
               <div>
-                <h1 className="q">{STEPS[1][1]}</h1>
-                <p className="qs">
-                  先規劃大方向，不需要決定日期、人員或任務。
+                <h1 className="q">{STEPS[1].title}</h1>
+                <p className="qs" data-testid="step-2-hint">
+                  {STEPS[1].hint}
                 </p>
               </div>
+              <button
+                type="button"
+                className="btn"
+                data-testid="plan-skip-step-2"
+                onClick={() => void goToStep(3)}
+                style={{ minHeight: 38, fontSize: 14, padding: '4px 16px' }}
+              >
+                略過階段，直接設里程碑 →
+              </button>
             </div>
             <div className="sheet">
               {phases.length === 0 && (
-                <p className="hint" style={{ margin: '0 0 8px' }}>
-                  還沒有階段。從第一個開始，例如「第一版 MVP 開發」。
+                <p className="hint" style={{ margin: '0 0 10px' }}>
+                  階段為選填。如果專案規模較單純，可以直接按右上角「略過階段」或下方「下一步」，直接建立里程碑。
                 </p>
               )}
               {phases.map((ph, idx) => (
@@ -717,7 +1251,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                     data-testid={`phase-name-${idx}`}
                     value={ph.name}
                     onChange={(e) => updatePhase(ph.id, 'name', e.target.value)}
-                    placeholder="階段名稱"
+                    placeholder="階段名稱，例如：MVP 1.0"
                     autoComplete="off"
                   />
                   <input
@@ -769,21 +1303,27 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           </div>
         )}
 
-        {/* STEP 3: 里程碑 */}
+        {/* STEP 3: 里程碑（必填；略過階段後仍可直接於專案下新增） */}
         {step === 3 && (
           <div>
             <div className="qhead">
               <div>
-                <h1 className="q">{STEPS[2][1]}</h1>
-                <p className="qs">里程碑是成果節點，一個階段可以有多個里程碑。</p>
+                <h1 className="q">{STEPS[2].title}</h1>
+                <p className="qs" data-testid="step-3-hint">
+                  {STEPS[2].hint}
+                </p>
               </div>
+              <span className="req-badge">必填（完成規劃前至少 1 個）</span>
             </div>
+
             {phases.length === 0 ? (
-              <div className="sheet empty">
-                <p>還沒有階段，里程碑需要放在階段之下。</p>
-                <button className="btn" type="button" onClick={() => setStep(2)}>
-                  回到階段規劃
-                </button>
+              <div className="sheet" data-testid="direct-milestone-sheet">
+                <div className="ctx">專案里程碑（未分階段）</div>
+                <h2 className="ctxh">{name.trim() || '本專案'}</h2>
+                <p className="ctxg">
+                  已略過階段規劃，你可以直接在專案下新增可驗收的里程碑；之後有需要仍可回第 2 步補上階段。
+                </p>
+                {renderMilestoneEditorList(DIRECT_PH_ID, directMilestones)}
               </div>
             ) : (
               <div className="split">
@@ -802,110 +1342,69 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                       </button>
                     );
                   })}
+                  {directMilestones.length > 0 && (
+                    <button
+                      type="button"
+                      className={`nv ${selPh3 === DIRECT_PH_ID ? 'on' : ''}`}
+                      onClick={() => setSelPh3(DIRECT_PH_ID)}
+                    >
+                      <span className="t">專案直屬里程碑</span>
+                      <span className="c">{directMilestones.length} 個</span>
+                    </button>
+                  )}
                 </nav>
-                {(() => {
-                  const ph = phases.find((x) => x.id === selPh3) || phases[0];
-                  const idx = phases.indexOf(ph);
-                  const phMiles = milestones.filter((m) => m.ph === ph.id);
-                  const nextPh = phases[idx + 1];
-                  return (
-                    <div className="sheet">
-                      <div className="ctx">階段 {idx + 1}</div>
-                      <h2 className="ctxh">{ph.name || '未命名階段'}</h2>
-                      {ph.goal && <p className="ctxg">{ph.goal}</p>}
-                      <div style={{ marginTop: 14 }}>
-                        {phMiles.length === 0 && (
-                          <p className="hint">這個階段還沒有里程碑。</p>
-                        )}
-                        {phMiles.map((m, mIdx) => (
-                          <div key={m.id}>
-                            <div className="irow">
-                              <i className="dia" aria-hidden="true" />
-                              <input
-                                className="fi"
-                                data-testid={`milestone-name-${mIdx}`}
-                                value={m.name}
-                                onChange={(e) =>
-                                  updateMilestone(m.id, 'name', e.target.value)
-                                }
-                                placeholder="要達成的成果，例如：完成可操作 MVP"
-                                autoComplete="off"
-                              />
-                              <button
-                                className="more"
-                                type="button"
-                                onClick={() =>
-                                  setExtraOpen((prev) => ({
-                                    ...prev,
-                                    [m.id]: !prev[m.id],
-                                  }))
-                                }
-                              >
-                                {m.cr ? '驗收標準 ✓' : '＋ 驗收標準'}
-                              </button>
-                              <button
-                                className="ib"
-                                type="button"
-                                aria-label="刪除里程碑"
-                                onClick={() => removeMilestone(m.id)}
-                              >
-                                <IconX />
-                              </button>
-                            </div>
-                            {extraOpen[m.id] && (
-                              <div className="extra">
-                                <input
-                                  className="fi sm"
-                                  value={m.cr}
-                                  onChange={(e) =>
-                                    updateMilestone(m.id, 'cr', e.target.value)
-                                  }
-                                  placeholder="怎樣算達成（選填）"
-                                  autoComplete="off"
-                                />
-                              </div>
-                            )}
+
+                {selPh3 === DIRECT_PH_ID ? (
+                  <div className="sheet">
+                    <div className="ctx">未歸屬階段</div>
+                    <h2 className="ctxh">專案直屬里程碑</h2>
+                    {renderMilestoneEditorList(DIRECT_PH_ID, directMilestones)}
+                  </div>
+                ) : (
+                  (() => {
+                    const ph = phases.find((x) => x.id === selPh3) || phases[0];
+                    const idx = phases.indexOf(ph);
+                    const phMiles = milestones.filter((m) => m.ph === ph.id);
+                    const nextPh = phases[idx + 1];
+                    return (
+                      <div className="sheet">
+                        <div className="ctx">階段 {idx + 1}</div>
+                        <h2 className="ctxh">{ph.name || '未命名階段'}</h2>
+                        {ph.goal && <p className="ctxg">{ph.goal}</p>}
+                        {renderMilestoneEditorList(ph.id, phMiles)}
+                        {nextPh && (
+                          <div className="nextlink">
+                            <button
+                              className="link"
+                              type="button"
+                              onClick={() => setSelPh3(nextPh.id)}
+                            >
+                              接著規劃：{nextPh.name || '下一個階段'} →
+                            </button>
                           </div>
-                        ))}
+                        )}
                       </div>
-                      <button
-                        className="add"
-                        type="button"
-                        data-testid="plan-add-milestone"
-                        onClick={() => addMilestone(ph.id)}
-                      >
-                        ＋ 新增里程碑
-                      </button>
-                      {nextPh && (
-                        <div className="nextlink">
-                          <button
-                            className="link"
-                            type="button"
-                            onClick={() => setSelPh3(nextPh.id)}
-                          >
-                            接著規劃：{nextPh.name || '下一個階段'} →
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })()}
+                    );
+                  })()
+                )}
               </div>
             )}
           </div>
         )}
 
-        {/* STEP 4: 主要任務（直接寫入資料庫 tasks） */}
+        {/* STEP 4: 主要任務（必填；新增主要任務時可選所屬里程碑） */}
         {step === 4 && (
           <div>
             <div className="qhead">
               <div>
-                <h1 className="q">{STEPS[3][1]}</h1>
-                <p className="qs">
-                  列出主要工作即可，子任務之後由負責人在專案主頁自行拆解。
+                <h1 className="q">{STEPS[3].title}</h1>
+                <p className="qs" data-testid="step-4-hint">
+                  {STEPS[3].hint}
                 </p>
               </div>
+              <span className="req-badge">必填（完成規劃前至少 1 項）</span>
             </div>
+
             <div className="split">
               <nav className="nav" aria-label="里程碑">
                 {phases.map((ph) => {
@@ -923,7 +1422,10 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                             key={m.id}
                             type="button"
                             className={`nv sub ${m.id === selMs4 ? 'on' : ''}`}
-                            onClick={() => setSelMs4(m.id)}
+                            onClick={() => {
+                              setSelMs4(m.id);
+                              setNewTaskMsId(m.id);
+                            }}
                           >
                             <span className="t">{m.name || '未命名里程碑'}</span>
                             <span className="c">{count ? `${count} 項` : '—'}</span>
@@ -933,11 +1435,40 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                     </div>
                   );
                 })}
+
+                {directMilestones.length > 0 && (
+                  <div>
+                    <div className="ng">專案里程碑</div>
+                    {directMilestones.map((m) => {
+                      const count = tasks.filter(
+                        (t) => t.milestone_id === m.id
+                      ).length;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          className={`nv sub ${m.id === selMs4 ? 'on' : ''}`}
+                          onClick={() => {
+                            setSelMs4(m.id);
+                            setNewTaskMsId(m.id);
+                          }}
+                        >
+                          <span className="t">{m.name || '未命名里程碑'}</span>
+                          <span className="c">{count ? `${count} 項` : '—'}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
                 <div className="ng">其他</div>
                 <button
                   type="button"
                   className={`nv sub ${selMs4 === UNGROUPED_MS_ID ? 'on' : ''}`}
-                  onClick={() => setSelMs4(UNGROUPED_MS_ID)}
+                  onClick={() => {
+                    setSelMs4(UNGROUPED_MS_ID);
+                    setNewTaskMsId(UNGROUPED_MS_ID);
+                  }}
                 >
                   <span className="t">一般／未歸類任務</span>
                   <span className="c">
@@ -951,7 +1482,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                   selMs4 && selMs4 !== UNGROUPED_MS_ID
                     ? milestones.find((m) => m.id === selMs4) || null
                     : null;
-                const curPh = curMs
+                const curPh = curMs?.ph
                   ? phases.find((p) => p.id === curMs.ph) || null
                   : null;
                 const curTasks = curMs
@@ -961,7 +1492,11 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                 return (
                   <div className="sheet">
                     <div className="ctx">
-                      {curPh ? curPh.name || '未命名階段' : '專案任務'}
+                      {curPh
+                        ? curPh.name || '未命名階段'
+                        : curMs
+                          ? '專案里程碑'
+                          : '專案任務'}
                     </div>
                     <h2
                       className="ctxh"
@@ -974,10 +1509,12 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
 
                     <div style={{ marginTop: 14 }}>
                       {curTasks.length === 0 && (
-                        <p className="hint">要完成這個成果，需要做哪些主要工作？</p>
+                        <p className="hint">
+                          要完成這個成果，需要做哪些主要工作？子任務之後由負責人在專案主頁自行拆解。
+                        </p>
                       )}
                       {curTasks.map((t) => (
-                        <div key={t.id} className="irow">
+                        <div key={t.id} className="irow task-edit-row">
                           <i className="dot" aria-hidden="true" />
                           <input
                             className="fi"
@@ -990,6 +1527,27 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                             }}
                             aria-label="主要任務名稱"
                           />
+                          {orderedMilestones.length > 0 && (
+                            <select
+                              className="fi sm task-ms-select"
+                              aria-label="所屬里程碑"
+                              value={t.milestone_id ?? ''}
+                              onChange={(e) =>
+                                void handlePatchTask(
+                                  t,
+                                  'milestone_id',
+                                  e.target.value
+                                )
+                              }
+                            >
+                              <option value="">一般／未歸類</option>
+                              {orderedMilestones.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.name || '未命名里程碑'}
+                                </option>
+                              ))}
+                            </select>
+                          )}
                           <button
                             className="ib"
                             type="button"
@@ -1005,27 +1563,48 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                     <form
                       onSubmit={(e) => {
                         e.preventDefault();
-                        void handleAddTask(curMs ? curMs.id : UNGROUPED_MS_ID);
+                        void handleAddTask(newTaskMsId);
                       }}
-                      className="irow"
-                      style={{ marginTop: 14 }}
+                      className="add-task-form"
                     >
-                      <input
-                        className="fi"
-                        data-testid="plan-new-task-input"
-                        value={newTaskName}
-                        onChange={(e) => setNewTaskName(e.target.value)}
-                        placeholder="輸入主要任務名稱，例如：建立網頁原型"
-                        autoComplete="off"
-                      />
-                      <button
-                        className="btn dark"
-                        type="submit"
-                        data-testid="plan-add-task-btn"
-                        disabled={saving || !newTaskName.trim()}
-                      >
-                        ＋ 新增任務
-                      </button>
+                      <div className="add-task-row">
+                        <input
+                          className="fi"
+                          data-testid="plan-new-task-input"
+                          value={newTaskName}
+                          onChange={(e) => setNewTaskName(e.target.value)}
+                          placeholder="輸入主要任務名稱，例如：畫網頁線框圖"
+                          autoComplete="off"
+                        />
+                        <select
+                          className="fi sm add-task-ms-sel"
+                          data-testid="plan-new-task-milestone"
+                          aria-label="選擇所屬里程碑"
+                          value={newTaskMsId}
+                          onChange={(e) => {
+                            setNewTaskMsId(e.target.value);
+                            setSelMs4(e.target.value);
+                          }}
+                        >
+                          {orderedMilestones.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              里程碑：{m.name || '未命名里程碑'}
+                            </option>
+                          ))}
+                          <option value={UNGROUPED_MS_ID}>
+                            不指定里程碑（一般任務）
+                          </option>
+                        </select>
+                        <button
+                          className="btn dark"
+                          type="submit"
+                          data-testid="plan-add-task-btn"
+                          disabled={saving || !newTaskName.trim()}
+                          style={{ whiteSpace: 'nowrap' }}
+                        >
+                          ＋ 新增任務
+                        </button>
+                      </div>
                     </form>
                   </div>
                 );
@@ -1034,70 +1613,103 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           </div>
         )}
 
-        {/* STEP 5: 時程與分工（團隊成員 + 階段期間 + 里程碑目標日 + 任務負責人與起訖日） */}
+        {/* STEP 5: 時程與分工（清楚的新增成員入口 + 階段/里程碑/任務排程 + 前置任務） */}
         {step === 5 && (
           <div>
             <div className="qhead">
               <div>
-                <h1 className="q">{STEPS[4][1]}</h1>
-                <p className="qs">
-                  設定團隊成員、任務負責人與起訖日。這裡調整任務日期不會改動專案 Deadline。
-                </p>
+                <h1 className="q">{STEPS[4].title}</h1>
+                <p className="qs">{STEPS[4].hint}</p>
               </div>
             </div>
 
-            <div className="mem">
-              <h3>團隊成員</h3>
-              {assignees.length === 0 ? (
-                <span style={{ fontSize: 14, color: 'var(--mute)' }}>
-                  尚未加入成員
-                </span>
-              ) : (
-                assignees.map((m, idx) => (
-                  <span key={m.id} className="mc">
-                    <span
-                      className="av"
-                      style={{ background: avatarColorFor(m.id, idx) }}
-                    >
-                      {(m.display_name || '?')[0]}
+            {/* 團隊成員區：有文字的新增成員按鈕 + 引導文案，點了才顯示輸入欄位 */}
+            <div className="mem mem-v2" data-testid="plan-team-section">
+              <div className="mem-top">
+                <div className="mem-list">
+                  <h3>團隊成員</h3>
+                  {assignees.length === 0 ? (
+                    <span style={{ fontSize: 14, color: 'var(--mute)' }}>
+                      尚未加入成員
                     </span>
-                    {m.display_name}
-                    {(m.specialty || m.role === 'pm') && (
-                      <span style={{ color: 'var(--mute)', fontSize: 12 }}>
-                        {m.specialty || 'PM'}
+                  ) : (
+                    assignees.map((m, idx) => (
+                      <span key={m.id} className="mc">
+                        <span
+                          className="av"
+                          style={{ background: avatarColorFor(m.id, idx) }}
+                        >
+                          {(m.display_name || '?')[0]}
+                        </span>
+                        {m.display_name}
+                        {(m.specialty || m.role === 'pm') && (
+                          <span style={{ color: 'var(--mute)', fontSize: 12 }}>
+                            {m.specialty || 'PM'}
+                          </span>
+                        )}
                       </span>
-                    )}
-                  </span>
-                ))
-              )}
+                    ))
+                  )}
+                </div>
 
-              <form onSubmit={handleAddMember} className="madd">
-                <input
-                  className="fi sm"
-                  data-testid="plan-member-name"
-                  value={newMemberName}
-                  onChange={(e) => setNewMemberName(e.target.value)}
-                  placeholder="成員名稱"
-                  autoComplete="off"
-                />
-                <input
-                  className="fi sm"
-                  data-testid="plan-member-specialty"
-                  value={newMemberSpecialty}
-                  onChange={(e) => setNewMemberSpecialty(e.target.value)}
-                  placeholder="專業（選填）"
-                  autoComplete="off"
-                />
-                <button
-                  className="btn"
-                  type="submit"
-                  data-testid="plan-member-add-btn"
-                  disabled={saving || !newMemberName.trim()}
-                  style={{ minHeight: 38, padding: '4px 14px', fontSize: 14 }}
+                <div className="mem-entry">
+                  <button
+                    type="button"
+                    className="btn mem-toggle-btn"
+                    data-testid="plan-open-add-member"
+                    aria-expanded={showAddMemberForm}
+                    onClick={() => setShowAddMemberForm((prev) => !prev)}
+                  >
+                    {showAddMemberForm ? '收合新增成員' : '＋ 新增成員'}
+                  </button>
+                  <p className="mem-guide" data-testid="plan-member-guide">
+                    你可以先自己規劃，也可以先加名字安排分工。準備好再分享專屬連結，組員點開即可看專案，免註冊、免登入。
+                  </p>
+                </div>
+              </div>
+
+              {showAddMemberForm && (
+                <form
+                  onSubmit={handleAddMember}
+                  className="madd-v2"
+                  data-testid="plan-add-member-form"
                 >
-                  加入
-                </button>
-              </form>
+                  <input
+                    className="fi sm"
+                    data-testid="plan-member-name"
+                    value={newMemberName}
+                    onChange={(e) => setNewMemberName(e.target.value)}
+                    placeholder="成員名稱"
+                    autoComplete="off"
+                    autoFocus
+                  />
+                  <input
+                    className="fi sm"
+                    data-testid="plan-member-specialty"
+                    value={newMemberSpecialty}
+                    onChange={(e) => setNewMemberSpecialty(e.target.value)}
+                    placeholder="專業（選填）"
+                    autoComplete="off"
+                  />
+                  <button
+                    className="btn dark"
+                    type="submit"
+                    data-testid="plan-member-add-btn"
+                    disabled={saving || !newMemberName.trim()}
+                    style={{ minHeight: 38, padding: '4px 16px', fontSize: 14 }}
+                  >
+                    加入成員
+                  </button>
+                  <button
+                    type="button"
+                    className="link"
+                    style={{ color: 'var(--ink3)' }}
+                    onClick={() => setShowAddMemberForm(false)}
+                  >
+                    取消
+                  </button>
+                </form>
+              )}
             </div>
 
             <div className="split">
@@ -1126,6 +1738,18 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                     </button>
                   );
                 })}
+
+                {directMilestones.length > 0 && (
+                  <button
+                    type="button"
+                    className={`nv ${selPh5 === DIRECT_PH_ID ? 'on' : ''}`}
+                    onClick={() => setSelPh5(DIRECT_PH_ID)}
+                  >
+                    <span className="t">專案里程碑</span>
+                    <span className="c">{directMilestones.length} 個</span>
+                  </button>
+                )}
+
                 {ungroupedTasks.length > 0 && (
                   <button
                     type="button"
@@ -1139,75 +1763,62 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
               </nav>
 
               {(() => {
-                if (selPh5 === UNGROUPED_MS_ID || phases.length === 0) {
+                if (selPh5 === UNGROUPED_MS_ID) {
                   return (
                     <div className="sheet">
                       <h2 className="ctxh">一般任務排程與分工</h2>
                       {ungroupedTasks.length === 0 ? (
                         <p className="hint">尚無任務，請先回「主要任務」新增。</p>
                       ) : (
-                        <>
-                          <div className="thd">
-                            <span>主要任務</span>
-                            <span>負責人</span>
-                            <span>開始日期</span>
-                            <span>結束日期／期限</span>
-                          </div>
-                          {ungroupedTasks.map((t) => {
-                            const bad = Boolean(
-                              t.start_date && t.due_date && t.start_date > t.due_date
-                            );
-                            return (
-                              <div
-                                key={t.id}
-                                className="trow"
-                                data-testid={`plan-task-row-${t.id}`}
-                              >
-                                <span className="tn">{t.title}</span>
-                                <select
-                                  className="fi sm"
-                                  data-testid={`plan-task-assignee-${t.id}`}
-                                  value={t.assignee_member_id ?? ''}
-                                  onChange={(e) =>
-                                    void handlePatchTask(
-                                      t,
-                                      'assignee_member_id',
-                                      e.target.value
-                                    )
-                                  }
-                                >
-                                  <option value="">未分配</option>
-                                  {assignees.map((m) => (
-                                    <option key={m.id} value={m.id}>
-                                      {m.display_name}
-                                    </option>
-                                  ))}
-                                </select>
-                                <input
-                                  className="fi sm"
-                                  type="date"
-                                  data-testid={`plan-task-start-${t.id}`}
-                                  value={t.start_date ?? ''}
-                                  onChange={(e) =>
-                                    void handlePatchTask(t, 'start_date', e.target.value)
-                                  }
-                                />
-                                <input
-                                  className="fi sm"
-                                  type="date"
-                                  data-testid={`plan-task-due-${t.id}`}
-                                  value={t.due_date ?? ''}
-                                  onChange={(e) =>
-                                    void handlePatchTask(t, 'due_date', e.target.value)
-                                  }
-                                />
-                                {bad && (
-                                  <span className="warn">結束日期早於開始日期</span>
-                                )}
+                        renderStep5TaskList(ungroupedTasks)
+                      )}
+                    </div>
+                  );
+                }
+
+                if (selPh5 === DIRECT_PH_ID || phases.length === 0) {
+                  return (
+                    <div className="sheet">
+                      <div className="ctx">未分階段</div>
+                      <h2 className="ctxh">專案里程碑與任務排程</h2>
+                      {directMilestones.length === 0 ? (
+                        <p className="hint">尚無里程碑，請先回第 3 步新增。</p>
+                      ) : (
+                        directMilestones.map((m) => {
+                          const mTasks = tasks.filter(
+                            (t) => t.milestone_id === m.id
+                          );
+                          return (
+                            <div key={m.id} className="blk">
+                              <div className="mrow">
+                                <span className="nm">
+                                  <i className="dia" aria-hidden="true" />
+                                  {m.name || '未命名里程碑'}
+                                </span>
+                                <label className="prow">
+                                  目標日期
+                                  <input
+                                    className="fi sm"
+                                    type="date"
+                                    data-testid={`plan-milestone-date-${m.id}`}
+                                    value={m.date}
+                                    onChange={(e) =>
+                                      updateMilestone(m.id, 'date', e.target.value)
+                                    }
+                                    style={{ width: 150 }}
+                                  />
+                                </label>
                               </div>
-                            );
-                          })}
-                        </>
+                              {mTasks.length === 0 ? (
+                                <p className="hint" style={{ marginLeft: 26 }}>
+                                  這個里程碑還沒有主要任務。
+                                </p>
+                              ) : (
+                                renderStep5TaskList(mTasks)
+                              )}
+                            </div>
+                          );
+                        })
                       )}
                     </div>
                   );
@@ -1244,7 +1855,9 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                       <p className="hint">這個階段還沒有里程碑。</p>
                     ) : (
                       phMiles.map((m) => {
-                        const mTasks = tasks.filter((t) => t.milestone_id === m.id);
+                        const mTasks = tasks.filter(
+                          (t) => t.milestone_id === m.id
+                        );
                         return (
                           <div key={m.id} className="blk">
                             <div className="mrow">
@@ -1257,6 +1870,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                                 <input
                                   className="fi sm"
                                   type="date"
+                                  data-testid={`plan-milestone-date-${m.id}`}
                                   value={m.date}
                                   onChange={(e) =>
                                     updateMilestone(m.id, 'date', e.target.value)
@@ -1271,80 +1885,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                                 這個里程碑還沒有主要任務。
                               </p>
                             ) : (
-                              <>
-                                <div className="thd">
-                                  <span>主要任務</span>
-                                  <span>負責人</span>
-                                  <span>開始日期</span>
-                                  <span>結束日期／期限</span>
-                                </div>
-                                {mTasks.map((t) => {
-                                  const bad = Boolean(
-                                    t.start_date &&
-                                      t.due_date &&
-                                      t.start_date > t.due_date
-                                  );
-                                  return (
-                                    <div
-                                      key={t.id}
-                                      className="trow"
-                                      data-testid={`plan-task-row-${t.id}`}
-                                    >
-                                      <span className="tn">{t.title}</span>
-                                      <select
-                                        className="fi sm"
-                                        data-testid={`plan-task-assignee-${t.id}`}
-                                        value={t.assignee_member_id ?? ''}
-                                        onChange={(e) =>
-                                          void handlePatchTask(
-                                            t,
-                                            'assignee_member_id',
-                                            e.target.value
-                                          )
-                                        }
-                                      >
-                                        <option value="">未分配</option>
-                                        {assignees.map((mem) => (
-                                          <option key={mem.id} value={mem.id}>
-                                            {mem.display_name}
-                                          </option>
-                                        ))}
-                                      </select>
-                                      <input
-                                        className="fi sm"
-                                        type="date"
-                                        data-testid={`plan-task-start-${t.id}`}
-                                        value={t.start_date ?? ''}
-                                        onChange={(e) =>
-                                          void handlePatchTask(
-                                            t,
-                                            'start_date',
-                                            e.target.value
-                                          )
-                                        }
-                                      />
-                                      <input
-                                        className="fi sm"
-                                        type="date"
-                                        data-testid={`plan-task-due-${t.id}`}
-                                        value={t.due_date ?? ''}
-                                        onChange={(e) =>
-                                          void handlePatchTask(
-                                            t,
-                                            'due_date',
-                                            e.target.value
-                                          )
-                                        }
-                                      />
-                                      {bad && (
-                                        <span className="warn">
-                                          結束日期早於開始日期
-                                        </span>
-                                      )}
-                                    </div>
-                                  );
-                                })}
-                              </>
+                              renderStep5TaskList(mTasks)
                             )}
                           </div>
                         );
@@ -1357,15 +1898,13 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           </div>
         )}
 
-        {/* STEP 6: 規劃預覽（含獨立 Deadline 標線之甘特圖預覽） */}
+        {/* STEP 6: 規劃預覽 */}
         {step === 6 && (
           <div>
             <div className="qhead">
               <div>
-                <h1 className="q">{STEPS[5][1]}</h1>
-                <p className="qs">
-                  確認結構與時程。之後在專案主頁仍可隨時點「編輯專案規劃」修改。
-                </p>
+                <h1 className="q">{STEPS[5].title}</h1>
+                <p className="qs">{STEPS[5].hint}</p>
               </div>
             </div>
 
@@ -1375,7 +1914,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                   <b>{phases.length}</b>個階段
                 </span>
                 <span>
-                  <b>{milestones.length}</b>個里程碑
+                  <b>{validMilestones.length}</b>個有效里程碑
                 </span>
                 <span>
                   <b>{tasks.length}</b>項主要任務
@@ -1391,6 +1930,16 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                   </span>
                 ) : (
                   <span style={{ color: 'var(--ink3)' }}>專案期限：無固定期限</span>
+                )}
+                {validMilestones.length === 0 && (
+                  <button type="button" onClick={() => setStep(3)}>
+                    尚未建立里程碑（請回第 3 步補齊）›
+                  </button>
+                )}
+                {tasks.length === 0 && (
+                  <button type="button" onClick={() => setStep(4)}>
+                    尚未建立主要任務（請回第 4 步補齊）›
+                  </button>
                 )}
                 {tasks.filter((t) => !(t.start_date && t.due_date)).length > 0 && (
                   <button type="button" onClick={() => setStep(5)}>
@@ -1456,7 +2005,9 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                         <IconChev />
                         {ph.name || '未命名階段'}
                         <span className="r">
-                          {ph.s && ph.e ? `${formatMD(ph.s)}–${formatMD(ph.e)}` : '未排程'}
+                          {ph.s && ph.e
+                            ? `${formatMD(ph.s)}–${formatMD(ph.e)}`
+                            : '未排程'}
                         </span>
                       </button>
                       {open &&
@@ -1471,38 +2022,106 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                             </div>
                             {tasks
                               .filter((t) => t.milestone_id === m.id)
-                              .map((t) => (
-                                <div key={t.id} className="tt">
-                                  <i
-                                    className="dot"
-                                    aria-hidden="true"
-                                    style={{ margin: '0 4px' }}
-                                  />
-                                  {t.title}
-                                  <span className="r">
-                                    {(t.assignee_member_id &&
-                                      assigneeMap.get(t.assignee_member_id)) ||
-                                      '未分配'}
-                                    ・
-                                    {t.start_date && t.due_date
-                                      ? `${formatMD(t.start_date)}–${formatMD(t.due_date)}`
-                                      : t.due_date
-                                        ? formatMD(t.due_date)
-                                        : '未排程'}
-                                  </span>
-                                </div>
-                              ))}
+                              .map((t) => {
+                                const preds = (dependencies[t.id] ?? [])
+                                  .map((pid) => taskTitleMap.get(pid))
+                                  .filter(Boolean);
+                                return (
+                                  <div key={t.id} className="tt">
+                                    <i
+                                      className="dot"
+                                      aria-hidden="true"
+                                      style={{ margin: '0 4px' }}
+                                    />
+                                    <span>
+                                      {t.title}
+                                      {preds.length > 0 && (
+                                        <span className="tt-dep">
+                                          （前置：{preds.join('、')}）
+                                        </span>
+                                      )}
+                                    </span>
+                                    <span className="r">
+                                      {(t.assignee_member_id &&
+                                        assigneeMap.get(t.assignee_member_id)) ||
+                                        '未分配'}
+                                      ・
+                                      {t.start_date && t.due_date
+                                        ? `${formatMD(t.start_date)}–${formatMD(t.due_date)}`
+                                        : t.due_date
+                                          ? formatMD(t.due_date)
+                                          : '未排程'}
+                                    </span>
+                                  </div>
+                                );
+                              })}
                           </div>
                         ))}
                     </div>
                   );
                 })}
+
+                {directMilestones.map((m) => (
+                  <div key={m.id}>
+                    <div className="tm" style={{ paddingLeft: phases.length > 0 ? 26 : 0 }}>
+                      <i className="dia" aria-hidden="true" />
+                      {m.name || '未命名里程碑'}
+                      <span className="r">
+                        {m.date ? formatMD(m.date) : '未排程'}
+                      </span>
+                    </div>
+                    {tasks
+                      .filter((t) => t.milestone_id === m.id)
+                      .map((t) => {
+                        const preds = (dependencies[t.id] ?? [])
+                          .map((pid) => taskTitleMap.get(pid))
+                          .filter(Boolean);
+                        return (
+                          <div
+                            key={t.id}
+                            className="tt"
+                            style={{ paddingLeft: phases.length > 0 ? 52 : 26 }}
+                          >
+                            <i
+                              className="dot"
+                              aria-hidden="true"
+                              style={{ margin: '0 4px' }}
+                            />
+                            <span>
+                              {t.title}
+                              {preds.length > 0 && (
+                                <span className="tt-dep">
+                                  （前置：{preds.join('、')}）
+                                </span>
+                              )}
+                            </span>
+                            <span className="r">
+                              {(t.assignee_member_id &&
+                                assigneeMap.get(t.assignee_member_id)) ||
+                                '未分配'}
+                              ・
+                              {t.start_date && t.due_date
+                                ? `${formatMD(t.start_date)}–${formatMD(t.due_date)}`
+                                : t.due_date
+                                  ? formatMD(t.due_date)
+                                  : '未排程'}
+                            </span>
+                          </div>
+                        );
+                      })}
+                  </div>
+                ))}
+
                 {ungroupedTasks.length > 0 && (
                   <div>
                     <div className="tm">一般／未歸類任務</div>
                     {ungroupedTasks.map((t) => (
                       <div key={t.id} className="tt">
-                        <i className="dot" aria-hidden="true" style={{ margin: '0 4px' }} />
+                        <i
+                          className="dot"
+                          aria-hidden="true"
+                          style={{ margin: '0 4px' }}
+                        />
                         {t.title}
                         <span className="r">
                           {(t.assignee_member_id &&
@@ -1534,6 +2153,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                 milestones={milestones}
                 tasks={tasks}
                 assignees={assignees}
+                dependencies={dependencies}
                 projectDeadline={effectiveDeadline}
                 projectDeadlineLabel={deadlineLabel || 'Deadline'}
                 compact
@@ -1543,7 +2163,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
         )}
       </main>
 
-      {/* Sticky bottom navigation bar */}
+      {/* Sticky bottom navigation bar with Save Draft button */}
       <footer className="foot">
         <div className="footin">
           <button
@@ -1554,13 +2174,26 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           >
             上一步
           </button>
+          <button
+            className="btn"
+            type="button"
+            data-testid="plan-save-draft-btn"
+            disabled={!name.trim() || saving}
+            onClick={() => void handleSaveDraft()}
+          >
+            儲存草稿
+          </button>
           <span className="sp" />
           <span className="skip">
             {step === 1 && !name.trim()
               ? '填寫專案名稱後即可繼續'
-              : step > 1 && step < 6 && !stepFilled(step)
-                ? '這一步可以先跳過'
-                : ''}
+              : step === 2 && !stepFilled(2)
+                ? '第 2 步可略過'
+                : step === 3 && !stepFilled(3)
+                  ? '第 3 步為完成規劃必填（可先存草稿）'
+                  : step === 4 && !stepFilled(4)
+                    ? '第 4 步為完成規劃必填（可先存草稿）'
+                    : ''}
           </span>
           {step < 6 ? (
             <button
@@ -1585,6 +2218,16 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           )}
         </div>
       </footer>
+
+      {pendingCascade && (
+        <CascadeRescheduleModal
+          impact={pendingCascade.impact}
+          saving={saving}
+          onConfirm={(selected) => void handleConfirmCascade(selected)}
+          onOnlyTrigger={() => void handleCascadeOnlyTrigger()}
+          onCancel={() => setPendingCascade(null)}
+        />
+      )}
     </div>
   );
 }

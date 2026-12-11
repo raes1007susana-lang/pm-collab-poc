@@ -28,6 +28,7 @@ export interface PlanMilestone {
 export interface ProjectPlanJson {
   phases: PlanPhase[];
   milestones: PlanMilestone[];
+  dependencies?: Record<string, string[]>; // taskId -> predecessor taskIds
 }
 
 export interface ProjectRecord {
@@ -127,7 +128,7 @@ export interface ProjectSnapshot {
 
 export function normalizePlanJson(raw: unknown): ProjectPlanJson {
   if (!raw || typeof raw !== 'object') {
-    return { phases: [], milestones: [] };
+    return { phases: [], milestones: [], dependencies: {} };
   }
   const obj = raw as Record<string, unknown>;
   const phases: PlanPhase[] = Array.isArray(obj.phases)
@@ -165,5 +166,24 @@ export function normalizePlanJson(raw: unknown): ProjectPlanJson {
         }))
     : [];
 
-  return { phases, milestones };
+  const dependencies: Record<string, string[]> = {};
+  if (obj.dependencies && typeof obj.dependencies === 'object' && !Array.isArray(obj.dependencies)) {
+    for (const [taskId, preds] of Object.entries(obj.dependencies as Record<string, unknown>)) {
+      if (typeof taskId !== 'string' || !taskId.trim()) continue;
+      if (Array.isArray(preds)) {
+        const clean = Array.from(
+          new Set(
+            preds.filter(
+              (p): p is string => typeof p === 'string' && p.trim().length > 0 && p !== taskId
+            )
+          )
+        );
+        if (clean.length > 0) {
+          dependencies[taskId] = clean;
+        }
+      }
+    }
+  }
+
+  return { phases, milestones, dependencies };
 }
