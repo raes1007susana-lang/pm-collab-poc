@@ -7,6 +7,7 @@ import { CascadeRescheduleModal } from '@/components/CascadeRescheduleModal';
 import { GanttChart } from '@/components/GanttChart';
 import { MultiAssigneePicker } from '@/components/MultiAssigneePicker';
 import {
+  IconChev,
   IconLeft,
   IconRight,
   IconTick,
@@ -109,6 +110,7 @@ export default function ProjectHomePage() {
 
   // UI view state (Direction D)
   const [filterMember, setFilterMember] = useState<string>('all');
+  const [tasksSectionOpen, setTasksSectionOpen] = useState<boolean>(true);
   const [openTaskId, setOpenTaskId] = useState<string | null>(null);
   const [memberDrawerOpen, setMemberDrawerOpen] = useState(false);
   const [milestoneDrawerId, setMilestoneDrawerId] = useState<string | null>(null);
@@ -963,6 +965,35 @@ export default function ProjectHomePage() {
       t.progress_status !== 'done'
   );
 
+  const overdueTasks = snapshot.tasks.filter(
+    (t) =>
+      t.progress_status !== 'done' &&
+      Boolean(t.due_date) &&
+      diffDays(today, t.due_date!) < 0
+  );
+
+  const dueTodayTasks = snapshot.tasks.filter(
+    (t) =>
+      t.progress_status !== 'done' &&
+      Boolean(t.due_date) &&
+      diffDays(today, t.due_date!) === 0
+  );
+
+  const tasksExceedingDeadline = project.deadline
+    ? snapshot.tasks.filter(
+        (t) =>
+          t.progress_status !== 'done' &&
+          Boolean(t.due_date) &&
+          t.due_date! > project.deadline!
+      )
+    : [];
+
+  const projectCompleted =
+    totalMiles > 0
+      ? acceptedMiles === totalMiles
+      : snapshot.tasks.length > 0 &&
+        snapshot.tasks.every((t) => t.progress_status === 'done');
+
   const filteredTasks = snapshot.tasks
     .filter(
       (t) =>
@@ -1019,23 +1050,77 @@ export default function ProjectHomePage() {
           )}
         </div>
 
-        {/* 獨立專案 Deadline 倒數 */}
+        {/* 獨立專案 Deadline 倒數、專案逾期與超期任務風險提醒 */}
         <div data-testid="sidebar-deadline">
           {project.deadline && daysUntilDeadline !== null ? (
-            <div className="cd">
-              <b>{Math.abs(daysUntilDeadline)}</b>
-              <span>
-                {daysUntilDeadline >= 0
-                  ? `天後 ${project.deadline_label || 'Deadline'}`
-                  : `天前已過 ${project.deadline_label || 'Deadline'}`}
-                <br />
-                <span style={{ color: 'var(--ink3)' }}>
+            daysUntilDeadline < 0 && !projectCompleted ? (
+              <div
+                className="cd-overdue"
+                data-testid="project-overdue-alert"
+              >
+                <div className="cd-overdue-title">
+                  專案已逾期 {Math.abs(daysUntilDeadline)} 天
+                </div>
+                <div className="cd-overdue-sub">
+                  {project.deadline_label || 'Deadline'}：{formatYMDW(project.deadline)}
+                </div>
+              </div>
+            ) : daysUntilDeadline === 0 && !projectCompleted ? (
+              <div className="cd-today">
+                <div className="cd-today-title">
+                  今天到期（{project.deadline_label || 'Deadline'}）
+                </div>
+                <div className="cd-overdue-sub">
                   {formatYMDW(project.deadline)}
+                </div>
+              </div>
+            ) : (
+              <div className="cd">
+                <b>{Math.abs(daysUntilDeadline)}</b>
+                <span>
+                  {daysUntilDeadline >= 0
+                    ? `天後 ${project.deadline_label || 'Deadline'}`
+                    : `天前已過 ${project.deadline_label || 'Deadline'}（已完成）`}
+                  <br />
+                  <span style={{ color: 'var(--ink3)' }}>
+                    {formatYMDW(project.deadline)}
+                  </span>
                 </span>
-              </span>
-            </div>
+              </div>
+            )
           ) : (
             <div style={{ fontSize: 20, fontWeight: 700 }}>無固定期限</div>
+          )}
+
+          {project.deadline && tasksExceedingDeadline.length > 0 && (
+            <div
+              className="dl-risk-box"
+              data-testid="deadline-exceeded-alert"
+            >
+              <div className="dl-risk-title">
+                ⚠ 有任務排程超出 Deadline
+              </div>
+              <ul className="dl-risk-list">
+                {tasksExceedingDeadline.map((t) => {
+                  const overDays = diffDays(project.deadline!, t.due_date!);
+                  return (
+                    <li key={t.id}>
+                      <button
+                        type="button"
+                        className="dl-risk-link"
+                        onClick={() => {
+                          setTasksSectionOpen(true);
+                          setFilterMember('all');
+                          setOpenTaskId(t.id);
+                        }}
+                      >
+                        {t.title}（{formatMD(t.due_date!)}，超出 {overDays} 天）
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
           )}
         </div>
 
@@ -1276,6 +1361,7 @@ export default function ProjectHomePage() {
                   type="button"
                   className="bk"
                   onClick={() => {
+                    setTasksSectionOpen(true);
                     setFilterMember('all');
                     setOpenTaskId(blockedTasks[0].id);
                   }}
@@ -1333,12 +1419,35 @@ export default function ProjectHomePage() {
             )}
           </section>
 
-          {/* 任務清單（原型主頁：本週目標後先看任務或時程；依使用者指示先看本週目標和任務，再接甘特圖） */}
+          {/* 任務清單（支援整區展開／收合、逾期突顯與成員篩選保留） */}
           <section className="hsec" aria-label="任務">
             <div className="hsech">
-              <div style={{ display: 'flex', alignItems: 'baseline', gap: 14 }}>
+              <div className="tasks-head-left">
                 <h2>任務</h2>
-                {isPm && (
+                <button
+                  type="button"
+                  className={`sec-toggle ${tasksSectionOpen ? 'open' : ''}`}
+                  data-testid="toggle-tasks-section"
+                  aria-expanded={tasksSectionOpen}
+                  onClick={() => setTasksSectionOpen((prev) => !prev)}
+                >
+                  <IconChev />
+                  <span>{tasksSectionOpen ? '收合' : '展開'}</span>
+                </button>
+                {tasksSectionOpen && overdueTasks.length > 0 && (
+                  <span
+                    className="head-overdue-pill"
+                    data-testid="tasks-overdue-count"
+                  >
+                    {overdueTasks.length} 項逾期
+                  </span>
+                )}
+                {tasksSectionOpen && dueTodayTasks.length > 0 && (
+                  <span className="head-today-pill">
+                    {dueTodayTasks.length} 項今天到期
+                  </span>
+                )}
+                {tasksSectionOpen && isPm && (
                   <Link
                     href={`/project/${project.id}/plan?step=4`}
                     style={{ fontSize: 14, fontWeight: 500 }}
@@ -1347,39 +1456,74 @@ export default function ProjectHomePage() {
                   </Link>
                 )}
               </div>
-              <div className="chips">
-                <button
-                  type="button"
-                  className={`chip ${filterMember === 'all' ? 'on' : ''}`}
-                  onClick={() => setFilterMember('all')}
-                >
-                  全部
-                </button>
-                {snapshot.assignees.map((m, idx) => (
+
+              {tasksSectionOpen && (
+                <div className="chips">
                   <button
-                    key={m.id}
                     type="button"
-                    className={`avb ${
-                      filterMember === m.id
-                        ? 'on'
-                        : filterMember === 'all'
-                          ? ''
-                          : 'dim'
-                    }`}
-                    style={{ background: avatarColorFor(m.id, idx) }}
-                    title={m.display_name}
-                    aria-label={m.display_name}
-                    onClick={() =>
-                      setFilterMember((prev) => (prev === m.id ? 'all' : m.id))
-                    }
+                    className={`chip ${filterMember === 'all' ? 'on' : ''}`}
+                    onClick={() => setFilterMember('all')}
                   >
-                    {(m.display_name || '?')[0]}
+                    全部
                   </button>
-                ))}
-              </div>
+                  {snapshot.assignees.map((m, idx) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      className={`avb ${
+                        filterMember === m.id
+                          ? 'on'
+                          : filterMember === 'all'
+                            ? ''
+                            : 'dim'
+                      }`}
+                      style={{ background: avatarColorFor(m.id, idx) }}
+                      title={m.display_name}
+                      aria-label={m.display_name}
+                      onClick={() =>
+                        setFilterMember((prev) => (prev === m.id ? 'all' : m.id))
+                      }
+                    >
+                      {(m.display_name || '?')[0]}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
-            {filteredTasks.length === 0 ? (
+            {!tasksSectionOpen ? (
+              <button
+                type="button"
+                className="tasks-collapsed-bar"
+                data-testid="tasks-collapsed-summary"
+                onClick={() => setTasksSectionOpen(true)}
+              >
+                <span className="tasks-collapsed-main">
+                  任務 {snapshot.tasks.length} 項
+                  {overdueTasks.length > 0 && (
+                    <strong className="tasks-collapsed-overdue">
+                      ・{overdueTasks.length} 項逾期
+                    </strong>
+                  )}
+                  {dueTodayTasks.length > 0 && (
+                    <span className="tasks-collapsed-today">
+                      ・{dueTodayTasks.length} 項今天到期
+                    </span>
+                  )}
+                  {blockedTasks.length > 0 && (
+                    <span className="tasks-collapsed-warn">
+                      ・{blockedTasks.length} 項卡關
+                    </span>
+                  )}
+                  {filterMember !== 'all' && (
+                    <span className="tasks-collapsed-filter">
+                      （已篩選：{assigneeMap.get(filterMember) ?? '成員'}，{filteredTasks.length} 項）
+                    </span>
+                  )}
+                </span>
+                <span className="tasks-collapsed-act">點擊展開清單 ›</span>
+              </button>
+            ) : filteredTasks.length === 0 ? (
               <div className="tempty">
                 <span>
                   {snapshot.tasks.length === 0
@@ -1397,7 +1541,7 @@ export default function ProjectHomePage() {
                 )}
               </div>
             ) : (
-              <div className="tl">
+              <div className="tl" data-testid="tasks-list-body">
                 {filteredTasks.map((t) => {
                   const isOpen = openTaskId === t.id;
                   const taskSubs = snapshot.subtasks.filter(
@@ -1408,6 +1552,16 @@ export default function ProjectHomePage() {
                   const isDone = t.progress_status === 'done';
                   const isBlocked =
                     (Boolean(t.blocker) || t.progress_status === 'blocked') && !isDone;
+                  const daysToDue =
+                    !isDone && t.due_date ? diffDays(today, t.due_date) : null;
+                  const isOverdue = daysToDue !== null && daysToDue < 0;
+                  const isDueToday = daysToDue === 0;
+                  const exceedsProjectDl = Boolean(
+                    !isDone &&
+                      project.deadline &&
+                      t.due_date &&
+                      t.due_date > project.deadline
+                  );
                   const ownerName = formatTaskAssignees(
                     t,
                     taskAssignees,
@@ -1421,10 +1575,10 @@ export default function ProjectHomePage() {
                   return (
                     <div
                       key={t.id}
-                      className="tw"
+                      className={`tw ${isOverdue ? 'is-overdue' : ''}`}
                       data-testid={`task-row-${t.id}`}
                     >
-                      {/* 預設收合列：只顯示名稱、子任務數、負責人、期限與狀態（不顯示版本號） */}
+                      {/* 預設收合列：名稱、子任務數、負責人、期限（含逾期／今天到期標記）與進度狀態 */}
                       <div className="tr">
                         <span>
                           {isDone ? (
@@ -1446,6 +1600,11 @@ export default function ProjectHomePage() {
                         >
                           <span className={`n ${isDone ? 'ok' : ''}`}>{t.title}</span>
                           {isBlocked && <span className="flag">卡關</span>}
+                          {exceedsProjectDl && (
+                            <span className="flag-dl" title="任務期限超出專案 Deadline">
+                              超期
+                            </span>
+                          )}
                         </button>
                         <button
                           className={`tcnt ${isOpen ? 'open' : ''}`}
@@ -1465,12 +1624,33 @@ export default function ProjectHomePage() {
                         >
                           {ownerName}
                         </span>
-                        <span className="c" data-testid={`task-due-${t.id}`}>
-                          {isDone
-                            ? '已交付'
-                            : t.due_date
-                              ? formatMD(t.due_date)
-                              : '未排程'}
+                        <span
+                          className="c due-cell"
+                          data-testid={`task-due-${t.id}`}
+                        >
+                          <span>
+                            {isDone
+                              ? '已交付'
+                              : t.due_date
+                                ? formatMD(t.due_date)
+                                : '未排程'}
+                          </span>
+                          {isOverdue && (
+                            <span
+                              className="due-badge overdue"
+                              data-testid={`task-overdue-${t.id}`}
+                            >
+                              逾期 {Math.abs(daysToDue!)} 天
+                            </span>
+                          )}
+                          {isDueToday && (
+                            <span
+                              className="due-badge today"
+                              data-testid={`task-due-today-${t.id}`}
+                            >
+                              今天到期
+                            </span>
+                          )}
                         </span>
                         <span
                           className={`st-tag ${t.progress_status}`}
@@ -1496,6 +1676,22 @@ export default function ProjectHomePage() {
                                     ? `期限 ${formatMDW(t.due_date)}`
                                     : '未排程'}
                               </b>
+                              {isOverdue && (
+                                <span
+                                  className="due-badge overdue"
+                                  style={{ marginLeft: 8 }}
+                                >
+                                  逾期 {Math.abs(daysToDue!)} 天
+                                </span>
+                              )}
+                              {isDueToday && (
+                                <span
+                                  className="due-badge today"
+                                  style={{ marginLeft: 8 }}
+                                >
+                                  今天到期
+                                </span>
+                              )}
                             </span>
                             {linkedMs && (
                               <span>
