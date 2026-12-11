@@ -866,40 +866,9 @@ export function GanttChart({
   return (
     <div data-testid="gantt-section">
       <div className="gbox">
-        {/* Toolbar: Legend + Scale indicator + Zoom/Today/Full controls */}
-        <div className="gtoolbar">
-          <div className="glegend" aria-label="狀態圖例">
-            <span className="gleg-item">
-              <i className="gleg-bar done">✓</i>已完成
-            </span>
-            <span className="gleg-item">
-              <i className="gleg-bar prog" />進行中
-            </span>
-            <span className="gleg-item">
-              <i className="gleg-bar todo" />待開始
-            </span>
-            <span className="gleg-item">
-              <i className="gleg-dia ok" />已驗收里程碑
-            </span>
-            <span className="gleg-item">
-              <i className="gleg-dia plan" />待驗收里程碑
-            </span>
-          </div>
-
+        {/* Primary action toolbar: 週尺度、縮放、今天、全期、依賴線（視窗窄時自然換行） */}
+        <div className="gtoolbar" role="toolbar" aria-label="甘特圖操作列">
           <div className="gctrls">
-            <button
-              type="button"
-              role="switch"
-              aria-checked={showDependencies}
-              className={`gdep-switch ${showDependencies ? 'on' : ''}`}
-              data-testid="gantt-toggle-deps"
-              onClick={() => setShowDependencies((prev) => !prev)}
-            >
-              <span className="gdep-track" aria-hidden="true">
-                <i className="gdep-thumb" />
-              </span>
-              <span>顯示依賴線</span>
-            </button>
             <span className="gscale-pill" data-testid="gantt-zoom-mode" data-zoom-mode={zoomMode}>
               {zoomModeLabel}
             </span>
@@ -943,6 +912,40 @@ export function GanttChart({
             >
               全期
             </button>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={showDependencies}
+              className={`gdep-switch ${showDependencies ? 'on' : ''}`}
+              data-testid="gantt-toggle-deps"
+              onClick={() => setShowDependencies((prev) => !prev)}
+            >
+              <span className="gdep-track" aria-hidden="true">
+                <i className="gdep-thumb" />
+              </span>
+              <span>顯示依賴線</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Secondary status legend positioned quietly along top edge of chart */}
+        <div className="glegend-bar" aria-label="狀態圖例">
+          <div className="glegend">
+            <span className="gleg-item">
+              <i className="gleg-bar done">✓</i>已完成
+            </span>
+            <span className="gleg-item">
+              <i className="gleg-bar prog" />進行中
+            </span>
+            <span className="gleg-item">
+              <i className="gleg-bar todo" />待開始
+            </span>
+            <span className="gleg-item">
+              <i className="gleg-dia ok" />已驗收里程碑
+            </span>
+            <span className="gleg-item">
+              <i className="gleg-dia plan" />待驗收里程碑
+            </span>
           </div>
         </div>
 
@@ -1011,12 +1014,12 @@ export function GanttChart({
                     width: wb.w,
                     top: HEADER_HEIGHT,
                     bottom: 0,
-                    background: 'rgba(148, 163, 184, 0.08)',
+                    background: 'rgba(148, 163, 184, 0.055)',
                   }}
                 />
               ))}
 
-              {/* Gridlines aligned with ticks */}
+              {/* Gridlines aligned with ticks — softened so task bars, Today & Delivery Deadline stand out */}
               {ticks.map((tk) => (
                 <i
                   key={`grid-${tk.key}`}
@@ -1026,8 +1029,8 @@ export function GanttChart({
                     top: HEADER_HEIGHT,
                     bottom: 0,
                     borderLeft: tk.major
-                      ? '1px solid #E2E8F0'
-                      : '1px dashed #EEF2F6',
+                      ? '1px solid #EFF3F7'
+                      : '1px dashed #F5F7FA',
                   }}
                 />
               ))}

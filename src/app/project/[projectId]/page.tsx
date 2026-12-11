@@ -1368,13 +1368,12 @@ export default function ProjectHomePage() {
                 {project.weekly_note && <p className="wn">{project.weekly_note}</p>}
               </>
             ) : (
-              <div className="wg">
-                <p className="none">尚未設定本週目標</p>
+              <div className="wg wg-empty">
+                <span className="none">尚未設定本週目標</span>
                 {isPm && (
                   <button
-                    className="link"
+                    className="wg-set-btn"
                     type="button"
-                    style={{ fontSize: 15 }}
                     onClick={() => {
                       setWeekGoalInput('');
                       setWeekNoteInput('');
@@ -1452,36 +1451,14 @@ export default function ProjectHomePage() {
           </section>
 
           {/* 待辦清單 + 預設收合的已完成區 */}
-          <section className="hsec" aria-label="待辦任務">
+          <section className="hsec hsec-tasks" aria-label="待辦任務">
             <div className="hsech">
               <div className="tasks-head-left">
-                <h2 data-testid="tasks-section-heading">
-                  待辦 {activeTasks.length} 項
-                </h2>
-                <button
-                  type="button"
-                  className="sec-toggle"
-                  data-testid="toggle-tasks-section"
-                  data-state={tasksSectionOpen ? 'open' : 'closed'}
-                  aria-expanded={tasksSectionOpen}
-                  aria-controls="tasks-section-panel"
-                  onClick={() => setTasksSectionOpen((prev) => !prev)}
-                >
-                  <IconChev />
-                  <span>{tasksSectionOpen ? '收合' : '展開'}</span>
-                </button>
-                {tasksSectionOpen && overdueTasks.length > 0 && (
-                  <span
-                    className="head-overdue-text"
-                    data-testid="tasks-overdue-count"
-                  >
-                    {overdueTasks.length} 項逾期
-                  </span>
-                )}
-                {tasksSectionOpen && isPm && (
+                <h2>待辦</h2>
+                {isPm && (
                   <Link
                     href={`/project/${project.id}/plan?step=4`}
-                    style={{ fontSize: 14, fontWeight: 500 }}
+                    className="sec-action-link"
                   >
                     ＋ 到規劃頁新增任務
                   </Link>
@@ -1522,52 +1499,79 @@ export default function ProjectHomePage() {
               )}
             </div>
 
-            <div
-              id="tasks-section-panel"
-              data-state={tasksSectionOpen ? 'open' : 'closed'}
-            >
-            {!tasksSectionOpen ? (
-              <button
-                type="button"
-                className="tasks-collapsed-bar"
-                data-testid="tasks-collapsed-summary"
-                aria-expanded={false}
-                aria-controls="tasks-section-panel"
-                onClick={() => setTasksSectionOpen(true)}
-              >
-                <span className="tasks-collapsed-main">
-                  待辦 {activeTasks.length} 項
-                  {overdueTasks.length > 0 && (
-                    <span className="tasks-collapsed-overdue">
-                      ・{overdueTasks.length} 項逾期
+            {(() => {
+              const summaryBar = (
+                <button
+                  type="button"
+                  className={`tasks-summary-bar ${tasksSectionOpen ? 'is-open' : 'is-closed'}`}
+                  data-testid="toggle-tasks-section"
+                  data-state={tasksSectionOpen ? 'open' : 'closed'}
+                  aria-expanded={tasksSectionOpen}
+                  aria-controls="tasks-section-panel"
+                  onClick={() => setTasksSectionOpen((prev) => !prev)}
+                >
+                  <span
+                    className="tasks-collapsed-main"
+                    data-testid={!tasksSectionOpen ? 'tasks-collapsed-summary' : undefined}
+                  >
+                    <span
+                      className="tasks-sum-active"
+                      data-testid="tasks-section-heading"
+                    >
+                      待辦 {activeTasks.length} 項
                     </span>
-                  )}
-                  {dueTodayTasks.length > 0 && (
-                    <span className="tasks-collapsed-today">
-                      ・{dueTodayTasks.length} 項今天到期
-                    </span>
-                  )}
-                  {blockedTasks.length > 0 && (
-                    <span className="tasks-collapsed-warn">
-                      ・{blockedTasks.length} 項卡關
-                    </span>
-                  )}
-                  {completedTasks.length > 0 && (
+                    <span className="tasks-sum-sep" aria-hidden="true">·</span>
                     <span className="tasks-collapsed-done">
-                      ・已完成 {completedTasks.length} 項
+                      已完成 {completedTasks.length} 項
                     </span>
-                  )}
-                  {filterMember !== 'all' && (
-                    <span className="tasks-collapsed-filter">
-                      （已篩選：{assigneeMap.get(filterMember) ?? '成員'}，待辦 {filteredActiveTasks.length} 項）
-                    </span>
-                  )}
-                </span>
-                <span className="tasks-collapsed-act">
-                  展開清單 <IconRight />
-                </span>
-              </button>
-            ) : (() => {
+                    {overdueTasks.length > 0 && (
+                      <>
+                        <span className="tasks-sum-sep" aria-hidden="true">·</span>
+                        <span
+                          className="tasks-collapsed-overdue"
+                          data-testid="tasks-overdue-count"
+                        >
+                          {overdueTasks.length} 項逾期
+                        </span>
+                      </>
+                    )}
+                    {dueTodayTasks.length > 0 && (
+                      <>
+                        <span className="tasks-sum-sep" aria-hidden="true">·</span>
+                        <span className="tasks-collapsed-today">
+                          {dueTodayTasks.length} 項今天到期
+                        </span>
+                      </>
+                    )}
+                    {blockedTasks.length > 0 && (
+                      <>
+                        <span className="tasks-sum-sep" aria-hidden="true">·</span>
+                        <span className="tasks-collapsed-warn">
+                          {blockedTasks.length} 項卡關
+                        </span>
+                      </>
+                    )}
+                    {filterMember !== 'all' && (
+                      <span className="tasks-collapsed-filter">
+                        （已篩選：{assigneeMap.get(filterMember) ?? '成員'}，待辦 {filteredActiveTasks.length} 項）
+                      </span>
+                    )}
+                  </span>
+                  <span className="tasks-summary-toggle-hint">
+                    <span>{tasksSectionOpen ? '收合' : '展開'}</span>
+                    <IconChev />
+                  </span>
+                </button>
+              );
+
+              if (!tasksSectionOpen) {
+                return (
+                  <div id="tasks-section-panel" data-state="closed">
+                    {summaryBar}
+                  </div>
+                );
+              }
+
               const renderTaskRow = (t: TaskRecord) => {
                 const isOpen = openTaskId === t.id;
                 const taskSubs = snapshot.subtasks.filter(
@@ -1599,7 +1603,7 @@ export default function ProjectHomePage() {
                     className="tw"
                     data-testid={`task-row-${t.id}`}
                   >
-                    {/* 預設收合列：可勾選核取方塊、名稱、子任務數、負責人、期限（逾期僅於期限旁標一次）與狀態 */}
+                    {/* 展開後優先閱讀順序：核取方塊 → 任務名稱 → 負責人 → 期限 → 狀態 → 子任務細節 */}
                     <div className="tr">
                       <button
                         type="button"
@@ -1619,78 +1623,80 @@ export default function ProjectHomePage() {
                           {isDone && <IconTick />}
                         </i>
                       </button>
-                        <button
-                          className="tname"
-                          type="button"
-                          data-testid={`task-toggle-${t.id}`}
-                          data-state={isOpen ? 'open' : 'closed'}
-                          aria-expanded={isOpen}
-                          aria-controls={`task-detail-panel-${t.id}`}
-                          onClick={() =>
-                            setOpenTaskId((prev) => (prev === t.id ? null : t.id))
-                          }
-                        >
-                          <span className={`n ${isDone ? 'ok' : ''}`}>{t.title}</span>
-                          {isBlocked && <span className="flag">卡關</span>}
-                        </button>
-                        <button
-                          className={`tcnt ${isOpen ? 'open' : ''}`}
-                          type="button"
-                          data-state={isOpen ? 'open' : 'closed'}
-                          aria-expanded={isOpen}
-                          aria-controls={`task-detail-panel-${t.id}`}
-                          aria-label={isOpen ? '收合任務' : '展開任務'}
-                          onClick={() =>
-                            setOpenTaskId((prev) => (prev === t.id ? null : t.id))
-                          }
-                        >
-                          <IconRight />
-                          {subTotal ? `${subDone}/${subTotal}` : '—'}
-                        </button>
-                        <span
-                          className="c"
-                          data-testid={`task-owner-${t.id}`}
-                          title={ownerName}
-                        >
-                          {ownerName}
+                      <button
+                        className="tname"
+                        type="button"
+                        data-testid={`task-toggle-${t.id}`}
+                        data-state={isOpen ? 'open' : 'closed'}
+                        aria-expanded={isOpen}
+                        aria-controls={`task-detail-panel-${t.id}`}
+                        onClick={() =>
+                          setOpenTaskId((prev) => (prev === t.id ? null : t.id))
+                        }
+                      >
+                        <span className={`n ${isDone ? 'ok' : ''}`}>{t.title}</span>
+                        {isBlocked && <span className="flag">卡關</span>}
+                      </button>
+                      <span
+                        className="c t-owner"
+                        data-testid={`task-owner-${t.id}`}
+                        title={ownerName}
+                      >
+                        {ownerName}
+                      </span>
+                      <span
+                        className="c due-cell"
+                        data-testid={`task-due-${t.id}`}
+                      >
+                        <span className="due-date-txt">
+                          {isDone
+                            ? '已交付'
+                            : t.due_date
+                              ? formatMD(t.due_date)
+                              : '未排程'}
                         </span>
-                        <span
-                          className="c due-cell"
-                          data-testid={`task-due-${t.id}`}
-                        >
-                          <span className="due-date-txt">
-                            {isDone
-                              ? '已交付'
-                              : t.due_date
-                                ? formatMD(t.due_date)
-                                : '未排程'}
-                          </span>
-                          {isOverdue && (
-                            <span
-                              className="due-badge overdue"
-                              data-testid={`task-overdue-${t.id}`}
-                            >
-                              逾期 {Math.abs(daysToDue!)} 天
-                            </span>
-                          )}
-                          {isDueToday && (
-                            <span
-                              className="due-badge today"
-                              data-testid={`task-due-today-${t.id}`}
-                            >
-                              今天到期
-                            </span>
-                          )}
-                        </span>
-                        <span className="st-cell">
+                        {isOverdue && (
                           <span
-                            className={`st-tag ${t.progress_status}`}
-                            data-testid={`task-status-${t.id}`}
+                            className="due-badge overdue"
+                            data-testid={`task-overdue-${t.id}`}
                           >
-                            {STATUS_LABELS[t.progress_status]}
+                            逾期 {Math.abs(daysToDue!)} 天
                           </span>
+                        )}
+                        {isDueToday && (
+                          <span
+                            className="due-badge today"
+                            data-testid={`task-due-today-${t.id}`}
+                          >
+                            今天到期
+                          </span>
+                        )}
+                      </span>
+                      <span className="st-cell">
+                        <span
+                          className={`st-tag ${t.progress_status}`}
+                          data-testid={`task-status-${t.id}`}
+                        >
+                          {STATUS_LABELS[t.progress_status]}
                         </span>
-                      </div>
+                      </span>
+                      <button
+                        className={`tcnt ${isOpen ? 'open' : ''}`}
+                        type="button"
+                        data-state={isOpen ? 'open' : 'closed'}
+                        aria-expanded={isOpen}
+                        aria-controls={`task-detail-panel-${t.id}`}
+                        aria-label={isOpen ? '收合任務' : '展開任務'}
+                        onClick={() =>
+                          setOpenTaskId((prev) => (prev === t.id ? null : t.id))
+                        }
+                      >
+                        <span className="tcnt-num">
+                          {subTotal ? `${subDone}/${subTotal}` : '—'}
+                        </span>
+                        <IconRight />
+                      </button>
+                    </div>
 
                       {/* 點開才顯示編輯、回報與子任務 */}
                       {isOpen && (
@@ -2163,48 +2169,56 @@ export default function ProjectHomePage() {
 
               if (filteredTasks.length === 0) {
                 return (
-                  <div className="tempty">
-                    <span>
-                      {snapshot.tasks.length === 0
-                        ? '尚無主要任務'
-                        : '這位成員目前沒有被指派的任務'}
-                    </span>
-                    {isPm && snapshot.tasks.length === 0 && (
-                      <Link
-                        href={`/project/${project.id}/plan?step=4`}
-                        className="btn"
-                        style={{ textDecoration: 'none' }}
-                      >
-                        到規劃流程新增
-                      </Link>
-                    )}
+                  <div id="tasks-section-panel" data-state="open">
+                    <div className="tl">
+                      {summaryBar}
+                      <div className="tempty tempty-in">
+                        <span>
+                          {snapshot.tasks.length === 0
+                            ? '尚無主要任務'
+                            : '這位成員目前沒有被指派的任務'}
+                        </span>
+                        {isPm && snapshot.tasks.length === 0 && (
+                          <Link
+                            href={`/project/${project.id}/plan?step=4`}
+                            className="btn"
+                            style={{ textDecoration: 'none' }}
+                          >
+                            到規劃流程新增
+                          </Link>
+                        )}
+                      </div>
+                    </div>
                   </div>
                 );
               }
 
               return (
-                <>
-                  {filteredActiveTasks.length === 0 ? (
-                    <div className="tempty" data-testid="tasks-list-body">
-                      <span>
-                        {filterMember === 'all'
-                          ? '目前沒有待辦任務，已完成工作收在下方「已完成」區。'
-                          : '這位成員目前沒有待辦任務。'}
-                      </span>
-                    </div>
-                  ) : (
-                    <div className="tl" data-testid="tasks-list-body">
-                      <div className="tl-head" aria-hidden="true">
-                        <span />
-                        <span>任務名稱</span>
-                        <span>子任務</span>
-                        <span>負責人</span>
-                        <span>期限</span>
-                        <span style={{ textAlign: 'right' }}>狀態</span>
+                <div id="tasks-section-panel" data-state="open">
+                  <div className="tl" data-testid="tasks-list-body">
+                    {summaryBar}
+                    {filteredActiveTasks.length === 0 ? (
+                      <div className="tempty tempty-in">
+                        <span>
+                          {filterMember === 'all'
+                            ? '目前沒有待辦任務，已完成工作收在下方「已完成」區。'
+                            : '這位成員目前沒有待辦任務。'}
+                        </span>
                       </div>
-                      {filteredActiveTasks.map(renderTaskRow)}
-                    </div>
-                  )}
+                    ) : (
+                      <>
+                        <div className="tl-head" aria-hidden="true">
+                          <span />
+                          <span>任務名稱</span>
+                          <span>負責人</span>
+                          <span>期限</span>
+                          <span>狀態</span>
+                          <span style={{ textAlign: 'right' }}>子任務</span>
+                        </div>
+                        {filteredActiveTasks.map(renderTaskRow)}
+                      </>
+                    )}
+                  </div>
 
                   {filteredCompletedTasks.length > 0 && (
                     <div
@@ -2235,10 +2249,9 @@ export default function ProjectHomePage() {
                       )}
                     </div>
                   )}
-                </>
+                </div>
               );
             })()}
-            </div>
           </section>
 
           {/* 時程甘特圖（含獨立專案 Deadline 標線；移除 Deadline 後已排程任務仍正常顯示） */}
@@ -2248,7 +2261,7 @@ export default function ProjectHomePage() {
               {isPm && (
                 <Link
                   href={`/project/${project.id}/plan?step=5`}
-                  style={{ fontSize: 14, fontWeight: 500 }}
+                  className="sec-action-link"
                 >
                   調整排程與期限 ›
                 </Link>
