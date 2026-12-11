@@ -303,8 +303,8 @@ async function main() {
     await snap('r3-01-overdue-and-deadline-risk.png');
 
     assertCheck(
-      '2. Auto-cascade exceeding Project Deadline shows "有任務排程超出 Deadline" + offending task name',
-      dlRiskText.includes('有任務排程超出 Deadline') && dlRiskText.includes('驗收與上線'),
+      '2. Auto-cascade exceeding Project Deadline shows "項任務超出交付日" + offending task name',
+      dlRiskText.includes('項任務超出交付日') && dlRiskText.includes('驗收與上線'),
       `riskBox="${dlRiskText.replace(/\s+/g, ' ')}"`
     );
 
@@ -335,10 +335,10 @@ async function main() {
       (await page.locator(`[data-testid="task-detail-${tid.launch}"]`).count()) === 1;
 
     assertCheck(
-      '3. Tasks section collapses to summary ("任務 4 項・1 項逾期"), re-expanding preserves member filter & task detail arrow',
+      '3. Tasks section collapses to summary ("待辦 4 項・1 項逾期"), re-expanding preserves member filter & task detail arrow',
       onlyWangBeforeCollapse &&
         listHidden &&
-        collapsedSummaryText.includes('任務 4 項') &&
+        collapsedSummaryText.includes('待辦 4 項') &&
         collapsedSummaryText.includes('1 項逾期') &&
         filterPreservedAfterExpand &&
         detailOpenedAfterExpand,

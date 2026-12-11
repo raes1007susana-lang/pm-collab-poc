@@ -1032,7 +1032,7 @@ export function GanttChart({
                 />
               ))}
 
-              {/* Today vertical marker */}
+              {/* Today vertical marker: 細綠線 + #73BA9B 底配深綠字 */}
               {todayInRange && (
                 <>
                   <i
@@ -1042,8 +1042,8 @@ export function GanttChart({
                       left: todayX,
                       top: HEADER_HEIGHT,
                       bottom: 0,
-                      width: 2,
-                      background: '#B06A4C',
+                      width: 1.5,
+                      background: '#58A482',
                       zIndex: 2,
                     }}
                   />
@@ -1056,10 +1056,10 @@ export function GanttChart({
                       top: HEADER_HEIGHT - 2,
                       transform: 'translate(-50%, -100%)',
                       fontSize: 11,
-                      color: '#fff',
-                      background: '#B06A4C',
+                      color: '#13402F',
+                      background: '#73BA9B',
                       borderRadius: 4,
-                      padding: '0 6px',
+                      padding: '1px 6px',
                       fontWeight: 700,
                       whiteSpace: 'nowrap',
                       zIndex: 5,
