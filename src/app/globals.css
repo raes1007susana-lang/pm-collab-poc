@@ -965,11 +965,11 @@ select.fi {
   flex: 1 1 300px;
   max-width: 360px;
   background: #fff;
-  border-right: 1px solid #D3DBE4;
-  padding: 24px 34px 48px;
+  border-right: 1px solid #DDE5EE;
+  padding: 26px 32px 48px;
   display: flex;
   flex-direction: column;
-  gap: 28px;
+  gap: 24px;
 }
 
 .crumb {
@@ -989,14 +989,18 @@ select.fi {
 }
 
 .side h1 {
-  font-size: 22px;
-  line-height: 1.35;
+  font-size: 26px;
+  line-height: 1.3;
   font-weight: 700;
-  margin-top: 10px;
+  color: #16283D;
+  letter-spacing: 0.01em;
+  margin-top: 12px;
 }
 
 .side .pur {
   font-size: 14px;
+  font-weight: 400;
+  line-height: 1.62;
   color: var(--ink2);
   margin-top: 8px;
 }
@@ -1005,86 +1009,165 @@ select.fi {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: 14px;
+  margin-top: 16px;
 }
 
 .editplan {
-  border: 1px solid var(--line);
+  border: 1px solid #CED9E4;
   background: #fff;
   border-radius: 999px;
-  padding: 6px 14px;
-  font-size: 14px;
+  padding: 5px 14px;
+  font-size: 13.5px;
   font-weight: 500;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   color: var(--ink);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 
 .editplan:hover {
   border-color: var(--brand2);
+  background: #F8FAFC;
   text-decoration: none;
 }
 
-.cd {
+/* 正式交付日卡片：淡藍底 #EDF6F9，統合倒數、日期與底部超期提醒 */
+.dl-card {
+  background: #EDF6F9;
+  border: 1px solid #D7E8EF;
+  border-radius: 14px;
+  padding: 16px 18px;
+}
+
+.dl-card.is-overdue {
+  background: #FEF5F4;
+  border-color: #E7BFBB;
+}
+
+.dl-card.is-today {
+  background: #FFFBEB;
+  border-color: #EBD49E;
+}
+
+.dl-card-kicker {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #44627A;
+  letter-spacing: 0.02em;
+}
+
+.dl-card-main {
   display: flex;
-  align-items: flex-end;
-  gap: 14px;
-}
-
-.cd b {
-  font-size: 52px;
+  align-items: baseline;
+  gap: 5px;
+  margin-top: 6px;
+  font-size: 18px;
   font-weight: 700;
-  line-height: 1;
-  letter-spacing: -0.02em;
+  color: #16283D;
+  line-height: 1.2;
 }
 
-.cd span {
-  font-size: 14px;
-  color: var(--ink2);
-  padding-bottom: 4px;
+.dl-card-main b {
+  font-size: 32px;
+  font-weight: 700;
+  line-height: 1.05;
+  letter-spacing: -0.02em;
+  color: #01497C;
+  font-variant-numeric: tabular-nums;
+}
+
+.dl-card-main.overdue {
+  font-size: 21px;
+  color: #B91C1C;
+}
+
+.dl-card-main.today {
+  font-size: 22px;
+  color: #9A5518;
+}
+
+.dl-card-none {
+  margin-top: 6px;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.dl-card-date {
+  margin-top: 5px;
+  font-size: 13.5px;
+  font-weight: 400;
+  color: var(--ink3);
+  font-variant-numeric: tabular-nums;
+}
+
+.dl-card-risk {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #D3E4EC;
+  font-size: 13.5px;
+  color: var(--ink);
+}
+
+.dl-card.is-overdue .dl-card-risk {
+  border-top-color: #E8C7C3;
+}
+
+.side-ms {
+  border-top: 1px solid #E6ECF2;
+  padding-top: 22px;
+  margin-top: 2px;
 }
 
 .msh {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
+  gap: 8px;
 }
 
 .msh b {
-  font-size: 15px;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--ink);
 }
 
 .msh span {
-  font-size: 14px;
-  color: var(--ink2);
+  font-size: 13px;
+  color: var(--ink3);
+  font-variant-numeric: tabular-nums;
 }
 
 .pct {
   display: flex;
   align-items: center;
-  gap: 14px;
-  margin: 6px 0 18px;
+  gap: 10px;
+  margin: 10px 0 18px;
 }
 
 .pct b {
-  font-size: 28px;
+  font-size: 13.5px;
   font-weight: 700;
   line-height: 1.2;
+  color: var(--ink2);
+  min-width: 34px;
+  text-align: right;
   font-variant-numeric: tabular-nums;
 }
 
 .pct span {
   flex: 1;
   height: 6px;
-  border-radius: 3px;
-  background: var(--soft);
+  border-radius: 999px;
+  background: #E4EBF2;
+  overflow: hidden;
 }
 
 .pct i {
   display: block;
   height: 100%;
-  border-radius: 3px;
+  border-radius: 999px;
   background: var(--brand);
 }
 

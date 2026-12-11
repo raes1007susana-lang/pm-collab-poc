@@ -1050,8 +1050,8 @@ export default function ProjectHomePage() {
   return (
     <div className="hm" data-testid="project-home-page">
       {/* ===== 左側欄：專案概況（方向 D） ===== */}
-      <aside className="side">
-        <div>
+      <aside className="side" data-testid="project-sidebar">
+        <div className="side-info">
           {isPm && (
             <Link href="/" className="crumb" data-testid="back-to-projects">
               <IconLeft />
@@ -1081,51 +1081,80 @@ export default function ProjectHomePage() {
           )}
         </div>
 
-        {/* 獨立專案 Deadline 倒數、專案逾期與超期任務風險提醒 */}
-        <div data-testid="sidebar-deadline">
+        {/* 獨立專案正式交付日卡片（淡藍底 #EDF6F9：倒數、日期與底部細線分隔的超期提醒） */}
+        <div
+          className={`dl-card ${
+            project.deadline &&
+            daysUntilDeadline !== null &&
+            daysUntilDeadline < 0 &&
+            !projectCompleted
+              ? 'is-overdue'
+              : project.deadline &&
+                  daysUntilDeadline === 0 &&
+                  !projectCompleted
+                ? 'is-today'
+                : ''
+          }`}
+          data-testid="sidebar-deadline"
+        >
           {project.deadline && daysUntilDeadline !== null ? (
             daysUntilDeadline < 0 && !projectCompleted ? (
-              <div
-                className="cd-overdue"
-                data-testid="project-overdue-alert"
-              >
-                <div className="cd-overdue-title">
+              <div data-testid="project-overdue-alert">
+                <div className="dl-card-kicker">
+                  {project.deadline_label || '正式交付日'}
+                </div>
+                <div className="dl-card-main overdue">
                   專案已逾期 {Math.abs(daysUntilDeadline)} 天
                 </div>
-                <div className="cd-overdue-sub">
-                  {project.deadline_label || 'Deadline'}：{formatYMDW(project.deadline)}
+                <div className="dl-card-date">
+                  {formatYMDW(project.deadline)}
                 </div>
               </div>
             ) : daysUntilDeadline === 0 && !projectCompleted ? (
-              <div className="cd-today">
-                <div className="cd-today-title">
-                  今天到期（{project.deadline_label || 'Deadline'}）
+              <div>
+                <div className="dl-card-kicker">
+                  {project.deadline_label || '正式交付日'}
                 </div>
-                <div className="cd-overdue-sub">
+                <div className="dl-card-main today">今天到期</div>
+                <div className="dl-card-date">
                   {formatYMDW(project.deadline)}
                 </div>
               </div>
             ) : (
-              <div className="cd">
-                <b>{Math.abs(daysUntilDeadline)}</b>
-                <span>
-                  {daysUntilDeadline >= 0
-                    ? `天後 ${project.deadline_label || 'Deadline'}`
-                    : `天前已過 ${project.deadline_label || 'Deadline'}（已完成）`}
-                  <br />
-                  <span style={{ color: 'var(--ink3)' }}>
-                    {formatYMDW(project.deadline)}
-                  </span>
-                </span>
+              <div>
+                <div className="dl-card-kicker">
+                  {project.deadline_label || '正式交付日'}
+                </div>
+                <div className="dl-card-main">
+                  {daysUntilDeadline >= 0 ? (
+                    <>
+                      <span>還有</span>
+                      <b>{daysUntilDeadline}</b>
+                      <span>天</span>
+                    </>
+                  ) : (
+                    <>
+                      <span>已於</span>
+                      <b>{Math.abs(daysUntilDeadline)}</b>
+                      <span>天前完成</span>
+                    </>
+                  )}
+                </div>
+                <div className="dl-card-date">
+                  {formatYMDW(project.deadline)}
+                </div>
               </div>
             )
           ) : (
-            <div style={{ fontSize: 20, fontWeight: 700 }}>無固定期限</div>
+            <div>
+              <div className="dl-card-kicker">正式交付日</div>
+              <div className="dl-card-none">無固定期限</div>
+            </div>
           )}
 
           {project.deadline && tasksExceedingDeadline.length > 0 && (
             <div
-              className="dl-risk-box"
+              className="dl-card-risk"
               data-testid="deadline-exceeded-alert"
             >
               <div className="dl-risk-title">
@@ -1156,8 +1185,8 @@ export default function ProjectHomePage() {
           )}
         </div>
 
-        {/* 里程碑達成進度 */}
-        <div>
+        {/* 里程碑達成進度（以留白＋淺灰細線與上方分隔，進度條與精簡百分比併排） */}
+        <div className="side-ms">
           <div className="msh">
             <b>里程碑達成</b>
             <span>
@@ -1165,10 +1194,10 @@ export default function ProjectHomePage() {
             </span>
           </div>
           <div className="pct">
-            <b>{totalMiles ? `${pct}%` : '—'}</b>
             <span>
               <i style={{ width: `${pct}%` }} />
             </span>
+            <b>{totalMiles ? `${pct}%` : '—'}</b>
           </div>
           {phases.length === 0 && directMiles.length === 0 ? (
             <p style={{ fontSize: 14, color: 'var(--ink3)' }}>
