@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { CascadeRescheduleModal } from '@/components/CascadeRescheduleModal';
 import { GanttChart } from '@/components/GanttChart';
+import { MultiAssigneePicker } from '@/components/MultiAssigneePicker';
 import {
   IconChev,
   IconDown,
@@ -15,19 +16,22 @@ import {
 import { avatarColorFor, formatMD } from '@/lib/dates';
 import {
   computeCascadeImpact,
+  getPredecessorReadiness,
   getValidMilestones,
   pruneDependencies,
   wouldCreateCycle,
   type CascadeImpactResult,
   type ImpactedTaskItem,
 } from '@/lib/dependencies';
-import type {
-  AssigneeOption,
-  PlanMilestone,
-  PlanPhase,
-  ProjectRecord,
-  ProjectSnapshot,
-  TaskRecord,
+import {
+  formatTaskAssignees,
+  getTaskAssigneeIds,
+  type AssigneeOption,
+  type PlanMilestone,
+  type PlanPhase,
+  type ProjectRecord,
+  type ProjectSnapshot,
+  type TaskRecord,
 } from '@/lib/types';
 
 const STEPS: Array<{ label: string; title: string; hint: string }> = [
@@ -112,10 +116,12 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
   const [noDeadline, setNoDeadline] = useState(false);
   const [deadlineLabel, setDeadlineLabel] = useState('Deadline');
 
-  // Plan structure (Steps 2–3, plus dependencies in Step 5)
+  // Plan structure (Steps 2–3, plus dependencies & multi-assignees in Step 5)
   const [phases, setPhases] = useState<PlanPhase[]>([]);
   const [milestones, setMilestones] = useState<PlanMilestone[]>([]);
   const [dependencies, setDependencies] = useState<Record<string, string[]>>({});
+  const [taskAssignees, setTaskAssignees] = useState<Record<string, string[]>>({});
+  const [openPredPickerId, setOpenPredPickerId] = useState<string | null>(null);
   const [extraOpen, setExtraOpen] = useState<Record<string, boolean>>({});
   const [treeClosed, setTreeClosed] = useState<Record<string, boolean>>({});
 
@@ -154,6 +160,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     setPhases(p.plan_json?.phases ?? []);
     setMilestones(p.plan_json?.milestones ?? []);
     setDependencies(p.plan_json?.dependencies ?? {});
+    setTaskAssignees(p.plan_json?.taskAssignees ?? {});
     setTasks(snap.tasks ?? []);
     setAssignees(snap.assignees ?? []);
   }, []);
@@ -300,6 +307,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     phases?: PlanPhase[];
     milestones?: PlanMilestone[];
     dependencies?: Record<string, string[]>;
+    taskAssignees?: Record<string, string[]>;
     planned?: boolean;
     noDeadline?: boolean;
     deadline?: string;
@@ -316,6 +324,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     const effPhases = overrides?.phases ?? phases;
     const effMiles = overrides?.milestones ?? milestones;
     const effDeps = overrides?.dependencies ?? dependencies;
+    const effTaskAssignees = overrides?.taskAssignees ?? taskAssignees;
     const effPlanned = overrides?.planned ?? planned;
 
     setSaving(true);
@@ -339,6 +348,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
               phases: effPhases,
               milestones: effMiles,
               dependencies: effDeps,
+              taskAssignees: effTaskAssignees,
             },
           }),
         });
@@ -372,6 +382,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
             phases: effPhases,
             milestones: effMiles,
             dependencies: effDeps,
+            taskAssignees: effTaskAssignees,
           },
         }),
       });
@@ -624,6 +635,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
         projectDeadline: effDeadline,
         projectDeadlineLabel: deadlineLabel.trim() || 'Deadline',
         assigneeMap,
+        taskAssignees,
       });
 
       if (impact && impact.impactedTasks.length > 0) {
@@ -685,19 +697,58 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     }
   }
 
-  async function handleSetPredecessor(taskId: string, predId: string) {
+  async function handleTogglePredecessor(taskId: string, predId: string) {
+    const current = dependencies[taskId] ?? [];
     const nextDeps = { ...dependencies };
-    if (!predId) {
-      delete nextDeps[taskId];
+    if (current.includes(predId)) {
+      const filtered = current.filter((id) => id !== predId);
+      if (filtered.length === 0) {
+        delete nextDeps[taskId];
+      } else {
+        nextDeps[taskId] = filtered;
+      }
     } else {
       if (wouldCreateCycle(taskId, predId, dependencies)) {
         setErrorMsg('不能設定此前置任務，否則會造成循環依賴。');
         return;
       }
-      nextDeps[taskId] = [predId];
+      nextDeps[taskId] = [...current, predId];
     }
     setDependencies(nextDeps);
     await saveProjectMeta({ dependencies: nextDeps });
+  }
+
+  async function handleRemovePredecessor(taskId: string, predId: string) {
+    const current = dependencies[taskId] ?? [];
+    const filtered = current.filter((id) => id !== predId);
+    const nextDeps = { ...dependencies };
+    if (filtered.length === 0) {
+      delete nextDeps[taskId];
+    } else {
+      nextDeps[taskId] = filtered;
+    }
+    setDependencies(nextDeps);
+    await saveProjectMeta({ dependencies: nextDeps });
+  }
+
+  async function handleSetTaskAssignees(
+    task: TaskRecord,
+    nextMemberIds: string[]
+  ) {
+    const nextMap = { ...taskAssignees, [task.id]: nextMemberIds };
+    setTaskAssignees(nextMap);
+
+    const primaryId = nextMemberIds[0] ?? '';
+    setSaving(true);
+    setErrorMsg('');
+    try {
+      if ((task.assignee_member_id ?? '') !== primaryId) {
+        await patchTaskRaw(task, 'assignee_member_id', primaryId);
+      }
+      await saveProjectMeta({ taskAssignees: nextMap });
+    } finally {
+      setSaving(false);
+    }
   }
 
   async function handleArchiveTask(taskId: string) {
@@ -724,9 +775,23 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
         dependencies,
         new Set(nextTasks.map((t) => t.id))
       );
-      if (JSON.stringify(nextDeps) !== JSON.stringify(dependencies)) {
+      const nextAssignees = { ...taskAssignees };
+      const hadAssigneeEntry = Object.prototype.hasOwnProperty.call(
+        nextAssignees,
+        taskId
+      );
+      delete nextAssignees[taskId];
+
+      if (
+        JSON.stringify(nextDeps) !== JSON.stringify(dependencies) ||
+        hadAssigneeEntry
+      ) {
         setDependencies(nextDeps);
-        await saveProjectMeta({ dependencies: nextDeps });
+        setTaskAssignees(nextAssignees);
+        await saveProjectMeta({
+          dependencies: nextDeps,
+          taskAssignees: nextAssignees,
+        });
       } else {
         markSaved();
       }
@@ -779,7 +844,12 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     if (n === 4) return tasks.length > 0;
     if (n === 5)
       return (
-        tasks.some((t) => t.start_date || t.due_date || t.assignee_member_id) ||
+        tasks.some(
+          (t) =>
+            t.start_date ||
+            t.due_date ||
+            getTaskAssigneeIds(t, taskAssignees).length > 0
+        ) ||
         phases.some((x) => x.s || x.e) ||
         milestones.some((m) => m.date) ||
         Object.keys(dependencies).length > 0
@@ -818,12 +888,12 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
 
   const effectiveDeadline = noDeadline ? null : deadline.trim() || null;
 
-  // Reusable Step 5 task schedule row with Predecessor selector
+  // Reusable Step 5 task schedule row with Multi-Assignee & Multi-Predecessor controls
   const renderStep5TaskList = (list: TaskRecord[]) => (
     <>
       <div className="thd">
         <span>主要任務</span>
-        <span>負責人</span>
+        <span>負責人（可複選）</span>
         <span>開始日期</span>
         <span>結束日期／期限</span>
       </div>
@@ -831,16 +901,14 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
         const bad = Boolean(
           t.start_date && t.due_date && t.start_date > t.due_date
         );
-        const currentPredId = (dependencies[t.id] ?? [])[0] ?? '';
-        const currentPredTitle = currentPredId
-          ? taskTitleMap.get(currentPredId) ?? ''
-          : '';
-        const candidatePreds = tasks.filter(
-          (other) =>
-            other.id !== t.id &&
-            (!wouldCreateCycle(t.id, other.id, dependencies) ||
-              other.id === currentPredId)
+        const selectedAssigneeIds = getTaskAssigneeIds(t, taskAssignees);
+        const currentPredIds = (dependencies[t.id] ?? []).filter((pid) =>
+          taskTitleMap.has(pid)
         );
+        const currentPredSet = new Set(currentPredIds);
+        const otherTasks = tasks.filter((other) => other.id !== t.id);
+        const isPredOpen = openPredPickerId === t.id;
+        const readiness = getPredecessorReadiness(t.id, tasks, dependencies);
 
         return (
           <div
@@ -850,21 +918,14 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           >
             <div className="trow">
               <span className="tn">{t.title}</span>
-              <select
-                className="fi sm"
-                data-testid={`plan-task-assignee-${t.id}`}
-                value={t.assignee_member_id ?? ''}
-                onChange={(e) =>
-                  void handlePatchTask(t, 'assignee_member_id', e.target.value)
-                }
-              >
-                <option value="">未分配</option>
-                {assignees.map((mem) => (
-                  <option key={mem.id} value={mem.id}>
-                    {mem.display_name}
-                  </option>
-                ))}
-              </select>
+              <MultiAssigneePicker
+                taskId={t.id}
+                assignees={assignees}
+                selectedIds={selectedAssigneeIds}
+                disabled={saving}
+                testIdPrefix="plan-task-assignee"
+                onChange={(nextIds) => void handleSetTaskAssignees(t, nextIds)}
+              />
               <input
                 className="fi sm"
                 type="date"
@@ -886,29 +947,101 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
               {bad && <span className="warn">結束日期早於開始日期</span>}
             </div>
 
-            <div className="tdep-row">
-              <label className="tdep-lbl" htmlFor={`pred-${t.id}`}>
-                前置任務
-              </label>
-              <select
-                id={`pred-${t.id}`}
-                className="fi sm tdep-sel"
-                data-testid={`plan-task-predecessor-${t.id}`}
-                value={currentPredId}
-                onChange={(e) => void handleSetPredecessor(t.id, e.target.value)}
-              >
-                <option value="">無前置任務</option>
-                {candidatePreds.map((other) => (
-                  <option key={other.id} value={other.id}>
-                    {other.title}
-                    {other.due_date ? `（${formatMD(other.due_date)}）` : ''}
-                  </option>
-                ))}
-              </select>
-              {currentPredTitle && (
-                <span className="tdep-preview">
-                  {currentPredTitle} → {t.title}
-                </span>
+            <div className="tdep-area">
+              <div className="tdep-row">
+                <span className="tdep-lbl">前置任務</span>
+                <div className="tdep-chips">
+                  {currentPredIds.length === 0 ? (
+                    <span className="tdep-none">無前置任務</span>
+                  ) : (
+                    currentPredIds.map((pid) => (
+                      <span
+                        key={pid}
+                        className="tdep-chip"
+                        data-testid={`plan-task-pred-chip-${t.id}-${pid}`}
+                      >
+                        <span>{taskTitleMap.get(pid)}</span>
+                        <button
+                          type="button"
+                          className="tdep-chip-x"
+                          data-testid={`plan-task-pred-remove-${t.id}-${pid}`}
+                          aria-label={`移除前置任務 ${taskTitleMap.get(pid)}`}
+                          onClick={() => void handleRemovePredecessor(t.id, pid)}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))
+                  )}
+                </div>
+                {otherTasks.length > 0 && (
+                  <button
+                    type="button"
+                    className="tdep-toggle-btn"
+                    data-testid={`plan-task-pred-toggle-${t.id}`}
+                    aria-expanded={isPredOpen}
+                    onClick={() =>
+                      setOpenPredPickerId((prev) => (prev === t.id ? null : t.id))
+                    }
+                  >
+                    {isPredOpen
+                      ? '完成選擇'
+                      : currentPredIds.length > 0
+                        ? `調整前置（${currentPredIds.length}）`
+                        : '＋ 選擇前置任務'}
+                  </button>
+                )}
+                {readiness.latestEndDate && (
+                  <span className="tdep-meta">
+                    最晚前置日 {formatMD(readiness.latestEndDate)}
+                  </span>
+                )}
+              </div>
+
+              {isPredOpen && otherTasks.length > 0 && (
+                <div
+                  className="tdep-panel"
+                  data-testid={`plan-task-pred-panel-${t.id}`}
+                >
+                  <div className="tdep-panel-hint">
+                    勾選前置任務（可複選；所有前置都完成後，此任務才具備開始條件）：
+                  </div>
+                  <div className="tdep-check-list">
+                    {otherTasks.map((other) => {
+                      const checked = currentPredSet.has(other.id);
+                      const createsCycle =
+                        !checked &&
+                        wouldCreateCycle(t.id, other.id, dependencies);
+                      return (
+                        <label
+                          key={other.id}
+                          className={`tdep-check-item ${
+                            checked ? 'checked' : ''
+                          } ${createsCycle ? 'disabled' : ''}`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={createsCycle || saving}
+                            data-testid={`plan-task-pred-check-${t.id}-${other.id}`}
+                            onChange={() =>
+                              void handleTogglePredecessor(t.id, other.id)
+                            }
+                          />
+                          <span className="tdep-check-title">{other.title}</span>
+                          {other.due_date && (
+                            <span className="tdep-check-dt">
+                              {formatMD(other.due_date)}
+                            </span>
+                          )}
+                          {createsCycle && (
+                            <span className="tdep-cycle-tag">會造成循環依賴</span>
+                          )}
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
               )}
             </div>
           </div>
@@ -1947,9 +2080,9 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                     項任務未設完整起訖日 ›
                   </button>
                 )}
-                {tasks.filter((t) => !t.assignee_member_id).length > 0 && (
+                {tasks.filter((t) => getTaskAssigneeIds(t, taskAssignees).length === 0).length > 0 && (
                   <button type="button" onClick={() => setStep(5)}>
-                    {tasks.filter((t) => !t.assignee_member_id).length}{' '}
+                    {tasks.filter((t) => getTaskAssigneeIds(t, taskAssignees).length === 0).length}{' '}
                     項任務未分配負責人 ›
                   </button>
                 )}
@@ -2042,9 +2175,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                                       )}
                                     </span>
                                     <span className="r">
-                                      {(t.assignee_member_id &&
-                                        assigneeMap.get(t.assignee_member_id)) ||
-                                        '未分配'}
+                                      {formatTaskAssignees(t, taskAssignees, assigneeMap)}
                                       ・
                                       {t.start_date && t.due_date
                                         ? `${formatMD(t.start_date)}–${formatMD(t.due_date)}`
@@ -2096,9 +2227,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                               )}
                             </span>
                             <span className="r">
-                              {(t.assignee_member_id &&
-                                assigneeMap.get(t.assignee_member_id)) ||
-                                '未分配'}
+                              {formatTaskAssignees(t, taskAssignees, assigneeMap)}
                               ・
                               {t.start_date && t.due_date
                                 ? `${formatMD(t.start_date)}–${formatMD(t.due_date)}`
@@ -2124,9 +2253,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                         />
                         {t.title}
                         <span className="r">
-                          {(t.assignee_member_id &&
-                            assigneeMap.get(t.assignee_member_id)) ||
-                            '未分配'}
+                          {formatTaskAssignees(t, taskAssignees, assigneeMap)}
                           ・
                           {t.start_date && t.due_date
                             ? `${formatMD(t.start_date)}–${formatMD(t.due_date)}`
@@ -2154,6 +2281,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                 tasks={tasks}
                 assignees={assignees}
                 dependencies={dependencies}
+                taskAssignees={taskAssignees}
                 projectDeadline={effectiveDeadline}
                 projectDeadlineLabel={deadlineLabel || 'Deadline'}
                 compact

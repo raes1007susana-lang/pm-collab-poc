@@ -29,6 +29,7 @@ export interface ProjectPlanJson {
   phases: PlanPhase[];
   milestones: PlanMilestone[];
   dependencies?: Record<string, string[]>; // taskId -> predecessor taskIds
+  taskAssignees?: Record<string, string[]>; // taskId -> memberIds (multi-assignee; falls back to task.assignee_member_id)
 }
 
 export interface ProjectRecord {
@@ -128,7 +129,7 @@ export interface ProjectSnapshot {
 
 export function normalizePlanJson(raw: unknown): ProjectPlanJson {
   if (!raw || typeof raw !== 'object') {
-    return { phases: [], milestones: [], dependencies: {} };
+    return { phases: [], milestones: [], dependencies: {}, taskAssignees: {} };
   }
   const obj = raw as Record<string, unknown>;
   const phases: PlanPhase[] = Array.isArray(obj.phases)
@@ -185,5 +186,57 @@ export function normalizePlanJson(raw: unknown): ProjectPlanJson {
     }
   }
 
-  return { phases, milestones, dependencies };
+  const taskAssignees: Record<string, string[]> = {};
+  if (
+    obj.taskAssignees &&
+    typeof obj.taskAssignees === 'object' &&
+    !Array.isArray(obj.taskAssignees)
+  ) {
+    for (const [taskId, members] of Object.entries(
+      obj.taskAssignees as Record<string, unknown>
+    )) {
+      if (typeof taskId !== 'string' || !taskId.trim()) continue;
+      if (Array.isArray(members)) {
+        taskAssignees[taskId] = Array.from(
+          new Set(
+            members.filter(
+              (m): m is string => typeof m === 'string' && m.trim().length > 0
+            )
+          )
+        );
+      }
+    }
+  }
+
+  return { phases, milestones, dependencies, taskAssignees };
+}
+
+/**
+ * Resolves all assignee member IDs for a task.
+ * Backwards-compatible: if `taskAssignees` does not have an explicit entry for `task.id`,
+ * falls back to legacy single `task.assignee_member_id`.
+ */
+export function getTaskAssigneeIds(
+  task: Pick<TaskRecord, 'id' | 'assignee_member_id'>,
+  taskAssignees?: Record<string, string[]>
+): string[] {
+  if (taskAssignees && Object.prototype.hasOwnProperty.call(taskAssignees, task.id)) {
+    return taskAssignees[task.id] ?? [];
+  }
+  return task.assignee_member_id ? [task.assignee_member_id] : [];
+}
+
+/**
+ * Formats all assigned member names joined by "、", or "未分配" if none.
+ */
+export function formatTaskAssignees(
+  task: Pick<TaskRecord, 'id' | 'assignee_member_id'>,
+  taskAssignees: Record<string, string[]> | undefined,
+  assigneeMap: Map<string, string>
+): string {
+  const ids = getTaskAssigneeIds(task, taskAssignees);
+  const names = ids
+    .map((id) => assigneeMap.get(id))
+    .filter((n): n is string => Boolean(n));
+  return names.length > 0 ? names.join('、') : '未分配';
 }

@@ -18,16 +18,19 @@ import {
   todayIso,
 } from '@/lib/dates';
 import {
+  getAllDependencyEdges,
   getConnectedDependencyEdges,
   getPredecessors,
   getSuccessors,
   getValidMilestones,
 } from '@/lib/dependencies';
-import type {
-  AssigneeOption,
-  PlanMilestone,
-  PlanPhase,
-  TaskRecord,
+import {
+  formatTaskAssignees,
+  getTaskAssigneeIds,
+  type AssigneeOption,
+  type PlanMilestone,
+  type PlanPhase,
+  type TaskRecord,
 } from '@/lib/types';
 
 export interface GanttChartProps {
@@ -36,6 +39,7 @@ export interface GanttChartProps {
   tasks: TaskRecord[];
   assignees: AssigneeOption[];
   dependencies?: Record<string, string[]>;
+  taskAssignees?: Record<string, string[]>;
   projectDeadline: string | null;
   projectDeadlineLabel?: string;
   filterMemberId?: string;
@@ -281,6 +285,7 @@ export function GanttChart({
   tasks,
   assignees,
   dependencies = {},
+  taskAssignees,
   projectDeadline,
   projectDeadlineLabel = 'Deadline',
   filterMemberId = 'all',
@@ -291,6 +296,7 @@ export function GanttChart({
   const [phClosed, setPhClosed] = useState<Record<string, boolean>>({});
   const [msClosed, setMsClosed] = useState<Record<string, boolean>>({});
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [showDependencies, setShowDependencies] = useState<boolean>(true);
   const [zoomPxPerDay, setZoomPxPerDay] = useState<number | null>(null);
   const [forceIncludeToday, setForceIncludeToday] = useState(false);
   const [viewportWidth, setViewportWidth] = useState<number>(860);
@@ -758,6 +764,12 @@ export function GanttChart({
     pxPerDay,
   ]);
 
+  // All project dependency edges (shown whenever "顯示依賴線" is ON)
+  const allDependencyEdges = useMemo(
+    () => getAllDependencyEdges(dependencies),
+    [dependencies]
+  );
+
   // Dependency graph for currently selected task
   const dependencyOverlay = useMemo(() => {
     if (!selectedTaskId) return null;
@@ -772,7 +784,11 @@ export function GanttChart({
     const directSuccs = getSuccessors(selectedTaskId, dependencies).filter((id) =>
       taskMap.has(id)
     );
-    return { edges, connectedTaskIds, directPreds, directSuccs };
+    const edgeRoleMap = new Map<string, 'direct' | 'chain'>();
+    for (const e of edges) {
+      edgeRoleMap.set(`${e.from}->${e.to}`, e.direct ? 'direct' : 'chain');
+    }
+    return { edges, edgeRoleMap, connectedTaskIds, directPreds, directSuccs };
   }, [selectedTaskId, dependencies, taskMap]);
 
   // Clicking a task automatically expands any collapsed phase/milestone containing its connected tasks
@@ -871,6 +887,19 @@ export function GanttChart({
           </div>
 
           <div className="gctrls">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={showDependencies}
+              className={`gdep-switch ${showDependencies ? 'on' : ''}`}
+              data-testid="gantt-toggle-deps"
+              onClick={() => setShowDependencies((prev) => !prev)}
+            >
+              <span className="gdep-track" aria-hidden="true">
+                <i className="gdep-thumb" />
+              </span>
+              <span>顯示依賴線</span>
+            </button>
             <span className="gscale-pill" data-testid="gantt-zoom-mode" data-zoom-mode={zoomMode}>
               {zoomModeLabel}
             </span>
@@ -918,7 +947,7 @@ export function GanttChart({
         </div>
 
         {/* Selected task dependency summary banner */}
-        {selectedTask && dependencyOverlay && (
+        {showDependencies && selectedTask && dependencyOverlay && (
           <div className="gdep-bar" data-testid="gantt-dependency-banner">
             <span>
               已選取「<strong>{selectedTask.title}</strong>」：
@@ -1083,8 +1112,8 @@ export function GanttChart({
               )}
             </div>
 
-            {/* SVG Dependency Lines overlay (rendered when a task is clicked) */}
-            {dependencyOverlay && dependencyOverlay.edges.length > 0 && (
+            {/* SVG Dependency Lines overlay (controlled by "顯示依賴線" switch) */}
+            {showDependencies && allDependencyEdges.length > 0 && (
               <svg
                 className="gdep-svg"
                 data-testid="gantt-dependency-svg"
@@ -1095,12 +1124,23 @@ export function GanttChart({
               >
                 <defs>
                   <marker
+                    id="gdep-arrow-default"
+                    viewBox="0 0 10 10"
+                    refX="8"
+                    refY="5"
+                    markerWidth="5.5"
+                    markerHeight="5.5"
+                    orient="auto-start-reverse"
+                  >
+                    <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#5C8AA6" />
+                  </marker>
+                  <marker
                     id="gdep-arrow-direct"
                     viewBox="0 0 10 10"
                     refX="8"
                     refY="5"
-                    markerWidth="6"
-                    markerHeight="6"
+                    markerWidth="6.5"
+                    markerHeight="6.5"
                     orient="auto-start-reverse"
                   >
                     <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#01497C" />
@@ -1114,47 +1154,99 @@ export function GanttChart({
                     markerHeight="5.5"
                     orient="auto-start-reverse"
                   >
-                    <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#468FAF" />
+                    <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#2A6F97" />
+                  </marker>
+                  <marker
+                    id="gdep-arrow-muted"
+                    viewBox="0 0 10 10"
+                    refX="8"
+                    refY="5"
+                    markerWidth="5"
+                    markerHeight="5"
+                    orient="auto-start-reverse"
+                  >
+                    <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#CBD5E1" />
                   </marker>
                 </defs>
-                {dependencyOverlay.edges.map((edge) => {
-                  const fromRect = taskGeometry.get(edge.from);
-                  const toRect = taskGeometry.get(edge.to);
-                  if (!fromRect || !toRect) return null;
+                {allDependencyEdges
+                  .slice()
+                  .sort((a, b) => {
+                    // Draw highlighted edges on top of muted ones
+                    const aKey = `${a.from}->${a.to}`;
+                    const bKey = `${b.from}->${b.to}`;
+                    const aHi = dependencyOverlay?.edgeRoleMap.has(aKey) ? 1 : 0;
+                    const bHi = dependencyOverlay?.edgeRoleMap.has(bKey) ? 1 : 0;
+                    return aHi - bHi;
+                  })
+                  .map((edge) => {
+                    const fromRect = taskGeometry.get(edge.from);
+                    const toRect = taskGeometry.get(edge.to);
+                    if (!fromRect || !toRect) return null;
 
-                  const x1 = fromRect.rightX;
-                  const y1 = fromRect.centerY;
-                  const x2 = toRect.leftX;
-                  const y2 = toRect.centerY;
+                    const edgeKey = `${edge.from}->${edge.to}`;
+                    const role = dependencyOverlay
+                      ? dependencyOverlay.edgeRoleMap.get(edgeKey) ?? 'muted'
+                      : 'default';
 
-                  let d: string;
-                  if (x2 >= x1 + 14) {
-                    const midX = x1 + Math.min(18, (x2 - x1) / 2);
-                    d = `M ${x1} ${y1} L ${midX} ${y1} L ${midX} ${y2} L ${x2 - 2} ${y2}`;
-                  } else {
-                    const outX = x1 + 10;
-                    const inX = Math.max(4, x2 - 12);
-                    const midY = y1 < y2 ? y1 + TASK_HEIGHT / 2 : y1 - TASK_HEIGHT / 2;
-                    d = `M ${x1} ${y1} L ${outX} ${y1} L ${outX} ${midY} L ${inX} ${midY} L ${inX} ${y2} L ${x2 - 2} ${y2}`;
-                  }
+                    const x1 = fromRect.rightX;
+                    const y1 = fromRect.centerY;
+                    const x2 = toRect.leftX;
+                    const y2 = toRect.centerY;
 
-                  return (
-                    <path
-                      key={`${edge.from}->${edge.to}`}
-                      data-testid={`gantt-dep-line-${edge.from}-${edge.to}`}
-                      d={d}
-                      fill="none"
-                      stroke={edge.direct ? '#01497C' : '#468FAF'}
-                      strokeWidth={edge.direct ? 2 : 1.5}
-                      strokeDasharray={edge.direct ? undefined : '4 3'}
-                      markerEnd={
-                        edge.direct
-                          ? 'url(#gdep-arrow-direct)'
-                          : 'url(#gdep-arrow-chain)'
-                      }
-                    />
-                  );
-                })}
+                    let d: string;
+                    if (x2 >= x1 + 14) {
+                      const midX = x1 + Math.min(18, (x2 - x1) / 2);
+                      d = `M ${x1} ${y1} L ${midX} ${y1} L ${midX} ${y2} L ${x2 - 2} ${y2}`;
+                    } else {
+                      const outX = x1 + 10;
+                      const inX = Math.max(4, x2 - 12);
+                      const midY =
+                        y1 < y2 ? y1 + TASK_HEIGHT / 2 : y1 - TASK_HEIGHT / 2;
+                      d = `M ${x1} ${y1} L ${outX} ${y1} L ${outX} ${midY} L ${inX} ${midY} L ${inX} ${y2} L ${x2 - 2} ${y2}`;
+                    }
+
+                    const stroke =
+                      role === 'direct'
+                        ? '#01497C'
+                        : role === 'chain'
+                          ? '#2A6F97'
+                          : role === 'muted'
+                            ? '#CBD5E1'
+                            : '#5C8AA6';
+                    const strokeWidth =
+                      role === 'direct'
+                        ? 2.2
+                        : role === 'chain'
+                          ? 1.7
+                          : role === 'muted'
+                            ? 1.1
+                            : 1.5;
+                    const strokeOpacity =
+                      role === 'muted' ? 0.35 : role === 'default' ? 0.78 : 1;
+                    const markerEnd =
+                      role === 'direct'
+                        ? 'url(#gdep-arrow-direct)'
+                        : role === 'chain'
+                          ? 'url(#gdep-arrow-chain)'
+                          : role === 'muted'
+                            ? 'url(#gdep-arrow-muted)'
+                            : 'url(#gdep-arrow-default)';
+
+                    return (
+                      <path
+                        key={edgeKey}
+                        data-testid={`gantt-dep-line-${edge.from}-${edge.to}`}
+                        data-dep-role={role}
+                        d={d}
+                        fill="none"
+                        stroke={stroke}
+                        strokeWidth={strokeWidth}
+                        strokeOpacity={strokeOpacity}
+                        strokeDasharray={role === 'chain' ? '4 3' : undefined}
+                        markerEnd={markerEnd}
+                      />
+                    );
+                  })}
               </svg>
             )}
 
@@ -1423,9 +1515,12 @@ export function GanttChart({
                 done ? 18 : 12
               );
               const endX = leftX + barWidth;
+              const taskAssigneeIds = getTaskAssigneeIds(t, taskAssignees);
               const memberDim =
-                filterMemberId !== 'all' && t.assignee_member_id !== filterMemberId;
+                filterMemberId !== 'all' &&
+                !taskAssigneeIds.includes(filterMemberId);
               const depDim =
+                showDependencies &&
                 dependencyOverlay !== null &&
                 !dependencyOverlay.connectedTaskIds.has(t.id);
               const isSelected = selectedTaskId === t.id;
@@ -1433,9 +1528,7 @@ export function GanttChart({
                 getPredecessors(t.id, dependencies).length > 0 ||
                 getSuccessors(t.id, dependencies).length > 0;
 
-              const ownerName = t.assignee_member_id
-                ? assigneeMap.get(t.assignee_member_id) ?? '未分配'
-                : '未分配';
+              const ownerName = formatTaskAssignees(t, taskAssignees, assigneeMap);
               const note = `${ownerName}${isBlocked ? '・卡關' : ''}`;
 
               // Status bar styling:

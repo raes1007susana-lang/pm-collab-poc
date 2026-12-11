@@ -677,7 +677,7 @@ select.fi {
 
 .trow {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 140px 148px 148px;
+  grid-template-columns: minmax(0, 1fr) 156px 144px 144px;
   gap: 8px;
   align-items: center;
   padding: 8px 0 8px 26px;
@@ -690,7 +690,7 @@ select.fi {
 
 .thd {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 140px 148px 148px;
+  grid-template-columns: minmax(0, 1fr) 156px 144px 144px;
   gap: 8px;
   padding: 12px 0 4px 26px;
   font-size: 12px;
@@ -1481,11 +1481,11 @@ select.fi {
 
 .tr {
   display: grid;
-  grid-template-columns: 34px minmax(0, 1fr) 74px 104px 86px 76px;
+  grid-template-columns: 34px minmax(0, 1fr) 70px 144px 86px 76px;
   align-items: center;
   min-height: 54px;
   font-size: 15px;
-  gap: 4px;
+  gap: 6px;
 }
 
 .tbox {
@@ -2027,13 +2027,16 @@ select.fi {
   padding-bottom: 4px;
 }
 
+.tdep-area {
+  padding-left: 26px;
+  margin-top: 4px;
+}
+
 .tdep-row {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px 12px;
-  padding-left: 26px;
-  margin-top: 4px;
+  gap: 6px 10px;
 }
 
 .tdep-lbl {
@@ -2043,19 +2046,308 @@ select.fi {
   white-space: nowrap;
 }
 
-.tdep-sel {
-  width: 240px;
-  min-height: 32px;
-  padding: 3px 28px 3px 10px;
-  font-size: 13px;
+.tdep-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
-.tdep-preview {
+.tdep-none {
   font-size: 12.5px;
+  color: var(--mute);
+}
+
+.tdep-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 500;
   color: #01497C;
-  background: #EBF5FA;
+  background: #E6F2F8;
+  border: 1px solid #BCDCEB;
   border-radius: 999px;
-  padding: 2px 10px;
+  padding: 2px 6px 2px 10px;
+}
+
+.tdep-chip-x {
+  border: 0;
+  background: none;
+  color: #01497C;
+  font-size: 14px;
+  line-height: 1;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+}
+
+.tdep-chip-x:hover {
+  background: #CBE4F0;
+}
+
+.tdep-toggle-btn {
+  border: 1px dashed #7EA8C2;
+  background: #FAFDFE;
+  color: #01497C;
+  border-radius: 999px;
+  padding: 2px 11px;
+  font-size: 12.5px;
+  font-weight: 500;
+  min-height: 26px;
+}
+
+.tdep-toggle-btn:hover {
+  background: #EBF5FA;
+  border-color: #01497C;
+}
+
+.tdep-meta {
+  font-size: 12px;
+  color: var(--mute);
+}
+
+.tdep-panel {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid #D4E2EC;
+  border-radius: 12px;
+  background: #FAFDFE;
+}
+
+.tdep-panel-hint {
+  font-size: 12px;
+  color: var(--ink3);
+  margin-bottom: 8px;
+}
+
+.tdep-check-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 6px 10px;
+}
+
+.tdep-check-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--soft);
+  border-radius: 8px;
+  background: #FFFFFF;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.tdep-check-item.checked {
+  border-color: #61A5C2;
+  background: #EEF6FA;
+}
+
+.tdep-check-item.disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.tdep-check-item input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: #01497C;
+  flex: none;
+}
+
+.tdep-check-title {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tdep-check-dt {
+  font-size: 11.5px;
+  color: var(--mute);
+  white-space: nowrap;
+}
+
+.tdep-cycle-tag {
+  font-size: 11px;
+  color: var(--warn);
+  white-space: nowrap;
+}
+
+/* 多位負責人勾選下拉元件 */
+.mpick {
+  position: relative;
+  width: 100%;
+}
+
+.mpick-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  text-align: left;
+  cursor: pointer;
+  padding-right: 10px;
+}
+
+.mpick-btn.empty {
+  color: var(--mute);
+}
+
+.mpick-lbl {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mpick-chev {
+  flex: none;
+  display: inline-flex;
+  color: var(--ink3);
+}
+
+.mpick-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  min-width: 224px;
+  max-width: 280px;
+  background: #FFFFFF;
+  border: 1px solid #C6D5E3;
+  border-radius: 12px;
+  box-shadow: 0 10px 28px rgba(15, 31, 46, 0.16);
+  padding: 8px;
+  z-index: 40;
+}
+
+.mpick-menu-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 2px 6px 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--row);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink3);
+}
+
+.mpick-empty {
+  padding: 10px 8px;
+  font-size: 13px;
+  color: var(--mute);
+}
+
+.mpick-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.mpick-opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  font-size: 13.5px;
+  cursor: pointer;
+}
+
+.mpick-opt:hover {
+  background: var(--row);
+}
+
+.mpick-opt.checked {
+  background: #EDF6FA;
+}
+
+.mpick-opt input[type='checkbox'] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: #01497C;
+  flex: none;
+}
+
+.av.sm {
+  width: 22px;
+  height: 22px;
+  font-size: 11px;
+  flex: none;
+}
+
+.mpick-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mpick-role {
+  font-size: 11.5px;
+  color: var(--mute);
+  white-space: nowrap;
+}
+
+/* 甘特圖「顯示依賴線」開關 */
+.gdep-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 1px solid var(--line);
+  background: #FFFFFF;
+  color: var(--ink2);
+  border-radius: 999px;
+  height: 30px;
+  padding: 0 12px 0 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  margin-right: 4px;
+}
+
+.gdep-switch.on {
+  border-color: #61A5C2;
+  background: #EEF6FA;
+  color: #01497C;
+  font-weight: 600;
+}
+
+.gdep-track {
+  position: relative;
+  display: inline-block;
+  width: 28px;
+  height: 16px;
+  border-radius: 999px;
+  background: #CBD5E1;
+  transition: background-color 0.15s ease;
+}
+
+.gdep-switch.on .gdep-track {
+  background: #01497C;
+}
+
+.gdep-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #FFFFFF;
+  transition: transform 0.15s ease;
+}
+
+.gdep-switch.on .gdep-thumb {
+  transform: translateX(12px);
 }
 
 .tt-dep {
@@ -2648,7 +2940,7 @@ select.fi {
   .trow .tn {
     grid-column: 1 / -1;
   }
-  .tdep-row {
+  .tdep-area {
     padding-left: 0;
   }
   .lrow {

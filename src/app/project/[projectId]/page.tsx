@@ -5,6 +5,7 @@ import { useParams, useRouter } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CascadeRescheduleModal } from '@/components/CascadeRescheduleModal';
 import { GanttChart } from '@/components/GanttChart';
+import { MultiAssigneePicker } from '@/components/MultiAssigneePicker';
 import {
   IconLeft,
   IconRight,
@@ -23,20 +24,23 @@ import {
 } from '@/lib/dates';
 import {
   computeCascadeImpact,
+  getPredecessorReadiness,
   getPredecessors,
   getSuccessors,
   getValidMilestones,
   type CascadeImpactResult,
   type ImpactedTaskItem,
 } from '@/lib/dependencies';
-import type {
-  InvitationRecord,
-  MemberRecord,
-  PlanMilestone,
-  ProgressStatus,
-  ProjectSnapshot,
-  SubtaskRecord,
-  TaskRecord,
+import {
+  formatTaskAssignees,
+  getTaskAssigneeIds,
+  type InvitationRecord,
+  type MemberRecord,
+  type PlanMilestone,
+  type ProgressStatus,
+  type ProjectSnapshot,
+  type SubtaskRecord,
+  type TaskRecord,
 } from '@/lib/types';
 
 const STATUS_LABELS: Record<ProgressStatus, string> = {
@@ -476,6 +480,7 @@ export default function ProjectHomePage() {
         projectDeadline: snapshot.project.deadline,
         projectDeadlineLabel: snapshot.project.deadline_label || 'Deadline',
         assigneeMap: aMap,
+        taskAssignees: snapshot.project.plan_json?.taskAssignees ?? {},
       });
 
       if (impact && impact.impactedTasks.length > 0) {
@@ -502,6 +507,51 @@ export default function ProjectHomePage() {
       setFeedback(`已更新日期並同步順延 ${selectedItems.length} 項後續任務。`);
     }
     await fetchSnapshot();
+  }
+
+  async function handleUpdateTaskAssignees(
+    task: TaskRecord,
+    nextMemberIds: string[]
+  ) {
+    if (!snapshot) return;
+    setSaveState('saving');
+    setFeedback('');
+
+    const primaryId = nextMemberIds[0] ?? '';
+    if ((task.assignee_member_id ?? '') !== primaryId) {
+      await submitTaskFieldPatch(task, 'assignee_member_id', primaryId);
+    }
+
+    const nextTaskAssignees = {
+      ...(snapshot.project.plan_json.taskAssignees ?? {}),
+      [task.id]: nextMemberIds,
+    };
+
+    try {
+      const res = await fetch(`/api/projects/${projectId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          planJson: {
+            phases: snapshot.project.plan_json.phases,
+            milestones: snapshot.project.plan_json.milestones,
+            dependencies: snapshot.project.plan_json.dependencies ?? {},
+            taskAssignees: nextTaskAssignees,
+          },
+        }),
+      });
+      if (!res.ok) {
+        setSaveState('error');
+        setFeedback('更新負責人失敗，請重試。');
+        return;
+      }
+      setSaveState('saved');
+      setFeedback('已儲存負責人設定。');
+      await fetchSnapshot();
+    } catch {
+      setSaveState('error');
+      setFeedback('網路中斷，更新負責人失敗。');
+    }
   }
 
   async function handleHomeCascadeOnlyTrigger() {
@@ -719,6 +769,7 @@ export default function ProjectHomePage() {
             phases: snapshot.project.plan_json.phases,
             milestones: updatedMiles,
             dependencies: snapshot.project.plan_json.dependencies ?? {},
+            taskAssignees: snapshot.project.plan_json.taskAssignees ?? {},
           },
         }),
       });
@@ -865,6 +916,7 @@ export default function ProjectHomePage() {
   const phases = project.plan_json?.phases ?? [];
   const milestones = project.plan_json?.milestones ?? [];
   const dependencies = project.plan_json?.dependencies ?? {};
+  const taskAssignees = project.plan_json?.taskAssignees ?? {};
   const validMilestones = getValidMilestones(milestones);
   const phaseIdSet = new Set(phases.map((p) => p.id));
   const today = todayIso();
@@ -912,7 +964,11 @@ export default function ProjectHomePage() {
   );
 
   const filteredTasks = snapshot.tasks
-    .filter((t) => filterMember === 'all' || t.assignee_member_id === filterMember)
+    .filter(
+      (t) =>
+        filterMember === 'all' ||
+        getTaskAssigneeIds(t, taskAssignees).includes(filterMember)
+    )
     .slice()
     .sort((a, b) => {
       const aDone = a.progress_status === 'done' ? 1 : 0;
@@ -1352,9 +1408,11 @@ export default function ProjectHomePage() {
                   const isDone = t.progress_status === 'done';
                   const isBlocked =
                     (Boolean(t.blocker) || t.progress_status === 'blocked') && !isDone;
-                  const ownerName = t.assignee_member_id
-                    ? assigneeMap.get(t.assignee_member_id) ?? '未分配'
-                    : '未分配';
+                  const ownerName = formatTaskAssignees(
+                    t,
+                    taskAssignees,
+                    assigneeMap
+                  );
                   const linkedMs = t.milestone_id
                     ? milestoneMap.get(t.milestone_id) ?? null
                     : null;
@@ -1400,7 +1458,11 @@ export default function ProjectHomePage() {
                           <IconRight />
                           {subTotal ? `${subDone}/${subTotal}` : '—'}
                         </button>
-                        <span className="c" data-testid={`task-owner-${t.id}`}>
+                        <span
+                          className="c"
+                          data-testid={`task-owner-${t.id}`}
+                          title={ownerName}
+                        >
                           {ownerName}
                         </span>
                         <span className="c" data-testid={`task-due-${t.id}`}>
@@ -1447,11 +1509,31 @@ export default function ProjectHomePage() {
                               const succNames = getSuccessors(t.id, dependencies)
                                 .map((id) => taskTitleMap.get(id))
                                 .filter(Boolean);
+                              const readiness = getPredecessorReadiness(
+                                t.id,
+                                snapshot.tasks,
+                                dependencies
+                              );
                               return (
                                 <>
                                   {predNames.length > 0 && (
-                                    <span>
+                                    <span data-testid={`detail-predecessors-${t.id}`}>
                                       前置任務　<b>{predNames.join('、')}</b>
+                                      <span
+                                        style={{
+                                          fontSize: 12.5,
+                                          marginLeft: 6,
+                                          color: readiness.allDone
+                                            ? 'var(--ok)'
+                                            : 'var(--warn)',
+                                        }}
+                                      >
+                                        （{readiness.doneCount}/{readiness.total} 已完成
+                                        {readiness.allDone
+                                          ? '・可開始'
+                                          : '・需等全部前置完成'}
+                                        ）
+                                      </span>
                                     </span>
                                   )}
                                   {succNames.length > 0 && (
@@ -1464,7 +1546,7 @@ export default function ProjectHomePage() {
                             })()}
                           </div>
 
-                          {/* PM 專用編輯區：負責人、開始日、期限、名稱（改日期絕不影響專案 Deadline） */}
+                          {/* PM 專用編輯區：負責人（可複選）、開始日、期限、名稱（改日期絕不影響專案 Deadline） */}
                           {isPm && (
                             <div
                               style={{
@@ -1476,26 +1558,18 @@ export default function ProjectHomePage() {
                             >
                               <div className="prow" style={{ marginBottom: 8 }}>
                                 <span>負責人</span>
-                                <select
-                                  className="fi sm"
-                                  data-testid="detail-assignee-select"
-                                  style={{ width: 150 }}
-                                  value={t.assignee_member_id ?? ''}
-                                  onChange={(e) =>
-                                    void submitTaskFieldPatch(
-                                      t,
-                                      'assignee_member_id',
-                                      e.target.value
-                                    )
-                                  }
-                                >
-                                  <option value="">未分配</option>
-                                  {snapshot.assignees.map((a) => (
-                                    <option key={a.id} value={a.id}>
-                                      {a.display_name}
-                                    </option>
-                                  ))}
-                                </select>
+                                <div style={{ width: 190 }}>
+                                  <MultiAssigneePicker
+                                    taskId={t.id}
+                                    assignees={snapshot.assignees}
+                                    selectedIds={getTaskAssigneeIds(t, taskAssignees)}
+                                    disabled={saveState === 'saving'}
+                                    testIdPrefix="detail-assignee"
+                                    onChange={(ids) =>
+                                      void handleUpdateTaskAssignees(t, ids)
+                                    }
+                                  />
+                                </div>
 
                                 <span>開始日</span>
                                 <input
@@ -1876,6 +1950,7 @@ export default function ProjectHomePage() {
               tasks={snapshot.tasks}
               assignees={snapshot.assignees}
               dependencies={dependencies}
+              taskAssignees={taskAssignees}
               projectDeadline={project.deadline}
               projectDeadlineLabel={project.deadline_label || 'Deadline'}
               filterMemberId={filterMember}
@@ -2183,9 +2258,7 @@ export default function ProjectHomePage() {
                             marginLeft: 8,
                           }}
                         >
-                          {(t.assignee_member_id &&
-                            assigneeMap.get(t.assignee_member_id)) ||
-                            '未分配'}
+                          {formatTaskAssignees(t, taskAssignees, assigneeMap)}
                         </span>
                       </span>
                       <span

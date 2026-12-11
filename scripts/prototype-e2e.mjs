@@ -225,11 +225,12 @@ async function main() {
     const taskRowTestId = (await taskRowEl.getAttribute('data-testid')) || '';
     const taskId = taskRowTestId.replace('plan-task-row-', '');
 
-    const memberOptVal = await pmPage
-      .locator(`[data-testid="plan-task-assignee-${taskId}"] option`, { hasText: '組員 A' })
-      .first()
-      .getAttribute('value');
-    await pmPage.selectOption(`[data-testid="plan-task-assignee-${taskId}"]`, memberOptVal || '');
+    await pmPage.click(`[data-testid="plan-task-assignee-${taskId}"]`);
+    await pmPage
+      .locator(`[data-testid="plan-task-assignee-menu-${taskId}"] label`, { hasText: '組員 A' })
+      .click();
+    await pmPage.keyboard.press('Escape');
+    await new Promise((r) => setTimeout(r, 400));
     await pmPage.fill(`[data-testid="plan-task-start-${taskId}"]`, '2026-12-08');
     await pmPage.fill(`[data-testid="plan-task-due-${taskId}"]`, '2026-12-18');
     await new Promise((r) => setTimeout(r, 800));

@@ -1,5 +1,9 @@
 import { addDays, diffDays } from '@/lib/dates';
-import type { PlanMilestone, TaskRecord } from '@/lib/types';
+import {
+  formatTaskAssignees,
+  type PlanMilestone,
+  type TaskRecord,
+} from '@/lib/types';
 
 export interface ScheduleConflict {
   type: 'milestone' | 'deadline';
@@ -61,6 +65,79 @@ export function getSuccessors(
 }
 
 /**
+ * Returns every dependency edge in the project (used when "顯示依賴線" is ON).
+ */
+export function getAllDependencyEdges(
+  dependencies: Record<string, string[]>
+): Array<{ from: string; to: string }> {
+  const edges: Array<{ from: string; to: string }> = [];
+  const seen = new Set<string>();
+  for (const [to, preds] of Object.entries(dependencies)) {
+    for (const from of preds) {
+      if (from === to) continue;
+      const key = `${from}->${to}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      edges.push({ from, to });
+    }
+  }
+  return edges;
+}
+
+/**
+ * Computes readiness info across all predecessors of a task:
+ * all predecessors must be `done` before the successor is ready to start,
+ * and scheduling references the latest end date among all predecessors.
+ */
+export function getPredecessorReadiness(
+  taskId: string,
+  tasks: TaskRecord[],
+  dependencies: Record<string, string[]>
+): {
+  total: number;
+  doneCount: number;
+  allDone: boolean;
+  latestEndDate: string | null;
+  latestPredTitle: string | null;
+} {
+  const predIds = dependencies[taskId] ?? [];
+  if (predIds.length === 0) {
+    return {
+      total: 0,
+      doneCount: 0,
+      allDone: true,
+      latestEndDate: null,
+      latestPredTitle: null,
+    };
+  }
+  const taskMap = new Map(tasks.map((t) => [t.id, t]));
+  const predTasks = predIds
+    .map((id) => taskMap.get(id))
+    .filter((t): t is TaskRecord => Boolean(t));
+
+  let doneCount = 0;
+  let latestEndDate: string | null = null;
+  let latestPredTitle: string | null = null;
+
+  for (const pt of predTasks) {
+    if (pt.progress_status === 'done') doneCount++;
+    const end = pt.due_date || pt.start_date;
+    if (end && (!latestEndDate || end > latestEndDate)) {
+      latestEndDate = end;
+      latestPredTitle = pt.title;
+    }
+  }
+
+  return {
+    total: predTasks.length,
+    doneCount,
+    allDone: predTasks.length === 0 || doneCount === predTasks.length,
+    latestEndDate,
+    latestPredTitle,
+  };
+}
+
+/**
  * Returns true if adding edge (predId -> taskId) would create a dependency cycle.
  */
 export function wouldCreateCycle(
@@ -69,7 +146,6 @@ export function wouldCreateCycle(
   dependencies: Record<string, string[]>
 ): boolean {
   if (taskId === predId) return true;
-  // Walk upstream from predId; if we reach taskId, adding predId -> taskId creates a cycle.
   const visited = new Set<string>();
   const stack = [predId];
   while (stack.length > 0) {
@@ -195,7 +271,9 @@ function detectDateConflicts(
  * Computes downstream tasks that are genuinely blocked (finish-to-start collision)
  * when `changedTaskId` moves to `[newStartDate, newDueDate]`.
  *
- * A successor is impacted only when `addDays(predecessorEnd, 1) > successorStart`.
+ * Multi-predecessor rule:
+ * - Only triggers when the changed/propagated predecessor actually collides with a successor's start date.
+ * - Suggested new start date respects the LATEST end date across ALL predecessors of that successor (+ 1 day).
  */
 export function computeCascadeImpact(params: {
   changedTaskId: string;
@@ -207,6 +285,7 @@ export function computeCascadeImpact(params: {
   projectDeadline: string | null;
   projectDeadlineLabel: string;
   assigneeMap: Map<string, string>;
+  taskAssignees?: Record<string, string[]>;
 }): CascadeImpactResult | null {
   const {
     changedTaskId,
@@ -218,6 +297,7 @@ export function computeCascadeImpact(params: {
     projectDeadline,
     projectDeadlineLabel,
     assigneeMap,
+    taskAssignees,
   } = params;
 
   const taskMap = new Map(tasks.map((t) => [t.id, t]));
@@ -229,14 +309,17 @@ export function computeCascadeImpact(params: {
 
   const milestoneMap = new Map(milestones.map((m) => [m.id, m]));
 
-  // Track effective end dates for propagation
+  // Track effective end dates for every task (initialized with current schedule, updated for trigger + cascaded tasks)
   const effectiveEnd = new Map<string, string>();
+  for (const t of tasks) {
+    const end = t.due_date || t.start_date;
+    if (end) effectiveEnd.set(t.id, end);
+  }
   effectiveEnd.set(changedTaskId, triggerEnd);
 
   const impactedMap = new Map<string, ImpactedTaskItem>();
   const order: string[] = [];
 
-  // BFS propagation with bounded relaxations (safe against any cycle)
   const queue: string[] = [changedTaskId];
   let safetyCounter = 0;
   const maxSteps = Math.max(tasks.length * tasks.length + 20, 100);
@@ -248,7 +331,7 @@ export function computeCascadeImpact(params: {
     const predTask = taskMap.get(predId);
     if (!predEnd || !predTask) continue;
 
-    const minAllowedStart = addDays(predEnd, 1);
+    const minFromThisPred = addDays(predEnd, 1);
 
     for (const succId of getSuccessors(predId, dependencies)) {
       if (succId === changedTaskId) continue;
@@ -263,8 +346,20 @@ export function computeCascadeImpact(params: {
       const existingImpact = impactedMap.get(succId);
       const currentStart = existingImpact ? existingImpact.newStartDate : origStart;
 
-      if (minAllowedStart > currentStart) {
-        const nextStart = minAllowedStart;
+      // Only trigger if THIS predecessor's updated finish genuinely collides with succ's current start
+      if (minFromThisPred > currentStart) {
+        // Respect the LATEST completion date across ALL predecessors of `succ`
+        let latestAllPredEnd = predEnd;
+        let blockingTitle = predTask.title;
+        for (const otherPredId of dependencies[succId] ?? []) {
+          const otherEnd = effectiveEnd.get(otherPredId);
+          if (otherEnd && otherEnd > latestAllPredEnd) {
+            latestAllPredEnd = otherEnd;
+            blockingTitle = taskMap.get(otherPredId)?.title ?? blockingTitle;
+          }
+        }
+
+        const nextStart = addDays(latestAllPredEnd, 1);
         const nextEnd = addDays(nextStart, duration);
         const shiftDays = diffDays(origStart, nextStart);
         const conflicts = detectDateConflicts(
@@ -282,15 +377,13 @@ export function computeCascadeImpact(params: {
         impactedMap.set(succId, {
           taskId: succ.id,
           title: succ.title,
-          assigneeName: succ.assignee_member_id
-            ? assigneeMap.get(succ.assignee_member_id) ?? '未分配'
-            : '未分配',
+          assigneeName: formatTaskAssignees(succ, taskAssignees, assigneeMap),
           oldStartDate: succ.start_date,
           oldDueDate: succ.due_date,
           newStartDate: nextStart,
           newDueDate: nextEnd,
           shiftDays,
-          blockedByTitle: predTask.title,
+          blockedByTitle: blockingTitle,
           conflicts,
         });
 

@@ -393,26 +393,27 @@ async function main() {
     }
 
     // Assign members & initial schedule (Nov 25 -> Jan 10)
-    const memberOpt = await page
-      .locator(`[data-testid="plan-task-assignee-${taskIdByTitle.html}"] option`, {
-        hasText: '林小美',
-      })
-      .first()
-      .getAttribute('value');
-
     await page.fill(`[data-testid="plan-task-start-${taskIdByTitle.wireframe}"]`, '2026-11-25');
     await new Promise((r) => setTimeout(r, 350));
     await page.fill(`[data-testid="plan-task-due-${taskIdByTitle.wireframe}"]`, '2026-12-05');
     await new Promise((r) => setTimeout(r, 350));
 
-    await page.selectOption(`[data-testid="plan-task-assignee-${taskIdByTitle.html}"]`, memberOpt || '');
+    await page.click(`[data-testid="plan-task-assignee-${taskIdByTitle.html}"]`);
+    await page
+      .locator(`[data-testid="plan-task-assignee-menu-${taskIdByTitle.html}"] label`, { hasText: '林小美' })
+      .click();
+    await page.keyboard.press('Escape');
     await new Promise((r) => setTimeout(r, 350));
     await page.fill(`[data-testid="plan-task-start-${taskIdByTitle.html}"]`, '2026-12-08');
     await new Promise((r) => setTimeout(r, 350));
     await page.fill(`[data-testid="plan-task-due-${taskIdByTitle.html}"]`, '2026-12-16');
     await new Promise((r) => setTimeout(r, 350));
 
-    await page.selectOption(`[data-testid="plan-task-assignee-${taskIdByTitle.launch}"]`, memberOpt || '');
+    await page.click(`[data-testid="plan-task-assignee-${taskIdByTitle.launch}"]`);
+    await page
+      .locator(`[data-testid="plan-task-assignee-menu-${taskIdByTitle.launch}"] label`, { hasText: '林小美' })
+      .click();
+    await page.keyboard.press('Escape');
     await new Promise((r) => setTimeout(r, 350));
     await page.fill(`[data-testid="plan-task-start-${taskIdByTitle.launch}"]`, '2026-12-18');
     await new Promise((r) => setTimeout(r, 350));
@@ -420,16 +421,15 @@ async function main() {
     await new Promise((r) => setTimeout(r, 350));
 
     // Req 5a: Set predecessors: wireframe -> html -> launch
-    await page.selectOption(
-      `[data-testid="plan-task-predecessor-${taskIdByTitle.html}"]`,
-      taskIdByTitle.wireframe
-    );
-    await new Promise((r) => setTimeout(r, 500));
-    await page.selectOption(
-      `[data-testid="plan-task-predecessor-${taskIdByTitle.launch}"]`,
-      taskIdByTitle.html
-    );
-    await new Promise((r) => setTimeout(r, 500));
+    await page.click(`[data-testid="plan-task-pred-toggle-${taskIdByTitle.html}"]`);
+    await page.check(`[data-testid="plan-task-pred-check-${taskIdByTitle.html}-${taskIdByTitle.wireframe}"]`);
+    await new Promise((r) => setTimeout(r, 400));
+    await page.click(`[data-testid="plan-task-pred-toggle-${taskIdByTitle.html}"]`);
+
+    await page.click(`[data-testid="plan-task-pred-toggle-${taskIdByTitle.launch}"]`);
+    await page.check(`[data-testid="plan-task-pred-check-${taskIdByTitle.launch}-${taskIdByTitle.html}"]`);
+    await new Promise((r) => setTimeout(r, 400));
+    await page.click(`[data-testid="plan-task-pred-toggle-${taskIdByTitle.launch}"]`);
 
     // Test buffer-safe delay: delay wireframe from 12/05 -> 12/06 (html starts 12/08, so NOT blocked!)
     await page.fill(`[data-testid="plan-task-due-${taskIdByTitle.wireframe}"]`, '2026-12-06');
