@@ -339,15 +339,16 @@ async function main() {
 
   try {
     // 0. Login as PM and navigate to the 24-task test project homepage
-    await page.goto(baseUrl, { waitUntil: 'networkidle' });
+    await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('#login-email', { timeout: 15000 });
     await page.fill('#login-email', pmEmail);
     await page.fill('#login-password', pmPassword);
     await page.click('button[type="submit"]');
-    await page.waitForSelector('[data-testid="my-projects-page"]', { timeout: 15000 });
+    await page.waitForSelector('[data-testid="my-projects-page"]', { timeout: 20000 });
 
-    await page.goto(`${baseUrl}/project/${projectId}`, { waitUntil: 'networkidle' });
-    await page.waitForSelector('[data-testid="project-home-page"]', { timeout: 15000 });
-    await page.waitForSelector(`[data-testid="task-row-${taskIds.m1_t2}"]`, { timeout: 15000 });
+    await page.goto(`${baseUrl}/project/${projectId}`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('[data-testid="project-home-page"]', { timeout: 20000 });
+    await page.waitForSelector(`[data-testid="task-row-${taskIds.m1_t2}"]`, { timeout: 20000 });
 
     // Capture full overview screenshot of the 24-task homepage
     await snap('00-overview-list-due.png');
