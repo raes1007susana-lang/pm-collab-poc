@@ -227,6 +227,33 @@ export function getTaskAssigneeIds(
 }
 
 /**
+ * Formats a member's display name into a short, readable label without raw email domains.
+ */
+export function formatShortMemberName(rawName: string): string {
+  const trimmed = (rawName || '').trim();
+  if (!trimmed) return '未命名';
+  if (trimmed.includes('@')) {
+    const local = trimmed.split('@')[0].trim();
+    if (!local) return '成員';
+    if (local.length <= 10) return local;
+    const firstPart = local.split(/[._+-]/)[0]?.trim() ?? '';
+    if (firstPart.length >= 3 && firstPart.length <= 10) {
+      return firstPart;
+    }
+    return `${local.slice(0, 8)}…`;
+  }
+  return trimmed;
+}
+
+/**
+ * Returns a consistent single-character avatar initial matching the short name.
+ */
+export function getMemberInitial(rawName: string): string {
+  const short = formatShortMemberName(rawName);
+  return (short[0] || '?').toUpperCase();
+}
+
+/**
  * Formats all assigned member names joined by "、", or "未分配" if none.
  */
 export function formatTaskAssignees(
