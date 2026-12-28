@@ -13,10 +13,14 @@ import {
 import { addDays, diffDays, formatMD, formatMDW, todayIso } from '@/lib/dates';
 import { computeCascadeImpact, getSuccessors, getValidMilestones } from '@/lib/dependencies';
 import {
-  formatShortMemberName,
+  computeValidCompletionStats,
   formatTaskAssignees,
-  getMemberInitial,
   getTaskAssigneeIds,
+  isTaskCancelled,
+  isTaskExcludedFromStats,
+  isTaskTrashed,
+  resolveMemberDisplayName,
+  type AssigneeOption,
   type PlanMilestone,
   type ProgressStatus,
   type ProjectSnapshot,
@@ -24,7 +28,9 @@ import {
   type TaskRecord,
 } from '@/lib/types';
 
+import { MemberAvatarStack } from '@/components/MemberIdentity';
 import { SharedWbsGanttSheet } from '@/components/SharedWbsGanttSheet';
+import { type DrawerPart } from '@/components/TaskInspectorDrawer';
 
 export interface SwitcherProjectItem {
   id: string;
@@ -48,7 +54,14 @@ export interface SplitProjectWorkspaceProps {
   receiptUndo: SplitReceiptUndo | null;
   onDismissReceipt: () => void;
   onUndoReceipt: (undo: SplitReceiptUndo) => Promise<void> | void;
-  onInspectTask: (task: TaskRecord) => void;
+  onInspectTask: (task: TaskRecord, part?: DrawerPart) => void;
+  onOpenCreateTaskDrawer?: (ctx?: {
+    title?: string;
+    dueDate?: string;
+    assigneeIds?: string[];
+    milestoneId?: string;
+  }) => void;
+  onRestoreTask?: (task: TaskRecord) => Promise<void> | void;
   onOpenDelayRescue: (task: TaskRecord) => void;
   onTriggerDeliver: (task: TaskRecord) => void;
   onReopenTask: (task: TaskRecord) => Promise<void> | void;
@@ -69,7 +82,7 @@ export interface SplitProjectWorkspaceProps {
   onOpenMilestoneOverview: () => void;
 }
 
-const GROUPS = ['本週與逾期', '下週', '之後', '已完成'] as const;
+const GROUPS = ['本週與逾期', '下週', '之後', '已完成', '已取消', '垃圾桶'] as const;
 const WEEKDAY_ZH = ['日', '一', '二', '三', '四', '五', '六'];
 
 function clamp(val: number, min: number, max: number): number {
@@ -90,6 +103,8 @@ export function SplitProjectWorkspace({
   onDismissReceipt,
   onUndoReceipt,
   onInspectTask,
+  onOpenCreateTaskDrawer,
+  onRestoreTask,
   onOpenDelayRescue,
   onTriggerDeliver,
   onReopenTask,
@@ -116,14 +131,31 @@ export function SplitProjectWorkspace({
   const validMilestones = useMemo(() => getValidMilestones(milestones), [milestones]);
   const dependencies = project.plan_json?.dependencies ?? {};
   const taskAssignees = project.plan_json?.taskAssignees ?? {};
+  const taskStates = useMemo(() => project.plan_json?.taskStates ?? {}, [project.plan_json?.taskStates]);
+  const memberNicknames = useMemo(
+    () => project.plan_json?.memberNicknames ?? {},
+    [project.plan_json?.memberNicknames]
+  );
 
   const milestoneMap = useMemo(
     () => new Map<string, PlanMilestone>(validMilestones.map((m) => [m.id, m])),
     [validMilestones]
   );
-  const assigneeMap = useMemo(
-    () => new Map<string, string>(snapshot.assignees.map((a) => [a.id, a.display_name])),
+  const assigneeObjMap = useMemo(
+    () => new Map<string, AssigneeOption>(snapshot.assignees.map((a) => [a.id, a])),
     [snapshot.assignees]
+  );
+  const actorMemberId = snapshot.actor.memberId;
+
+  const assigneeMap = useMemo(
+    () =>
+      new Map<string, string>(
+        snapshot.assignees.map((a) => [
+          a.id,
+          resolveMemberDisplayName(a, { actorMemberId, isPmActor: isPm, memberNicknames }),
+        ])
+      ),
+    [actorMemberId, isPm, memberNicknames, snapshot.assignees]
   );
   const nonPmCount = useMemo(
     () => (snapshot.members ?? []).filter((m) => m.role === 'member').length,
@@ -149,9 +181,11 @@ export function SplitProjectWorkspace({
   const [onlyMine, setOnlyMine] = useState<boolean>(
     snapshot.actor.role === 'member' && Boolean(snapshot.actor.memberId)
   );
+  const [showTrash, setShowTrash] = useState<boolean>(false);
   const [foldedGroups, setFoldedGroups] = useState<Record<number, boolean>>({
     2: true,
     3: true,
+    4: true,
   });
   const [reviewOpen, setReviewOpen] = useState<boolean>(false);
 
@@ -168,7 +202,15 @@ export function SplitProjectWorkspace({
   const [addMilestoneId, setAddMilestoneId] = useState<string>('');
   const [addingTask, setAddingTask] = useState<boolean>(false);
 
-  const actorMemberId = snapshot.actor.memberId;
+  const completionStats = useMemo(
+    () => computeValidCompletionStats(snapshot.tasks, taskStates),
+    [snapshot.tasks, taskStates]
+  );
+
+  const trashedCount = useMemo(
+    () => snapshot.tasks.filter((t) => isTaskTrashed(t.id, taskStates)).length,
+    [snapshot.tasks, taskStates]
+  );
 
   const isTaskMine = useCallback(
     (task: TaskRecord): boolean => {
@@ -178,26 +220,35 @@ export function SplitProjectWorkspace({
     [actorMemberId, taskAssignees]
   );
 
+  const getRowAssignees = useCallback(
+    (task: TaskRecord): AssigneeOption[] => {
+      const ids = getTaskAssigneeIds(task, taskAssignees);
+      return ids.map(
+        (id) => assigneeObjMap.get(id) ?? { id, display_name: '成員', role: 'member', specialty: '' }
+      );
+    },
+    [assigneeObjMap, taskAssignees]
+  );
+
   const formatOwnerLabel = useCallback(
-    (task: TaskRecord): { full: string; short: string; initial: string; unassigned: boolean } => {
+    (task: TaskRecord): { full: string; short: string; unassigned: boolean } => {
       const ids = getTaskAssigneeIds(task, taskAssignees);
       if (ids.length === 0) {
-        return { full: '未分配', short: '未分配', initial: '', unassigned: true };
+        return { full: '未分配', short: '未分配', unassigned: true };
       }
       const names = ids.map((id) => {
         if (actorMemberId && id === actorMemberId) return '我';
-        return formatShortMemberName(assigneeMap.get(id) ?? '成員');
+        const m = assigneeObjMap.get(id);
+        return m ? resolveMemberDisplayName(m, { actorMemberId, isPmActor: isPm, memberNicknames }) : '成員';
       });
       const full = formatTaskAssignees(task, taskAssignees, assigneeMap);
-      const firstRaw = assigneeMap.get(ids[0]) ?? '成員';
       return {
         full,
         short: names.join('、'),
-        initial: actorMemberId && ids[0] === actorMemberId ? '我' : getMemberInitial(firstRaw),
         unassigned: false,
       };
     },
-    [actorMemberId, assigneeMap, taskAssignees]
+    [actorMemberId, assigneeMap, assigneeObjMap, isPm, memberNicknames, taskAssignees]
   );
 
   const effectiveDates = useCallback(
@@ -219,17 +270,21 @@ export function SplitProjectWorkspace({
 
   const statusLabelFor = useCallback(
     (task: TaskRecord, dueIso: string): string => {
+      if (isTaskTrashed(task.id, taskStates)) return '已刪除';
+      if (isTaskCancelled(task.id, taskStates)) return '已取消';
       if (task.progress_status === 'done') return '已完成';
       if (task.progress_status === 'blocked' || Boolean(task.blocker)) return '卡關中';
       if (task.due_date && dueIso < today) return '逾期';
       if (task.progress_status === 'in_progress') return '進行中';
       return '待開始';
     },
-    [today]
+    [taskStates, today]
   );
 
   const sectionFor = useCallback(
     (task: TaskRecord): number => {
+      if (isTaskTrashed(task.id, taskStates)) return 5;
+      if (isTaskCancelled(task.id, taskStates)) return 4;
       if (task.progress_status === 'done') return 3;
       if (!task.due_date) return 0;
       const delta = diffDays(today, task.due_date);
@@ -237,13 +292,25 @@ export function SplitProjectWorkspace({
       if (delta <= 13) return 1;
       return 2;
     },
-    [today]
+    [taskStates, today]
   );
 
   const matchesFilter = useCallback(
     (task: TaskRecord): boolean => {
+      const trashed = isTaskTrashed(task.id, taskStates);
+      const cancelled = isTaskCancelled(task.id, taskStates);
+      const qRaw = searchQuery.trim().toLowerCase();
+      const searchingTrash = qRaw.includes('垃圾桶') || qRaw.includes('已刪除');
+      const searchingCancelled = qRaw.includes('已取消');
+
+      if (showTrash) {
+        if (!trashed) return false;
+      } else if (trashed && !searchingTrash) {
+        return false;
+      }
+
       if (onlyMine && !isTaskMine(task)) return false;
-      const words = searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      const words = qRaw.split(/\s+/).filter(Boolean);
       if (words.length === 0) return true;
 
       const { dueIso } = effectiveDates(task);
@@ -252,6 +319,7 @@ export function SplitProjectWorkspace({
       const ms = task.milestone_id ? milestoneMap.get(task.milestone_id) : undefined;
       const stText = statusLabelFor(task, dueIso);
       const delta = task.due_date ? diffDays(today, task.due_date) : null;
+      const cancelReason = taskStates[task.id]?.cancelReason || '';
 
       const hay = [
         task.title,
@@ -261,12 +329,18 @@ export function SplitProjectWorkspace({
         stText,
         dueMd,
         isTaskMine(task) ? '我負責的' : '',
-        delta !== null && delta >= 0 && delta <= 6 ? '本週到期' : '',
-        task.progress_status === 'done' ? '已完成' : '待辦',
+        delta !== null && delta >= 0 && delta <= 6 && !cancelled && !trashed ? '本週到期' : '',
+        task.progress_status === 'done' && !cancelled && !trashed ? '已完成' : '',
+        task.progress_status !== 'done' && !cancelled && !trashed ? '待辦' : '',
+        cancelled ? '已取消' : '',
+        trashed ? '垃圾桶 已刪除' : '',
+        cancelReason,
         task.blocker || '',
       ]
         .join(' ')
         .toLowerCase();
+
+      if (searchingCancelled && cancelled) return true;
 
       return words.every((w) => {
         const mdMatch = w.match(/^(\d{1,2})\/(\d{1,2})$/);
@@ -283,7 +357,9 @@ export function SplitProjectWorkspace({
       milestoneMap,
       onlyMine,
       searchQuery,
+      showTrash,
       statusLabelFor,
+      taskStates,
       today,
     ]
   );
@@ -294,13 +370,18 @@ export function SplitProjectWorkspace({
   );
 
   const activeSubsetCount = useMemo(
-    () => visibleTasks.filter((t) => t.progress_status !== 'done').length,
-    [visibleTasks]
+    () =>
+      visibleTasks.filter(
+        (t) => t.progress_status !== 'done' && !isTaskExcludedFromStats(t.id, taskStates)
+      ).length,
+    [taskStates, visibleTasks]
   );
 
   // Priority #1 task for Focus Hero
   const priorityTask = useMemo(() => {
-    const active = snapshot.tasks.filter((t) => t.progress_status !== 'done');
+    const active = snapshot.tasks.filter(
+      (t) => t.progress_status !== 'done' && !isTaskExcludedFromStats(t.id, taskStates)
+    );
     if (active.length === 0) return null;
 
     const score = (t: TaskRecord): [number, number, string] => {
@@ -322,7 +403,7 @@ export function SplitProjectWorkspace({
         if (sa[1] !== sb[1]) return sa[1] - sb[1];
         return sa[2] < sb[2] ? -1 : sa[2] > sb[2] ? 1 : 0;
       })[0];
-  }, [isPm, isTaskMine, snapshot.tasks, today]);
+  }, [isPm, isTaskMine, snapshot.tasks, taskStates, today]);
 
   const prioritySubtasks = useMemo(
     () =>
@@ -334,10 +415,15 @@ export function SplitProjectWorkspace({
 
   const totalMiles = validMilestones.length;
   const acceptedMiles = validMilestones.filter((m) => m.st === 'ok').length;
+  const validTasksForCompletion = useMemo(
+    () => snapshot.tasks.filter((t) => !isTaskExcludedFromStats(t.id, taskStates)),
+    [snapshot.tasks, taskStates]
+  );
   const projectCompleted =
     totalMiles > 0
       ? acceptedMiles === totalMiles
-      : snapshot.tasks.length > 0 && snapshot.tasks.every((t) => t.progress_status === 'done');
+      : validTasksForCompletion.length > 0 &&
+        validTasksForCompletion.every((t) => t.progress_status === 'done');
 
   // Responsive bounds helper matching prototype math
   const computeBounds = useCallback((): [number, number] => {
@@ -652,6 +738,7 @@ export function SplitProjectWorkspace({
     setSuggestOpen(false);
     if (term.trim()) {
       const matched = snapshot.tasks.filter((t) => {
+        if (isTaskTrashed(t.id, taskStates) && !term.includes('垃圾桶')) return false;
         if (onlyMine && !isTaskMine(t)) return false;
         const owner = formatOwnerLabel(t);
         const ms = t.milestone_id ? milestoneMap.get(t.milestone_id) : undefined;
@@ -666,6 +753,8 @@ export function SplitProjectWorkspace({
           dueMd,
           isTaskMine(t) ? '我負責的' : '',
           t.due_date && diffDays(today, t.due_date) >= 0 && diffDays(today, t.due_date) <= 6 ? '本週到期' : '',
+          isTaskCancelled(t.id, taskStates) ? '已取消' : '',
+          isTaskTrashed(t.id, taskStates) ? '垃圾桶 已刪除' : '',
           t.progress_status === 'done' ? '已完成' : '待辦',
         ]
           .join(' ')
@@ -888,7 +977,7 @@ export function SplitProjectWorkspace({
               {suggestOpen && !searchQuery.trim() && (
                 <div className="lookup float">
                   <div className="ex">快速尋找</div>
-                  {['我負責的', '逾期', '卡關', '本週到期', '未分配'].map((term) => (
+                  {['我負責的', '逾期', '卡關', '本週到期', '未分配', '已取消'].map((term) => (
                     <button key={term} type="button" onClick={() => applySearch(term)}>
                       {term}
                     </button>
@@ -1126,8 +1215,11 @@ export function SplitProjectWorkspace({
 
             {/* ===== Utility Bar (.utility) ===== */}
             <div className="utility">
-              <div className="text-no" aria-live="polite">
+              <div className="text-no" aria-live="polite" data-testid="workspace-completion-stats">
                 待辦<small className="total">{activeSubsetCount}</small>
+                <small className="total" style={{ marginLeft: 8 }} title="有效任務完成率（已排除取消與刪除任務）">
+                  已完成 {completionStats.done} / {completionStats.total}
+                </small>
               </div>
               {actorMemberId && (
                 <label className="mine" data-testid="only-mine-toggle">
@@ -1147,6 +1239,22 @@ export function SplitProjectWorkspace({
                   onClick={() => setAddOpen((a) => !a)}
                 >
                   {addOpen ? '收起新增' : '＋ 新增工作'}
+                </button>
+              )}
+              {isPm && (trashedCount > 0 || showTrash) && (
+                <button
+                  type="button"
+                  className={`inline-add-btn ${showTrash ? 'solid' : 'duet-btn-subtle'}`}
+                  data-testid="toggle-trash-btn"
+                  onClick={() => {
+                    const next = !showTrash;
+                    setShowTrash(next);
+                    if (next) {
+                      setFoldedGroups((prev) => ({ ...prev, 5: false }));
+                    }
+                  }}
+                >
+                  {showTrash ? '返回正常任務' : `垃圾桶 (${trashedCount})`}
                 </button>
               )}
 
@@ -1265,7 +1373,11 @@ export function SplitProjectWorkspace({
                   <option value="">未分配負責人</option>
                   {snapshot.assignees.map((a) => (
                     <option key={a.id} value={a.id}>
-                      {formatShortMemberName(a.display_name)}
+                      {resolveMemberDisplayName(a, {
+                        actorMemberId,
+                        isPmActor: isPm,
+                        memberNicknames,
+                      })}
                     </option>
                   ))}
                 </select>
@@ -1292,6 +1404,25 @@ export function SplitProjectWorkspace({
                 >
                   {addingTask ? '新增中...' : '新增'}
                 </button>
+                {onOpenCreateTaskDrawer && (
+                  <button
+                    type="button"
+                    className="duet-btn-outlined"
+                    data-testid="inline-add-open-drawer-btn"
+                    style={{ minHeight: 34, padding: '4px 12px' }}
+                    onClick={() => {
+                      setAddOpen(false);
+                      onOpenCreateTaskDrawer({
+                        title: addTitle.trim() || undefined,
+                        dueDate: addDueDate || undefined,
+                        assigneeIds: addAssigneeId ? [addAssigneeId] : undefined,
+                        milestoneId: addMilestoneId || undefined,
+                      });
+                    }}
+                  >
+                    展開詳細設定 ↗
+                  </button>
+                )}
               </form>
             )}
 
@@ -1325,6 +1456,9 @@ export function SplitProjectWorkspace({
                 assignees={snapshot.assignees}
                 taskAssignees={taskAssignees}
                 dependencies={dependencies}
+                taskStates={taskStates}
+                memberNicknames={memberNicknames}
+                actorMemberId={actorMemberId}
                 projectDeadline={project.deadline}
                 projectDeadlineLabel={project.deadline_label}
                 canEditSchedule={isPm}
@@ -1367,6 +1501,7 @@ export function SplitProjectWorkspace({
                     <span className="owner">負責人</span>
                     <span className="state">狀態</span>
                     <span className="datecell">截止日</span>
+                    <span className="head-more" aria-hidden="true" />
                   </div>
                 </div>
                 <div
@@ -1466,13 +1601,18 @@ export function SplitProjectWorkspace({
                               isSelected &&
                               Boolean(previewDueDate) &&
                               previewDueDate !== (task.due_date || today);
+                            const isCancelled = isTaskCancelled(task.id, taskStates);
+                            const isTrashed = isTaskTrashed(task.id, taskStates);
+                            const isInactive = isCancelled || isTrashed;
                             const isDone = task.progress_status === 'done';
                             const isBlocked =
+                              !isInactive &&
                               (task.progress_status === 'blocked' || Boolean(task.blocker)) &&
                               !isDone;
-                            const isLate = !isDone && Boolean(task.due_date) && dueIso < today;
-                            const isWorking = task.progress_status === 'in_progress';
+                            const isLate = !isInactive && !isDone && Boolean(task.due_date) && dueIso < today;
+                            const isWorking = !isInactive && task.progress_status === 'in_progress';
                             const owner = formatOwnerLabel(task);
+                            const rowAssignees = getRowAssignees(task);
                             const stLabel = statusLabelFor(task, dueIso);
                             const taskSubs = snapshot.subtasks.filter((s) => s.task_id === task.id);
                             const subDoneCount = taskSubs.filter((s) => s.completed).length;
@@ -1542,62 +1682,62 @@ export function SplitProjectWorkspace({
                                   data-testid={`task-row-${task.id}`}
                                   className={`srow taskrow${isLate || isBlocked ? ' late' : ''}${
                                     isSelected ? ' selected' : ''
-                                  }`}
+                                  }${isCancelled ? ' cancelled' : ''}${isTrashed ? ' trashed' : ''}`}
                                 >
                                   <div className="left left-split-cell">
-                                    {/* Direct 1-click Deliver checkbox */}
-                                    <button
-                                      type="button"
-                                      role="checkbox"
-                                      aria-checked={isDone}
-                                      data-testid={`task-checkbox-${task.id}`}
-                                      className={`row-deliver-chk ${isDone ? 'done' : ''}`}
-                                      title={isDone ? '點擊撤回完成狀態' : '點擊確認交付'}
-                                      aria-label={
-                                        isDone
-                                          ? `撤回已完成：${task.title}`
-                                          : `確認交付：${task.title}`
-                                      }
-                                      onClick={(ev) => {
-                                        ev.stopPropagation();
-                                        if (isDone) {
-                                          void onReopenTask(task);
-                                        } else {
-                                          onTriggerDeliver(task);
-                                        }
-                                      }}
-                                    >
-                                      {isDone && (
-                                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                          <path d="M20 6 9 17l-5-5" />
-                                        </svg>
-                                      )}
-                                    </button>
-
-                                    <button
-                                      type="button"
-                                      className="cell"
-                                      aria-expanded={isSelected}
-                                      onClick={() => {
-                                        if (isSelected) {
-                                          setSelectedTaskId(null);
-                                          setPreviewDueDate(null);
-                                        } else {
-                                          setSelectedTaskId(task.id);
-                                          setPreviewDueDate(null);
-                                        }
-                                      }}
-                                    >
+                                    {/* Direct 1-click Deliver checkbox (disabled for cancelled/trashed) */}
+                                    {isInactive ? (
                                       <span
-                                        className={`taskname ${
+                                        className="row-deliver-chk inactive"
+                                        aria-hidden="true"
+                                        title={isTrashed ? '已移至垃圾桶' : '已取消'}
+                                      />
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        role="checkbox"
+                                        aria-checked={isDone}
+                                        data-testid={`task-checkbox-${task.id}`}
+                                        className={`row-deliver-chk ${isDone ? 'done' : ''}`}
+                                        title={isDone ? '點擊撤回完成狀態' : '點擊確認交付'}
+                                        aria-label={
                                           isDone
-                                            ? 'done'
-                                            : isLate || isBlocked
-                                              ? 'hot'
-                                              : isWorking
-                                                ? 'doing'
-                                                : ''
+                                            ? `撤回已完成：${task.title}`
+                                            : `確認交付：${task.title}`
+                                        }
+                                        onClick={(ev) => {
+                                          ev.stopPropagation();
+                                          if (isDone) {
+                                            void onReopenTask(task);
+                                          } else {
+                                            onTriggerDeliver(task);
+                                          }
+                                        }}
+                                      >
+                                        {isDone && (
+                                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                            <path d="M20 6 9 17l-5-5" />
+                                          </svg>
+                                        )}
+                                      </button>
+                                    )}
+
+                                    <div className="cell" role="group" aria-label={task.title}>
+                                      <button
+                                        type="button"
+                                        className={`taskname cell-title-btn ${
+                                          isCancelled
+                                            ? 'cancelled'
+                                            : isDone
+                                              ? 'done'
+                                              : isLate || isBlocked
+                                                ? 'hot'
+                                                : isWorking
+                                                  ? 'doing'
+                                                  : ''
                                         }`}
+                                        data-testid={`task-open-${task.id}`}
+                                        onClick={() => onInspectTask(task, '')}
                                       >
                                         <span>{task.title}</span>
                                         {taskSubs.length > 0 && (
@@ -1605,31 +1745,85 @@ export function SplitProjectWorkspace({
                                             {subDoneCount}/{taskSubs.length}
                                           </em>
                                         )}
-                                      </span>
+                                      </button>
 
-                                      <span className="owner" title={owner.full}>
-                                        {!owner.unassigned && (
-                                          <span className="row-avatar">{owner.initial}</span>
-                                        )}
-                                        {owner.short}
-                                      </span>
+                                      <button
+                                        type="button"
+                                        className="owner owner-btn"
+                                        data-testid={`task-owner-open-${task.id}`}
+                                        title={owner.full}
+                                        aria-label={`調整負責人：${owner.full}`}
+                                        onClick={(ev) => {
+                                          ev.stopPropagation();
+                                          onInspectTask(task, 'members');
+                                        }}
+                                      >
+                                        <MemberAvatarStack
+                                          members={rowAssignees}
+                                          actorMemberId={actorMemberId}
+                                          isPmActor={isPm}
+                                          memberNicknames={memberNicknames}
+                                          maxVisible={2}
+                                          showNames={false}
+                                        />
+                                        <span className="owner-name">{owner.short}</span>
+                                      </button>
 
-                                      <span
-                                        className={`state ${
+                                      <button
+                                        type="button"
+                                        className={`state state-btn ${
                                           isLate || isBlocked ? 'over' : isWorking ? 'work' : ''
                                         }`}
+                                        onClick={() => onInspectTask(task, '')}
                                       >
                                         {stLabel}
-                                      </span>
+                                      </button>
 
-                                      <span className={`datecell ${isLate ? 'late' : ''}`}>
+                                      <button
+                                        type="button"
+                                        className={`datecell datecell-btn ${isLate ? 'late' : ''}`}
+                                        data-testid={`task-date-open-${task.id}`}
+                                        aria-label={`調整排程：${task.due_date ? formatMD(dueIso) : '未排'}`}
+                                        onClick={(ev) => {
+                                          ev.stopPropagation();
+                                          onInspectTask(task, 'dates');
+                                        }}
+                                      >
                                         <span className={`dd${isPendingPreview ? ' proposed' : ''}`}>
                                           {task.due_date || isPendingPreview
                                             ? formatMD(dueIso)
                                             : '未排'}
                                         </span>
-                                      </span>
-                                    </button>
+                                      </button>
+
+                                      {isInactive && isPm && onRestoreTask ? (
+                                        <button
+                                          type="button"
+                                          className="row-restore-btn"
+                                          data-testid={`task-restore-${task.id}`}
+                                          onClick={(ev) => {
+                                            ev.stopPropagation();
+                                            void onRestoreTask(task);
+                                          }}
+                                        >
+                                          還原
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          className="row-more-btn"
+                                          data-testid={`task-more-open-${task.id}`}
+                                          aria-label={`更多操作：${task.title}`}
+                                          title="開啟詳細與更多操作"
+                                          onClick={(ev) => {
+                                            ev.stopPropagation();
+                                            onInspectTask(task, 'more');
+                                          }}
+                                        >
+                                          ⋯
+                                        </button>
+                                      )}
+                                    </div>
                                   </div>
 
                                   <div
@@ -1657,11 +1851,15 @@ export function SplitProjectWorkspace({
                                       />
                                     ))}
 
-                                    {!hasDates ? (
+                                    {isInactive ? (
+                                      <span className="outside muted-inactive">
+                                        {isTrashed ? '已移至垃圾桶' : '已取消（不列入排程）'}
+                                      </span>
+                                    ) : !hasDates ? (
                                       <button
                                         type="button"
                                         className="outside after"
-                                        onClick={() => onInspectTask(task)}
+                                        onClick={() => onInspectTask(task, 'dates')}
                                       >
                                         設定日期 ↗
                                       </button>

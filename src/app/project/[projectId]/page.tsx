@@ -16,7 +16,12 @@ import {
   type SplitReceiptUndo,
   type SwitcherProjectItem,
 } from '@/components/SplitProjectWorkspace';
-import { TaskInspectorDrawer } from '@/components/TaskInspectorDrawer';
+import {
+  TaskInspectorDrawer,
+  type DrawerPart,
+  type TaskSaveResult,
+  type UnifiedTaskSavePayload,
+} from '@/components/TaskInspectorDrawer';
 import {
   addDays,
   avatarColorFor,
@@ -36,16 +41,19 @@ import {
   type ImpactedTaskItem,
 } from '@/lib/dependencies';
 import {
+  computeValidCompletionStats,
   formatShortMemberName,
   formatTaskAssignees,
   getMemberInitial,
   getTaskAssigneeIds,
+  resolveMemberDisplayName,
   type MemberRecord,
   type MemberRoleType,
   type PlanMilestone,
   type ProgressStatus,
   type ProjectSnapshot,
   type SubtaskRecord,
+  type TaskLifecycleState,
   type TaskRecord,
 } from '@/lib/types';
 
@@ -151,6 +159,16 @@ export default function ProjectHomePage() {
   const [completedSectionOpen, setCompletedSectionOpen] = useState<boolean>(false);
   const [togglingTaskIds, setTogglingTaskIds] = useState<Record<string, boolean>>({});
   const [openTaskId, setOpenTaskId] = useState<string | null>(null);
+  const [openDrawerMode, setOpenDrawerMode] = useState<'create' | 'edit' | null>(null);
+  const [openDrawerPart, setOpenDrawerPart] = useState<DrawerPart>('');
+  const [createDrawerContext, setCreateDrawerContext] = useState<{
+    title?: string;
+    milestoneId?: string;
+    startDate?: string;
+    dueDate?: string;
+    assigneeIds?: string[];
+    subtaskTitles?: string[];
+  }>();
   const [memberDrawerOpen, setMemberDrawerOpen] = useState(false);
   const [milestoneOverviewOpen, setMilestoneOverviewOpen] = useState(false);
   const [milestoneDrawerId, setMilestoneDrawerId] = useState<string | null>(null);
@@ -894,6 +912,484 @@ export default function ProjectHomePage() {
     } catch {
       setSaveState('error');
       setFeedback('新增工作失敗，請稍後再試。');
+      return false;
+    }
+  }
+
+  function openTaskDrawer(task: TaskRecord, part: DrawerPart = '') {
+    setCreateDrawerContext(undefined);
+    setOpenTaskId(task.id);
+    setOpenDrawerPart(part);
+    setOpenDrawerMode('edit');
+  }
+
+  function openCreateTaskDrawer(ctx?: {
+    title?: string;
+    milestoneId?: string;
+    startDate?: string;
+    dueDate?: string;
+    assigneeIds?: string[];
+    subtaskTitles?: string[];
+  }) {
+    setOpenTaskId(null);
+    setOpenDrawerPart('');
+    setCreateDrawerContext(ctx);
+    setOpenDrawerMode('create');
+  }
+
+  function closeTaskDrawer() {
+    setOpenDrawerMode(null);
+    setOpenTaskId(null);
+    setCreateDrawerContext(undefined);
+  }
+
+  async function patchTaskFieldStrict(
+    taskId: string,
+    field: PatchableField,
+    expectedVersion: number,
+    value: string | null
+  ): Promise<{ ok: boolean; error?: string }> {
+    const res = await fetch(`/api/projects/${projectId}/tasks/${taskId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ field, expectedVersion, value }),
+    });
+    if (res.status === 401 || res.status === 403) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
+      if (err.code === 'forbidden_pm_only_field') {
+        return { ok: false, error: err.error || '僅 PM 可修改此欄位。' };
+      }
+      accessDeniedRef.current = true;
+      setAccessDenied({
+        status: res.status,
+        message: err.error || '存取已失效或邀請已被撤銷。',
+      });
+      return { ok: false, error: err.error || '權限不足' };
+    }
+    if (res.status === 409) {
+      return { ok: false, error: '此任務剛被其他人更新，已保留你的輸入內容，請重新確認後再儲存。' };
+    }
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      return { ok: false, error: err.error || '儲存失敗，系統已保留你輸入的內容，請重試。' };
+    }
+    return { ok: true };
+  }
+
+  async function handleSaveUnifiedTaskDraft(
+    payload: UnifiedTaskSavePayload
+  ): Promise<TaskSaveResult> {
+    if (!snapshot) return { ok: false, error: '專案資料尚未載入。' };
+    setSaveState('saving');
+    setFeedback('');
+
+    try {
+      if (openDrawerMode === 'create') {
+        const res = await fetch(`/api/projects/${projectId}/tasks`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: payload.title.trim(),
+            startDate: payload.startDate,
+            dueDate: payload.dueDate,
+            assigneeMemberId: payload.assigneeIds[0] || null,
+            milestoneId: payload.milestoneId,
+          }),
+        });
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          setSaveState('error');
+          return { ok: false, error: err.error || '建立任務失敗，已保留輸入內容。' };
+        }
+        const data = (await res.json().catch(() => ({}))) as { task?: TaskRecord };
+        const created = data.task;
+        if (!created) {
+          setSaveState('error');
+          return { ok: false, error: '建立任務回傳格式異常，請重試。' };
+        }
+
+        if (payload.progressStatus !== 'todo') {
+          const stRes = await patchTaskFieldStrict(
+            created.id,
+            'progress_status',
+            created.progress_status_version ?? 1,
+            payload.progressStatus
+          );
+          if (!stRes.ok) {
+            setSaveState('error');
+            return stRes;
+          }
+        }
+
+        if (payload.description.trim()) {
+          await patchTaskFieldStrict(
+            created.id,
+            'progress_note',
+            created.progress_note_version ?? 1,
+            payload.description.trim()
+          );
+        }
+
+        for (const subTitle of payload.initialSubtasks ?? []) {
+          const clean = subTitle.trim();
+          if (!clean) continue;
+          await fetch(`/api/projects/${projectId}/tasks/${created.id}/subtasks`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: clean, clientRequestId: makeUuid() }),
+          });
+        }
+
+        const curPlan = snapshot.project.plan_json;
+        const nextTaskAssignees = {
+          ...(curPlan.taskAssignees ?? {}),
+          ...(payload.assigneeIds.length > 0 ? { [created.id]: payload.assigneeIds } : {}),
+        };
+        const nextTaskStates: Record<string, TaskLifecycleState> = {
+          ...(curPlan.taskStates ?? {}),
+          ...(payload.description.trim() ? { [created.id]: { description: payload.description.trim() } } : {}),
+        };
+        const nextNicknames = payload.memberNicknames ?? curPlan.memberNicknames ?? {};
+
+        if (
+          isPm &&
+          (payload.assigneeIds.length > 0 ||
+            payload.description.trim() ||
+            payload.memberNicknames)
+        ) {
+          const planRes = await fetch(`/api/projects/${projectId}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              planJson: {
+                ...curPlan,
+                taskAssignees: nextTaskAssignees,
+                taskStates: nextTaskStates,
+                memberNicknames: nextNicknames,
+              },
+            }),
+          });
+          if (!planRes.ok) {
+            setSaveState('error');
+            return { ok: false, error: '儲存任務詳細資訊失敗，請重試。' };
+          }
+        }
+
+        setSaveState('saved');
+        setFeedback(`已建立任務「${payload.title.trim()}」。`);
+        await fetchSnapshot();
+        return { ok: true };
+      }
+
+      // Edit mode
+      const target = snapshot.tasks.find((t) => t.id === openTaskId);
+      if (!target) {
+        setSaveState('error');
+        return { ok: false, error: '找不到要編輯的任務。' };
+      }
+
+      if (isPm && payload.title.trim() !== target.title) {
+        const r = await patchTaskFieldStrict(
+          target.id,
+          'title',
+          baselinesRef.current[target.id]?.title ?? target.title_version,
+          payload.title.trim()
+        );
+        if (!r.ok) {
+          setSaveState('error');
+          return r;
+        }
+      }
+
+      if (payload.progressStatus !== target.progress_status) {
+        const r = await patchTaskFieldStrict(
+          target.id,
+          'progress_status',
+          baselinesRef.current[target.id]?.progress_status ?? target.progress_status_version,
+          payload.progressStatus
+        );
+        if (!r.ok) {
+          setSaveState('error');
+          return r;
+        }
+      }
+
+      if (isPm && (payload.startDate ?? null) !== (target.start_date ?? null)) {
+        const r = await patchTaskFieldStrict(
+          target.id,
+          'start_date',
+          baselinesRef.current[target.id]?.start_date ?? target.start_date_version,
+          payload.startDate
+        );
+        if (!r.ok) {
+          setSaveState('error');
+          return r;
+        }
+      }
+
+      const dueChanged = (payload.dueDate ?? null) !== (target.due_date ?? null);
+      if (isPm && dueChanged) {
+        const r = await patchTaskFieldStrict(
+          target.id,
+          'due_date',
+          baselinesRef.current[target.id]?.due_date ?? target.due_date_version,
+          payload.dueDate
+        );
+        if (!r.ok) {
+          setSaveState('error');
+          return r;
+        }
+      }
+
+      const primaryId = payload.assigneeIds[0] ?? null;
+      if (isPm && primaryId !== (target.assignee_member_id ?? null)) {
+        const r = await patchTaskFieldStrict(
+          target.id,
+          'assignee_member_id',
+          baselinesRef.current[target.id]?.assignee_member_id ?? target.assignee_version,
+          primaryId
+        );
+        if (!r.ok) {
+          setSaveState('error');
+          return r;
+        }
+      }
+
+      if (isPm && (payload.milestoneId ?? null) !== (target.milestone_id ?? null)) {
+        const r = await patchTaskFieldStrict(
+          target.id,
+          'milestone_id',
+          1,
+          payload.milestoneId
+        );
+        if (!r.ok) {
+          setSaveState('error');
+          return r;
+        }
+      }
+
+      const curPlan = snapshot.project.plan_json;
+      const curState = curPlan.taskStates?.[target.id] ?? {};
+      const prevDesc = curState.description ?? target.progress_note ?? '';
+      if (!isPm && payload.description !== prevDesc) {
+        const r = await patchTaskFieldStrict(
+          target.id,
+          'progress_note',
+          baselinesRef.current[target.id]?.progress_note ?? target.progress_note_version,
+          payload.description
+        );
+        if (!r.ok) {
+          setSaveState('error');
+          return r;
+        }
+      }
+
+      const prevIds = getTaskAssigneeIds(target, curPlan.taskAssignees);
+      const assigneesChanged = JSON.stringify(prevIds) !== JSON.stringify(payload.assigneeIds);
+      const nicknamesChanged = Boolean(
+        payload.memberNicknames &&
+          JSON.stringify(payload.memberNicknames) !== JSON.stringify(curPlan.memberNicknames ?? {})
+      );
+      const descChanged = payload.description !== (curState.description ?? '');
+
+      if (isPm && (assigneesChanged || nicknamesChanged || descChanged)) {
+        const nextTaskAssignees = {
+          ...(curPlan.taskAssignees ?? {}),
+          [target.id]: payload.assigneeIds,
+        };
+        const nextTaskStates: Record<string, TaskLifecycleState> = {
+          ...(curPlan.taskStates ?? {}),
+          [target.id]: {
+            ...curState,
+            description: payload.description,
+          },
+        };
+        const planRes = await fetch(`/api/projects/${projectId}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            planJson: {
+              ...curPlan,
+              taskAssignees: nextTaskAssignees,
+              taskStates: nextTaskStates,
+              memberNicknames: payload.memberNicknames ?? curPlan.memberNicknames ?? {},
+            },
+          }),
+        });
+        if (!planRes.ok) {
+          setSaveState('error');
+          return { ok: false, error: '儲存失敗，已保留輸入內容，請重試。' };
+        }
+      }
+
+      if (dueChanged && payload.dueDate) {
+        setReceiptUndo({
+          message: `已更新「${payload.title.trim()}」至 ${formatMD(payload.dueDate)}。`,
+          taskId: target.id,
+          prevStartDate: target.start_date,
+          prevDueDate: target.due_date,
+        });
+      }
+
+      setSaveState('saved');
+      setFeedback(`已儲存「${payload.title.trim()}」的變更。`);
+      await fetchSnapshot();
+      return { ok: true };
+    } catch {
+      setSaveState('error');
+      return { ok: false, error: '網路連線中斷，系統已保留你的輸入內容，請重試。' };
+    }
+  }
+
+  async function handleCancelTask(
+    task: TaskRecord,
+    reason: string,
+    linkedTaskIds: string[]
+  ): Promise<TaskSaveResult> {
+    if (!snapshot || !isPm) return { ok: false, error: '僅 PM 可取消任務。' };
+    setSaveState('saving');
+    try {
+      const curPlan = snapshot.project.plan_json;
+      const nextStates: Record<string, TaskLifecycleState> = {
+        ...(curPlan.taskStates ?? {}),
+        [task.id]: {
+          ...(curPlan.taskStates?.[task.id] ?? {}),
+          cancelled: true,
+          cancelReason: reason,
+          trashed: false,
+        },
+      };
+      for (const linkedId of linkedTaskIds) {
+        nextStates[linkedId] = {
+          ...(curPlan.taskStates?.[linkedId] ?? {}),
+          cancelled: true,
+          cancelReason: reason ? `連帶取消：${reason}` : '連帶取消',
+          trashed: false,
+        };
+      }
+      const res = await fetch(`/api/projects/${projectId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          planJson: {
+            ...curPlan,
+            taskStates: nextStates,
+          },
+        }),
+      });
+      if (!res.ok) {
+        setSaveState('error');
+        return { ok: false, error: '取消任務失敗，請重試。' };
+      }
+      const stats = computeValidCompletionStats(snapshot.tasks, nextStates);
+      setSaveState('saved');
+      setFeedback(
+        `已取消「${task.title}」${linkedTaskIds.length > 0 ? `（含 ${linkedTaskIds.length} 項關聯任務）` : ''}；目前完成率計算為 ${stats.done} / ${stats.total}。`
+      );
+      await fetchSnapshot();
+      return { ok: true };
+    } catch {
+      setSaveState('error');
+      return { ok: false, error: '網路中斷，取消任務失敗。' };
+    }
+  }
+
+  async function handleTrashTask(task: TaskRecord): Promise<TaskSaveResult> {
+    if (!snapshot || !isPm) return { ok: false, error: '僅 PM 可將任務移至垃圾桶。' };
+    setSaveState('saving');
+    try {
+      const curPlan = snapshot.project.plan_json;
+      const nextStates: Record<string, TaskLifecycleState> = {
+        ...(curPlan.taskStates ?? {}),
+        [task.id]: {
+          ...(curPlan.taskStates?.[task.id] ?? {}),
+          trashed: true,
+          trashedAt: new Date().toISOString(),
+        },
+      };
+      const res = await fetch(`/api/projects/${projectId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          planJson: {
+            ...curPlan,
+            taskStates: nextStates,
+          },
+        }),
+      });
+      if (!res.ok) {
+        setSaveState('error');
+        return { ok: false, error: '移至垃圾桶失敗，請重試。' };
+      }
+      setSaveState('saved');
+      setFeedback(`已將「${task.title}」移至垃圾桶，可隨時於垃圾桶檢視還原。`);
+      await fetchSnapshot();
+      return { ok: true };
+    } catch {
+      setSaveState('error');
+      return { ok: false, error: '網路中斷，移至垃圾桶失敗。' };
+    }
+  }
+
+  async function handleRestoreTask(task: TaskRecord): Promise<void> {
+    if (!snapshot || !isPm) return;
+    setSaveState('saving');
+    try {
+      const curPlan = snapshot.project.plan_json;
+      const cur = curPlan.taskStates?.[task.id] ?? {};
+      const nextStates: Record<string, TaskLifecycleState> = {
+        ...(curPlan.taskStates ?? {}),
+        [task.id]: {
+          ...cur,
+          cancelled: false,
+          trashed: false,
+          trashedAt: undefined,
+        },
+      };
+      const res = await fetch(`/api/projects/${projectId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          planJson: {
+            ...curPlan,
+            taskStates: nextStates,
+          },
+        }),
+      });
+      if (!res.ok) {
+        setSaveState('error');
+        setFeedback('還原任務失敗，請重試。');
+        return;
+      }
+      const stats = computeValidCompletionStats(snapshot.tasks, nextStates);
+      setSaveState('saved');
+      setFeedback(`已還原「${task.title}」；目前完成率計算為 ${stats.done} / ${stats.total}。`);
+      await fetchSnapshot();
+    } catch {
+      setSaveState('error');
+      setFeedback('網路中斷，還原任務失敗。');
+    }
+  }
+
+  async function handleAddSubtaskDirect(taskId: string, title: string): Promise<boolean> {
+    const clean = title.trim();
+    if (!clean) return false;
+    setSaveState('saving');
+    try {
+      const res = await fetch(`/api/projects/${projectId}/tasks/${taskId}/subtasks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: clean, clientRequestId: makeUuid() }),
+      });
+      if (!res.ok) {
+        setSaveState('error');
+        return false;
+      }
+      setSaveState('saved');
+      await fetchSnapshot();
+      return true;
+    } catch {
+      setSaveState('error');
       return false;
     }
   }
@@ -1682,7 +2178,9 @@ export default function ProjectHomePage() {
         receiptUndo={receiptUndo}
         onDismissReceipt={() => setReceiptUndo(null)}
         onUndoReceipt={(undo) => void handleUndoReceipt(undo)}
-        onInspectTask={(task) => setOpenTaskId(task.id)}
+        onInspectTask={(task, part) => openTaskDrawer(task, part ?? '')}
+        onOpenCreateTaskDrawer={(ctx) => openCreateTaskDrawer(ctx)}
+        onRestoreTask={(task) => void handleRestoreTask(task)}
         onOpenDelayRescue={(task) => setRescueTask(task)}
         onTriggerDeliver={(task) => setPendingDeliveryTaskId(task.id)}
         onReopenTask={(task) => void submitTaskFieldPatch(task, 'progress_status', 'todo')}
@@ -1723,99 +2221,54 @@ export default function ProjectHomePage() {
         onOpenMilestoneOverview={() => setMilestoneOverviewOpen(true)}
       />
 
-
-
-
-      {/* ===== L3: 統一右側任務詳情抽屜（列表／甘特圖／警報皆進同一層） ===== */}
-      {inspectedTask && (
+      {/* ===== L3: 統一右側任務詳情抽屜（建立 / 編輯 / 負責人 / 排程 / 取消與刪除） ===== */}
+      {(openDrawerMode === 'create' || Boolean(inspectedTask)) && (
         <TaskInspectorDrawer
-          task={inspectedTask}
-          subtasks={snapshot.subtasks.filter((s) => s.task_id === inspectedTask.id)}
+          mode={openDrawerMode === 'create' ? 'create' : 'edit'}
+          task={openDrawerMode === 'create' ? null : inspectedTask}
+          taskIndex={
+            openDrawerMode === 'create' || !inspectedTask
+              ? snapshot.tasks.length
+              : Math.max(0, snapshot.tasks.findIndex((t) => t.id === inspectedTask.id))
+          }
+          subtasks={
+            openDrawerMode === 'create' || !inspectedTask
+              ? []
+              : snapshot.subtasks.filter((s) => s.task_id === inspectedTask.id)
+          }
           assignees={snapshot.assignees}
-          assigneeById={assigneeById}
           taskAssignees={taskAssignees}
           dependencies={dependencies}
           allTasks={snapshot.tasks}
           phases={phases}
           milestones={validMilestones}
+          taskStates={snapshot.project.plan_json?.taskStates ?? {}}
           memberRoles={memberRoles}
+          memberNicknames={snapshot.project.plan_json?.memberNicknames ?? {}}
+          actorMemberId={snapshot.actor.memberId}
           isPm={isPm}
           today={today}
-          saveState={saveState}
-          titleDraft={titleDrafts[inspectedTask.id] ?? inspectedTask.title}
-          startDateDraft={startDateDrafts[inspectedTask.id] ?? inspectedTask.start_date ?? ''}
-          dueDateDraft={dueDateDrafts[inspectedTask.id] ?? inspectedTask.due_date ?? ''}
-          progressNoteDraft={
-            progressNoteDrafts[inspectedTask.id] ?? inspectedTask.progress_note ?? ''
+          initialPart={openDrawerPart}
+          initialContext={createDrawerContext}
+          onClose={closeTaskDrawer}
+          onSaveTaskDraft={handleSaveUnifiedTaskDraft}
+          onCancelTask={isPm ? handleCancelTask : undefined}
+          onTrashTask={isPm ? handleTrashTask : undefined}
+          onRestoreTask={
+            isPm
+              ? async (t) => {
+                  await handleRestoreTask(t);
+                  return { ok: true };
+                }
+              : undefined
           }
-          blockerDraft={blockerDrafts[inspectedTask.id] ?? ''}
-          isBlockerEditing={blockerEditingId === inspectedTask.id}
-          isAddingSubtask={addingSubtaskFor === inspectedTask.id}
-          pendingSubtask={pendingSubtasks[inspectedTask.id]}
-          isToggling={Boolean(togglingTaskIds[inspectedTask.id])}
-          onClose={() => setOpenTaskId(null)}
-          onSelectTask={(tid) => setOpenTaskId(tid)}
-          onOpenDelayRescue={(task) => setRescueTask(task)}
-          onTriggerDeliver={(task) => setPendingDeliveryTaskId(task.id)}
-          onChangeTitleDraft={(val) => {
-            dirtyRef.current.title[inspectedTask.id] = true;
-            setTitleDrafts((p) => ({ ...p, [inspectedTask.id]: val }));
-          }}
-          onSaveTitle={() =>
-            void submitTaskFieldPatch(
-              inspectedTask,
-              'title',
-              titleDrafts[inspectedTask.id] ?? ''
-            )
-          }
-          onChangeStartDateDraft={(val) => {
-            dirtyRef.current.start_date[inspectedTask.id] = true;
-            setStartDateDrafts((p) => ({ ...p, [inspectedTask.id]: val }));
-          }}
-          onSaveStartDate={() =>
-            void handleSaveDateWithCascadeCheck(
-              inspectedTask,
-              'start_date',
-              startDateDrafts[inspectedTask.id] ?? ''
-            )
-          }
-          onChangeDueDateDraft={(val) => {
-            dirtyRef.current.due_date[inspectedTask.id] = true;
-            setDueDateDrafts((p) => ({ ...p, [inspectedTask.id]: val }));
-          }}
-          onSaveDueDate={() =>
-            void handleSaveDateWithCascadeCheck(
-              inspectedTask,
-              'due_date',
-              dueDateDrafts[inspectedTask.id] ?? ''
-            )
-          }
-          onUpdateAssignees={(ids) =>
-            void handleUpdateTaskAssignees(inspectedTask, ids)
-          }
-          onChangeMilestone={(msId) =>
-            void submitTaskFieldPatch(inspectedTask, 'milestone_id', msId)
-          }
-          onPatchField={(field, val) =>
-            void submitTaskFieldPatch(inspectedTask, field, val)
-          }
-          onStartBlockerEdit={() => setBlockerEditingId(inspectedTask.id)}
-          onCancelBlockerEdit={() => setBlockerEditingId(null)}
-          onChangeBlockerDraft={(val) => {
-            dirtyRef.current.blocker[inspectedTask.id] = true;
-            setBlockerDrafts((p) => ({ ...p, [inspectedTask.id]: val }));
-          }}
-          onChangeProgressNoteDraft={(val) => {
-            dirtyRef.current.progress_note[inspectedTask.id] = true;
-            setProgressNoteDrafts((p) => ({ ...p, [inspectedTask.id]: val }));
-          }}
           onToggleSubtask={(st) => void handleToggleSubtask(st)}
-          onStartAddSubtask={() => setAddingSubtaskFor(inspectedTask.id)}
-          onCancelAddSubtask={() => setAddingSubtaskFor(null)}
-          onChangeSubtaskDraft={(val) =>
-            handlePendingSubtaskInput(inspectedTask.id, val)
-          }
-          onSubmitAddSubtask={(e) => void handleAddSubtask(e, inspectedTask.id)}
+          onAddSubtask={handleAddSubtaskDirect}
+          onOpenDelayRescue={(task) => setRescueTask(task)}
+          onSelectTask={(tid, part = '') => {
+            const found = snapshot.tasks.find((t) => t.id === tid);
+            if (found) openTaskDrawer(found, part);
+          }}
         />
       )}
 

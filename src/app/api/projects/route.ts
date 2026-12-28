@@ -33,7 +33,7 @@ export async function GET(request: NextRequest) {
     admin
       .from('projects')
       .select(
-        'id, name, purpose, deadline, deadline_label, planned, owner_user_id, created_at, updated_at'
+        'id, name, purpose, deadline, deadline_label, planned, owner_user_id, plan_json, created_at, updated_at'
       )
       .eq('owner_user_id', pm.userId)
       .order('created_at', { ascending: false }),
@@ -60,15 +60,24 @@ export async function GET(request: NextRequest) {
     return Boolean(pj.googleMembers?.[pm.userId]?.memberId);
   });
 
+  const taskStateByProject = new Map<string, ReturnType<typeof normalizePlanJson>['taskStates']>();
+  for (const p of [...ownedRows, ...joinedFiltered]) {
+    const pj = normalizePlanJson(p.plan_json);
+    taskStateByProject.set(p.id, pj.taskStates);
+  }
+
   const allIds = [...ownedRows.map((p) => p.id), ...joinedFiltered.map((p) => p.id)];
   const summaryMap = new Map<string, { overdueCount: number; activeTaskCount: number }>();
   if (allIds.length > 0) {
     const today = todayIso();
     const { data: taskRows } = await admin
       .from('tasks')
-      .select('project_id, progress_status, due_date')
+      .select('id, project_id, progress_status, due_date')
+      .is('archived_at', null)
       .in('project_id', allIds);
     for (const row of taskRows ?? []) {
+      const pStates = taskStateByProject.get(row.project_id);
+      if (pStates?.[row.id]?.cancelled || pStates?.[row.id]?.trashed) continue;
       const cur = summaryMap.get(row.project_id) ?? {
         overdueCount: 0,
         activeTaskCount: 0,
@@ -86,7 +95,15 @@ export async function GET(request: NextRequest) {
   const projects = ownedRows.map((p) => {
     const stats = summaryMap.get(p.id) ?? { overdueCount: 0, activeTaskCount: 0 };
     return {
-      ...p,
+      id: p.id,
+      name: p.name,
+      purpose: p.purpose,
+      deadline: p.deadline,
+      deadline_label: p.deadline_label,
+      planned: p.planned,
+      owner_user_id: p.owner_user_id,
+      created_at: p.created_at,
+      updated_at: p.updated_at,
       overdueCount: stats.overdueCount,
       activeTaskCount: stats.activeTaskCount,
     };

@@ -125,7 +125,7 @@ export async function GET(
     invitations = invRes.data ?? [];
   }
 
-  // Strip shareCode & googleMembers emails from non-PM actors
+  // Strip shareCode & googleMembers emails from non-PM actors, while keeping member-safe nicknames & task lifecycle states
   const visiblePlanJson =
     auth.actor.role === 'pm'
       ? planJson
@@ -135,9 +135,35 @@ export async function GET(
           dependencies: planJson.dependencies,
           taskAssignees: planJson.taskAssignees,
           memberRoles: planJson.memberRoles,
+          memberNicknames: planJson.memberNicknames,
+          taskStates: planJson.taskStates,
           wbsNodes: planJson.wbsNodes,
           projectType: planJson.projectType,
         };
+
+  const emailByMemberId = new Map<string, string>();
+  if (planJson.googleMembers) {
+    for (const gm of Object.values(planJson.googleMembers)) {
+      if (gm.memberId && gm.email) {
+        emailByMemberId.set(gm.memberId, gm.email);
+      }
+    }
+  }
+
+  const enrichedAssignees = (assigneesRes.data ?? []).map((a) => {
+    const gmEmail = emailByMemberId.get(a.id);
+    const fallbackEmail =
+      a.role === 'pm' && auth.actor.role === 'pm'
+        ? auth.actor.email
+        : a.display_name.includes('@')
+          ? a.display_name
+          : undefined;
+    const resolvedEmail = gmEmail || fallbackEmail;
+    return {
+      ...a,
+      ...(resolvedEmail ? { email: resolvedEmail } : {}),
+    };
+  });
 
   const normalizedProject = {
     ...projRes.data,
@@ -164,7 +190,7 @@ export async function GET(
               expiresAt: auth.actor.expiresAt,
             },
       project: normalizedProject,
-      assignees: assigneesRes.data ?? [],
+      assignees: enrichedAssignees,
       tasks: tasksRes.data ?? [],
       subtasks: subtasksRes.data ?? [],
       ...(auth.actor.role === 'pm' ? { members, invitations } : {}),

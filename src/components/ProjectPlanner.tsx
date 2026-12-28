@@ -12,6 +12,12 @@ import {
   IconX,
 } from '@/components/Icons';
 import { SharedWbsGanttSheet } from '@/components/SharedWbsGanttSheet';
+import {
+  TaskInspectorDrawer,
+  type DrawerPart,
+  type TaskSaveResult,
+  type UnifiedTaskSavePayload,
+} from '@/components/TaskInspectorDrawer';
 import { addDays, diffDays, formatMD, todayIso } from '@/lib/dates';
 import {
   computeCascadeImpact,
@@ -29,6 +35,7 @@ import {
 } from '@/lib/plan-diagnostics';
 import {
   getTaskAssigneeIds,
+  isTaskExcludedFromStats,
   type AssigneeOption,
   type MemberRoleType,
   type PlanMilestone,
@@ -36,6 +43,7 @@ import {
   type ProjectRecord,
   type ProjectSnapshot,
   type SubtaskRecord,
+  type TaskLifecycleState,
   type TaskRecord,
   type WbsNode,
 } from '@/lib/types';
@@ -177,9 +185,29 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
   const [dependencies, setDependencies] = useState<Record<string, string[]>>({});
   const [taskAssignees, setTaskAssignees] = useState<Record<string, string[]>>({});
   const [memberRoles, setMemberRoles] = useState<Record<string, MemberRoleType>>({});
+  const [memberNicknames, setMemberNicknames] = useState<Record<string, string>>({});
+  const [taskStates, setTaskStates] = useState<Record<string, TaskLifecycleState>>({});
+  const [actorMemberId, setActorMemberId] = useState<string | null>('local-pm');
   const [assignees, setAssignees] = useState<AssigneeOption[]>([
     { id: 'local-pm', display_name: '我（PM）', role: 'pm', specialty: '專案協調與驗收' },
   ]);
+
+  // Unified Task Drawer state inside Planner (Step 02 / 03 / 04)
+  const [drawerMode, setDrawerMode] = useState<'create' | 'edit' | null>(null);
+  const [drawerTaskId, setDrawerTaskId] = useState<string | null>(null);
+  const [drawerPart, setDrawerPart] = useState<DrawerPart>('');
+  const [drawerCreateCtx, setDrawerCreateCtx] = useState<{
+    title?: string;
+    milestoneId?: string;
+    startDate?: string;
+    dueDate?: string;
+    assigneeIds?: string[];
+    subtaskTitles?: string[];
+  }>();
+
+  // Baseline snapshot refs so editing a published project buffers draft edits safely until submitted
+  const initialTasksRef = useRef<Map<string, TaskRecord>>(new Map());
+  const initialSubtasksRef = useRef<Set<string>>(new Set());
 
   // Step 02 UI selections & collapsible WBS state
   const [selPhaseId, setSelPhaseId] = useState<string>('');
@@ -285,7 +313,14 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     setDependencies(pj?.dependencies ?? {});
     setTaskAssignees(pj?.taskAssignees ?? {});
     setMemberRoles(pj?.memberRoles ?? {});
+    setMemberNicknames(pj?.memberNicknames ?? {});
+    setTaskStates(pj?.taskStates ?? {});
     setWbsNodes(pj?.wbsNodes ?? {});
+    setActorMemberId(
+      snap.actor?.memberId ??
+        (snap.assignees ?? []).find((a) => a.role === 'pm')?.id ??
+        null
+    );
     if (
       pj?.projectType === 'pilot' ||
       pj?.projectType === 'launch' ||
@@ -295,8 +330,12 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     ) {
       setProjectType(pj.projectType);
     }
-    setTasks(snap.tasks ?? []);
-    setSubtasks(snap.subtasks ?? []);
+    const loadedTasks = snap.tasks ?? [];
+    const loadedSubs = snap.subtasks ?? [];
+    initialTasksRef.current = new Map(loadedTasks.map((t) => [t.id, t]));
+    initialSubtasksRef.current = new Set(loadedSubs.map((s) => s.id));
+    setTasks(loadedTasks);
+    setSubtasks(loadedSubs);
     setAssignees(snap.assignees ?? []);
     setBuiltGoalSignature((p.purpose || p.deliverable || p.name || '').trim());
     setMaxVisitedStep(4);
@@ -410,12 +449,15 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     dependencies?: Record<string, string[]>;
     taskAssignees?: Record<string, string[]>;
     memberRoles?: Record<string, MemberRoleType>;
+    memberNicknames?: Record<string, string>;
+    taskStates?: Record<string, TaskLifecycleState>;
     wbsNodes?: Record<string, WbsNode[]>;
     projectType?: ProjectTemplateType;
     planned?: boolean;
     noDeadline?: boolean;
     deadline?: string;
     labelPrefix?: string;
+    forcePersist?: boolean;
   }): Promise<{ id: string | null; isLocalOnly: boolean }> {
     const trimmedName = (overrides?.name ?? name).trim() || goal.trim().slice(0, 28);
     if (!trimmedName) {
@@ -428,6 +470,12 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
       return { id: activeProjectId || 'local-preview', isLocalOnly: true };
     }
 
+    // Do NOT overwrite an already-published project just from auto-save / switching to Step 4 Preview
+    if (planned && !overrides?.forcePersist) {
+      markSaved(overrides?.labelPrefix || '草稿暫存（未覆蓋已發布計畫）');
+      return { id: activeProjectId, isLocalOnly: false };
+    }
+
     const effNoDl = overrides?.noDeadline ?? noDeadline;
     const effDl = effNoDl ? null : (overrides?.deadline ?? deadline).trim() || null;
     const planJsonPayload = {
@@ -436,6 +484,8 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
       dependencies: overrides?.dependencies ?? dependencies,
       taskAssignees: overrides?.taskAssignees ?? taskAssignees,
       memberRoles: overrides?.memberRoles ?? memberRoles,
+      memberNicknames: overrides?.memberNicknames ?? memberNicknames,
+      taskStates: overrides?.taskStates ?? taskStates,
       wbsNodes: overrides?.wbsNodes ?? wbsNodes,
       projectType: overrides?.projectType ?? projectType,
     };
@@ -518,18 +568,20 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
         window.clearTimeout(wbsSaveTimerRef.current);
       }
       wbsSaveTimerRef.current = window.setTimeout(() => {
-        if (!localPreviewMode && activeProjectId) {
+        if (!localPreviewMode && !planned && activeProjectId) {
           void saveProjectMeta({
             ...(nextWbsNodes ? { wbsNodes: nextWbsNodes } : {}),
             ...(nextPhases ? { phases: nextPhases } : {}),
             ...(nextMiles ? { milestones: nextMiles } : {}),
             labelPrefix: '已自動儲存',
           });
+        } else if (planned) {
+          markSaved('草稿暫存');
         }
       }, 450);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [activeProjectId, localPreviewMode]
+    [activeProjectId, localPreviewMode, planned]
   );
 
   // Convert GeneratedWbsDraft into real Phases, Milestones, Tasks, Subtasks & recursive WbsNodes
@@ -1034,7 +1086,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
       (selMilestoneId && selMilestoneId !== UNGROUPED_MS_ID ? selMilestoneId : null);
 
     let created: TaskRecord | null = null;
-    if (!localPreviewMode && activeProjectId) {
+    if (!localPreviewMode && !planned && activeProjectId) {
       const res = await fetch(`/api/projects/${activeProjectId}/tasks`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1073,15 +1125,16 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
 
     setTasks((prev) => [...prev, created!]);
     if (!explicitTitle) setNewTaskTitle('');
+    if (planned) markSaved('草稿暫存');
     return created;
   }
 
   async function patchTaskRaw(
     task: TaskRecord,
-    field: 'title' | 'start_date' | 'due_date' | 'assignee_member_id' | 'milestone_id',
+    field: 'title' | 'start_date' | 'due_date' | 'assignee_member_id' | 'milestone_id' | 'progress_status',
     value: string
   ): Promise<TaskRecord | null> {
-    if (localPreviewMode || !activeProjectId) {
+    if (localPreviewMode || planned || !activeProjectId) {
       const nextVal = value === '' ? null : value;
       let updatedLocal: TaskRecord | null = null;
       setTasks((prev) =>
@@ -1089,12 +1142,13 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           if (t.id !== task.id) return t;
           updatedLocal = {
             ...t,
-            [field]: nextVal,
+            [field]: field === 'progress_status' ? (nextVal || 'todo') : nextVal,
             updated_at: new Date().toISOString(),
-          };
+          } as TaskRecord;
           return updatedLocal;
         })
       );
+      if (planned) markSaved('草稿暫存');
       return updatedLocal;
     }
 
@@ -1107,7 +1161,9 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
             ? task.due_date_version
             : field === 'assignee_member_id'
               ? task.assignee_version
-              : 1;
+              : field === 'progress_status'
+                ? task.progress_status_version
+                : 1;
 
     const res = await fetch(`/api/projects/${activeProjectId}/tasks/${task.id}`, {
       method: 'PATCH',
@@ -1163,7 +1219,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
       }
     }
     const updated = await patchTaskRaw(task, field, value);
-    if (updated) markSaved();
+    if (updated) markSaved(planned ? '草稿暫存' : '已儲存');
   }
 
   async function handleConfirmCascade(selectedItems: ImpactedTaskItem[]) {
@@ -1186,7 +1242,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
   }
 
   async function handleArchiveTask(taskId: string) {
-    if (!localPreviewMode && activeProjectId) {
+    if (!localPreviewMode && !planned && activeProjectId) {
       await fetch(`/api/projects/${activeProjectId}/tasks/${taskId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -1235,7 +1291,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     if (!title) return;
 
     let createdSub: SubtaskRecord | null = null;
-    if (!localPreviewMode && activeProjectId) {
+    if (!localPreviewMode && !planned && activeProjectId) {
       const res = await fetch(`/api/projects/${activeProjectId}/tasks/${taskId}/subtasks`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1325,7 +1381,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     setSubtasks((prev) =>
       prev.map((s) => (s.id === sub.id ? { ...s, completed: nextVal } : s))
     );
-    if (!localPreviewMode && activeProjectId) {
+    if (!localPreviewMode && !planned && activeProjectId) {
       await fetch(`/api/projects/${activeProjectId}/subtasks/${sub.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -1334,6 +1390,8 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           expectedCompletedVersion: sub.completed_version,
         }),
       });
+    } else if (planned) {
+      markSaved('草稿暫存');
     }
   }
 
@@ -1395,8 +1453,10 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     if ((task.assignee_member_id ?? '') !== primary) {
       await patchTaskRaw(task, 'assignee_member_id', primary);
     }
-    if (!localPreviewMode && activeProjectId) {
+    if (!localPreviewMode && !planned && activeProjectId) {
       await saveProjectMeta({ taskAssignees: nextMap });
+    } else if (planned) {
+      markSaved('草稿暫存');
     }
   }
 
@@ -1415,8 +1475,10 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
       nextDeps[taskId] = [...cur, predId];
     }
     setDependencies(nextDeps);
-    if (!localPreviewMode && activeProjectId) {
+    if (!localPreviewMode && !planned && activeProjectId) {
       await saveProjectMeta({ dependencies: nextDeps });
+    } else if (planned) {
+      markSaved('草稿暫存');
     }
   }
 
@@ -1427,8 +1489,10 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     if (filtered.length === 0) delete nextDeps[taskId];
     else nextDeps[taskId] = filtered;
     setDependencies(nextDeps);
-    if (!localPreviewMode && activeProjectId) {
+    if (!localPreviewMode && !planned && activeProjectId) {
       await saveProjectMeta({ dependencies: nextDeps });
+    } else if (planned) {
+      markSaved('草稿暫存');
     }
   }
 
@@ -1436,7 +1500,10 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     const me = assignees.find((a) => a.role === 'pm') || assignees[0];
     if (!me) return;
     const unassigned = tasks.filter(
-      (t) => t.progress_status !== 'done' && getTaskAssigneeIds(t, taskAssignees).length === 0
+      (t) =>
+        t.progress_status !== 'done' &&
+        !isTaskExcludedFromStats(t.id, taskStates) &&
+        getTaskAssigneeIds(t, taskAssignees).length === 0
     );
     if (unassigned.length === 0) return;
 
@@ -1446,8 +1513,10 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
       await patchTaskRaw(t, 'assignee_member_id', me.id);
     }
     setTaskAssignees(nextMap);
-    if (!localPreviewMode && activeProjectId) {
+    if (!localPreviewMode && !planned && activeProjectId) {
       await saveProjectMeta({ taskAssignees: nextMap });
+    } else if (planned) {
+      markSaved('草稿暫存');
     }
     setNoticeMsg({
       text: `已把 ${unassigned.length} 項尚未分工的任務先指派給「${me.display_name}」。`,
@@ -1462,7 +1531,9 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
         ? deadline
         : addDays(today, Math.max(14, tasks.length * 3));
     const span = Math.max(4, diffDays(today, targetEnd));
-    const openTasks = tasks.filter((t) => t.progress_status !== 'done');
+    const openTasks = tasks.filter(
+      (t) => t.progress_status !== 'done' && !isTaskExcludedFromStats(t.id, taskStates)
+    );
     if (openTasks.length === 0) return;
 
     // Distribute milestone dates + task start/due dates cleanly respecting milestones
@@ -1480,7 +1551,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     for (let i = 0; i < openTasks.length; i++) {
       const t = openTasks[i];
       const startOff = Math.floor((i * span) / openTasks.length);
-      let dueOff = Math.max(
+      const dueOff = Math.max(
         startOff + 1,
         Math.ceil(((i + 1) * span) / openTasks.length)
       );
@@ -1494,8 +1565,10 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
       const afterStart = await patchTaskRaw(t, 'start_date', nextStart);
       await patchTaskRaw(afterStart ?? t, 'due_date', nextDue);
     }
-    if (!localPreviewMode && activeProjectId) {
+    if (!localPreviewMode && !planned && activeProjectId) {
       await saveProjectMeta({ milestones: nextMiles });
+    } else if (planned) {
+      markSaved('草稿暫存');
     }
     setNoticeMsg({
       text: `已依目標期限（${formatMD(targetEnd)}）重排 ${openTasks.length} 項任務時程，且不晚於所屬里程碑。`,
@@ -1537,9 +1610,282 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     setNewMemberName('');
     setNewMemberSpecialty('');
     setShowAddMemberForm(false);
-    if (!localPreviewMode && activeProjectId) {
+    if (!localPreviewMode && !planned && activeProjectId) {
       await saveProjectMeta({ memberRoles: nextRoles });
+    } else if (planned) {
+      markSaved('草稿暫存');
     }
+  }
+
+  // Unified Task Drawer Handlers inside Planner (Step 02 / 03 / 04)
+  function openPlannerCreateDrawer(ctx?: {
+    title?: string;
+    milestoneId?: string;
+    startDate?: string;
+    dueDate?: string;
+    assigneeIds?: string[];
+    subtaskTitles?: string[];
+  }) {
+    setDrawerTaskId(null);
+    setDrawerPart('');
+    setDrawerCreateCtx(ctx);
+    setDrawerMode('create');
+  }
+
+  function openPlannerTaskDrawer(task: TaskRecord, part: DrawerPart = '') {
+    setDrawerCreateCtx(undefined);
+    setDrawerTaskId(task.id);
+    setDrawerPart(part);
+    setDrawerMode('edit');
+  }
+
+  function closePlannerDrawer() {
+    setDrawerMode(null);
+    setDrawerTaskId(null);
+    setDrawerCreateCtx(undefined);
+  }
+
+  async function handlePlannerSaveDrawerDraft(
+    payload: UnifiedTaskSavePayload
+  ): Promise<TaskSaveResult> {
+    if (drawerMode === 'create') {
+      const targetMsId = payload.milestoneId || null;
+      let created: TaskRecord | null = null;
+      if (!localPreviewMode && !planned && activeProjectId) {
+        const res = await fetch(`/api/projects/${activeProjectId}/tasks`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: payload.title.trim(),
+            milestoneId: targetMsId,
+            startDate: payload.startDate,
+            dueDate: payload.dueDate,
+            assigneeMemberId: payload.assigneeIds[0] || null,
+          }),
+        });
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          return { ok: false, error: err.error || '建立任務失敗，已保留輸入內容。' };
+        }
+        const data = (await res.json().catch(() => ({}))) as { task?: TaskRecord };
+        created = data.task ?? null;
+      }
+
+      if (!created) {
+        const nowIso = new Date().toISOString();
+        created = {
+          id: makeUuid(),
+          project_id: activeProjectId || 'local-preview',
+          milestone_id: targetMsId,
+          title: payload.title.trim(),
+          title_version: 1,
+          start_date: payload.startDate,
+          start_date_version: 1,
+          due_date: payload.dueDate,
+          due_date_version: 1,
+          assignee_member_id: payload.assigneeIds[0] || null,
+          assignee_version: 1,
+          progress_status: payload.progressStatus,
+          progress_status_version: 1,
+          progress_note: payload.description,
+          progress_note_version: 1,
+          blocker: '',
+          blocker_version: 1,
+          created_at: nowIso,
+          updated_at: nowIso,
+        };
+      }
+
+      const newSubs: SubtaskRecord[] = [];
+      const newNodes: WbsNode[] = [];
+      for (const subTitle of payload.initialSubtasks ?? []) {
+        const clean = subTitle.trim();
+        if (!clean) continue;
+        let subObj: SubtaskRecord | null = null;
+        if (!localPreviewMode && !planned && activeProjectId) {
+          const sRes = await fetch(
+            `/api/projects/${activeProjectId}/tasks/${created.id}/subtasks`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ title: clean, clientRequestId: makeUuid() }),
+            }
+          );
+          const sData = (await sRes.json().catch(() => ({}))) as { subtask?: SubtaskRecord };
+          if (sRes.ok && sData.subtask) subObj = sData.subtask;
+        }
+        if (!subObj) {
+          subObj = {
+            id: makeUuid(),
+            task_id: created.id,
+            project_id: activeProjectId || 'local-preview',
+            title: clean,
+            completed: false,
+            completed_version: 1,
+            updated_at: new Date().toISOString(),
+          };
+        }
+        newSubs.push(subObj);
+        newNodes.push({
+          id: `sub-${subObj.id}`,
+          subtaskId: subObj.id,
+          title: subObj.title,
+          done: false,
+        });
+      }
+
+      const nextTaskAssignees = {
+        ...taskAssignees,
+        ...(payload.assigneeIds.length > 0 ? { [created.id]: payload.assigneeIds } : {}),
+      };
+      const nextTaskStates: Record<string, TaskLifecycleState> = {
+        ...taskStates,
+        ...(payload.description.trim()
+          ? { [created.id]: { description: payload.description.trim() } }
+          : {}),
+      };
+      const nextNicknames = payload.memberNicknames ?? memberNicknames;
+      const nextWbs = newNodes.length > 0 ? { ...wbsNodes, [created.id]: newNodes } : wbsNodes;
+
+      setTasks((prev) => [...prev, created!]);
+      if (newSubs.length > 0) setSubtasks((prev) => [...prev, ...newSubs]);
+      if (newNodes.length > 0) setWbsNodes(nextWbs);
+      setTaskAssignees(nextTaskAssignees);
+      setTaskStates(nextTaskStates);
+      if (payload.memberNicknames) setMemberNicknames(nextNicknames);
+
+      if (!localPreviewMode && !planned && activeProjectId) {
+        await saveProjectMeta({
+          taskAssignees: nextTaskAssignees,
+          taskStates: nextTaskStates,
+          memberNicknames: nextNicknames,
+          wbsNodes: nextWbs,
+        });
+      } else {
+        markSaved(planned ? '草稿暫存' : '已新增任務');
+      }
+      setNoticeMsg({ text: `已建立任務「${created.title}」。`, tone: 'ok' });
+      return { ok: true };
+    }
+
+    const target = tasks.find((t) => t.id === drawerTaskId);
+    if (!target) return { ok: false, error: '找不到要更新的任務。' };
+
+    if (payload.title.trim() !== target.title) {
+      await patchTaskRaw(target, 'title', payload.title.trim());
+    }
+    if (payload.progressStatus !== target.progress_status) {
+      await patchTaskRaw(target, 'progress_status', payload.progressStatus);
+    }
+    if ((payload.startDate ?? null) !== (target.start_date ?? null)) {
+      await patchTaskRaw(target, 'start_date', payload.startDate || '');
+    }
+    if ((payload.dueDate ?? null) !== (target.due_date ?? null)) {
+      await patchTaskRaw(target, 'due_date', payload.dueDate || '');
+    }
+    if ((payload.milestoneId ?? null) !== (target.milestone_id ?? null)) {
+      await patchTaskRaw(target, 'milestone_id', payload.milestoneId || '');
+    }
+    if ((payload.assigneeIds[0] ?? null) !== (target.assignee_member_id ?? null)) {
+      await patchTaskRaw(target, 'assignee_member_id', payload.assigneeIds[0] || '');
+    }
+
+    const nextTaskAssignees = {
+      ...taskAssignees,
+      [target.id]: payload.assigneeIds,
+    };
+    const nextTaskStates: Record<string, TaskLifecycleState> = {
+      ...taskStates,
+      [target.id]: {
+        ...(taskStates[target.id] ?? {}),
+        description: payload.description,
+      },
+    };
+    const nextNicknames = payload.memberNicknames ?? memberNicknames;
+
+    setTaskAssignees(nextTaskAssignees);
+    setTaskStates(nextTaskStates);
+    if (payload.memberNicknames) setMemberNicknames(nextNicknames);
+
+    if (!localPreviewMode && !planned && activeProjectId) {
+      await saveProjectMeta({
+        taskAssignees: nextTaskAssignees,
+        taskStates: nextTaskStates,
+        memberNicknames: nextNicknames,
+      });
+    } else {
+      markSaved(planned ? '草稿暫存' : '已更新任務');
+    }
+    return { ok: true };
+  }
+
+  async function handlePlannerCancelTask(
+    task: TaskRecord,
+    reason: string,
+    linkedTaskIds: string[]
+  ): Promise<TaskSaveResult> {
+    const nextStates: Record<string, TaskLifecycleState> = {
+      ...taskStates,
+      [task.id]: {
+        ...(taskStates[task.id] ?? {}),
+        cancelled: true,
+        cancelReason: reason,
+        trashed: false,
+      },
+    };
+    for (const lid of linkedTaskIds) {
+      nextStates[lid] = {
+        ...(taskStates[lid] ?? {}),
+        cancelled: true,
+        cancelReason: reason ? `連帶取消：${reason}` : '連帶取消',
+        trashed: false,
+      };
+    }
+    setTaskStates(nextStates);
+    if (!localPreviewMode && !planned && activeProjectId) {
+      await saveProjectMeta({ taskStates: nextStates });
+    } else if (planned) {
+      markSaved('草稿暫存');
+    }
+    return { ok: true };
+  }
+
+  async function handlePlannerTrashTask(task: TaskRecord): Promise<TaskSaveResult> {
+    const nextStates: Record<string, TaskLifecycleState> = {
+      ...taskStates,
+      [task.id]: {
+        ...(taskStates[task.id] ?? {}),
+        trashed: true,
+        trashedAt: new Date().toISOString(),
+      },
+    };
+    setTaskStates(nextStates);
+    if (!localPreviewMode && !planned && activeProjectId) {
+      await saveProjectMeta({ taskStates: nextStates });
+    } else if (planned) {
+      markSaved('草稿暫存');
+    }
+    return { ok: true };
+  }
+
+  async function handlePlannerRestoreTask(task: TaskRecord): Promise<TaskSaveResult> {
+    const cur = taskStates[task.id] ?? {};
+    const nextStates: Record<string, TaskLifecycleState> = {
+      ...taskStates,
+      [task.id]: {
+        ...cur,
+        cancelled: false,
+        trashed: false,
+        trashedAt: undefined,
+      },
+    };
+    setTaskStates(nextStates);
+    if (!localPreviewMode && !planned && activeProjectId) {
+      await saveProjectMeta({ taskStates: nextStates });
+    } else if (planned) {
+      markSaved('草稿暫存');
+    }
+    return { ok: true };
   }
 
   // Step 04: Finish Plan & Enter Execution Workspace
@@ -1553,9 +1899,129 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
       return;
     }
 
+    // When editing an already-published project, flush buffered task/subtask diffs only on explicit submit!
+    let finalTaskAssignees = taskAssignees;
+    let finalDeps = dependencies;
+    let finalWbs = wbsNodes;
+    let finalStates = taskStates;
+
+    if (!localPreviewMode && planned && activeProjectId) {
+      setSaving(true);
+      try {
+        const currentIds = new Set(tasks.map((t) => t.id));
+        // 1. Archive tasks removed during planning
+        for (const origId of initialTasksRef.current.keys()) {
+          if (!currentIds.has(origId)) {
+            await fetch(`/api/projects/${activeProjectId}/tasks/${origId}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ archive: true }),
+            });
+          }
+        }
+
+        const idMap = new Map<string, string>();
+        // 2. Create newly added draft tasks OR patch edited existing tasks
+        for (const t of tasks) {
+          const orig = initialTasksRef.current.get(t.id);
+          if (!orig) {
+            const createRes = await fetch(`/api/projects/${activeProjectId}/tasks`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                title: t.title,
+                milestoneId: t.milestone_id,
+                startDate: t.start_date,
+                dueDate: t.due_date,
+                assigneeMemberId: t.assignee_member_id,
+              }),
+            });
+            const createData = (await createRes.json().catch(() => ({}))) as {
+              task?: TaskRecord;
+            };
+            if (createRes.ok && createData.task) {
+              idMap.set(t.id, createData.task.id);
+            }
+          } else {
+            const patchOne = async (
+              field:
+                | 'title'
+                | 'start_date'
+                | 'due_date'
+                | 'assignee_member_id'
+                | 'milestone_id'
+                | 'progress_status',
+              expectedVersion: number,
+              value: string | null
+            ) => {
+              await fetch(`/api/projects/${activeProjectId}/tasks/${t.id}`, {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ field, expectedVersion, value }),
+              });
+            };
+            if (t.title !== orig.title) {
+              await patchOne('title', orig.title_version, t.title);
+            }
+            if ((t.start_date ?? null) !== (orig.start_date ?? null)) {
+              await patchOne('start_date', orig.start_date_version, t.start_date);
+            }
+            if ((t.due_date ?? null) !== (orig.due_date ?? null)) {
+              await patchOne('due_date', orig.due_date_version, t.due_date);
+            }
+            if ((t.assignee_member_id ?? null) !== (orig.assignee_member_id ?? null)) {
+              await patchOne('assignee_member_id', orig.assignee_version, t.assignee_member_id);
+            }
+            if ((t.milestone_id ?? null) !== (orig.milestone_id ?? null)) {
+              await patchOne('milestone_id', 1, t.milestone_id);
+            }
+            if (t.progress_status !== orig.progress_status) {
+              await patchOne('progress_status', orig.progress_status_version, t.progress_status);
+            }
+          }
+        }
+
+        // 3. Create newly added subtasks
+        for (const sub of subtasks) {
+          if (initialSubtasksRef.current.has(sub.id)) continue;
+          const targetTid = idMap.get(sub.task_id) ?? sub.task_id;
+          await fetch(`/api/projects/${activeProjectId}/tasks/${targetTid}/subtasks`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: sub.title, clientRequestId: makeUuid() }),
+          });
+        }
+
+        // 4. Remap plan_json keys for newly created tasks
+        if (idMap.size > 0) {
+          const remapId = (id: string) => idMap.get(id) ?? id;
+          finalTaskAssignees = Object.fromEntries(
+            Object.entries(taskAssignees).map(([k, v]) => [remapId(k), v])
+          );
+          finalDeps = Object.fromEntries(
+            Object.entries(dependencies).map(([k, v]) => [remapId(k), v.map(remapId)])
+          );
+          finalWbs = Object.fromEntries(
+            Object.entries(wbsNodes).map(([k, v]) => [remapId(k), v])
+          );
+          finalStates = Object.fromEntries(
+            Object.entries(taskStates).map(([k, v]) => [remapId(k), v])
+          );
+        }
+      } finally {
+        setSaving(false);
+      }
+    }
+
     const res = await saveProjectMeta({
       planned: true,
+      forcePersist: true,
       milestones: validMilestones,
+      taskAssignees: finalTaskAssignees,
+      dependencies: finalDeps,
+      wbsNodes: finalWbs,
+      taskStates: finalStates,
+      memberNicknames,
       labelPrefix: '已完成規劃',
     });
 
@@ -1586,6 +2052,8 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
         assignees,
         taskAssignees,
         dependencies,
+        taskStates,
+        memberNicknames,
         projectDeadline: effectiveDeadline,
         today,
       }),
@@ -1596,6 +2064,8 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
       assignees,
       taskAssignees,
       dependencies,
+      taskStates,
+      memberNicknames,
       effectiveDeadline,
       today,
     ]
@@ -2727,6 +3197,14 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                                 <div className="pc-task-row-acts">
                                   <button
                                     type="button"
+                                    className="pc-chip-btn subtle"
+                                    data-testid={`step2-inspect-task-${task.id}`}
+                                    onClick={() => openPlannerTaskDrawer(task, '')}
+                                  >
+                                    詳情
+                                  </button>
+                                  <button
+                                    type="button"
                                     className="pc-chip-btn"
                                     data-testid={`step2-add-sub-${task.id}`}
                                     onClick={() => {
@@ -2882,6 +3360,22 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                       >
                         ＋ 新增主要任務
                       </button>
+                      <button
+                        type="button"
+                        className="pc-btn-outline"
+                        data-testid="step2-open-create-drawer-btn"
+                        onClick={() =>
+                          openPlannerCreateDrawer({
+                            title: newTaskTitle.trim() || undefined,
+                            milestoneId:
+                              selMilestoneId && selMilestoneId !== UNGROUPED_MS_ID
+                                ? selMilestoneId
+                                : undefined,
+                          })
+                        }
+                      >
+                        詳細建立任務 ↗
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -3001,6 +3495,9 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                 assignees={assignees}
                 taskAssignees={taskAssignees}
                 dependencies={dependencies}
+                taskStates={taskStates}
+                memberNicknames={memberNicknames}
+                actorMemberId={actorMemberId ?? undefined}
                 projectDeadline={effectiveDeadline}
                 projectDeadlineLabel={deadlineLabel}
                 canEditSchedule
@@ -3013,6 +3510,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                 onRemovePredecessor={handleRemovePredecessor}
                 onToggleSubtask={handleToggleSubtaskRecord}
                 onToggleWbsNode={handleToggleWbsNode}
+                onInspectTask={(task, part) => openPlannerTaskDrawer(task, part ?? '')}
                 onEditPhaseStructure={(phId) => {
                   setSelPhaseId(phId);
                   void goToStep(2);
@@ -3147,6 +3645,9 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                 assignees={assignees}
                 taskAssignees={taskAssignees}
                 dependencies={dependencies}
+                taskStates={taskStates}
+                memberNicknames={memberNicknames}
+                actorMemberId={actorMemberId ?? undefined}
                 projectDeadline={effectiveDeadline}
                 projectDeadlineLabel={deadlineLabel}
                 canEditSchedule
@@ -3159,6 +3660,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                 onSetTaskAssignees={handleSetTaskAssignees}
                 onToggleSubtask={handleToggleSubtaskRecord}
                 onToggleWbsNode={handleToggleWbsNode}
+                onInspectTask={(task, part) => openPlannerTaskDrawer(task, part ?? '')}
                 onEditPhaseStructure={(phId) => {
                   setSelPhaseId(phId);
                   void goToStep(2);
@@ -3268,11 +3770,62 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
               pendingCascade.value
             );
             setPendingCascade(null);
-            markSaved();
+            markSaved(planned ? '草稿暫存' : '已儲存');
           }}
           onCancel={() => setPendingCascade(null)}
         />
       )}
+
+      {(drawerMode === 'create' || (drawerMode === 'edit' && drawerTaskId)) && (() => {
+        const activeDrawerTask =
+          drawerMode === 'create'
+            ? null
+            : tasks.find((t) => t.id === drawerTaskId) ?? null;
+        if (drawerMode === 'edit' && !activeDrawerTask) return null;
+        const activeIdx = activeDrawerTask
+          ? Math.max(0, tasks.findIndex((t) => t.id === activeDrawerTask.id))
+          : tasks.length;
+        return (
+          <TaskInspectorDrawer
+            mode={drawerMode === 'create' ? 'create' : 'edit'}
+            task={activeDrawerTask}
+            taskIndex={activeIdx}
+            subtasks={
+              activeDrawerTask
+                ? subtasks.filter((s) => s.task_id === activeDrawerTask.id)
+                : []
+            }
+            assignees={assignees}
+            taskAssignees={taskAssignees}
+            dependencies={dependencies}
+            allTasks={tasks}
+            phases={phases}
+            milestones={validMilestones}
+            taskStates={taskStates}
+            memberRoles={memberRoles}
+            memberNicknames={memberNicknames}
+            actorMemberId={actorMemberId ?? undefined}
+            isPm
+            today={today}
+            initialPart={drawerPart}
+            initialContext={drawerCreateCtx}
+            onClose={closePlannerDrawer}
+            onSaveTaskDraft={handlePlannerSaveDrawerDraft}
+            onCancelTask={handlePlannerCancelTask}
+            onTrashTask={handlePlannerTrashTask}
+            onRestoreTask={handlePlannerRestoreTask}
+            onToggleSubtask={(st) => void handleToggleSubtaskRecord(st)}
+            onAddSubtask={async (tid, title) => {
+              await handleAddLevel1Subtask(tid, title);
+              return true;
+            }}
+            onSelectTask={(tid, part = '') => {
+              const found = tasks.find((t) => t.id === tid);
+              if (found) openPlannerTaskDrawer(found, part);
+            }}
+          />
+        );
+      })()}
     </div>
   );
 }

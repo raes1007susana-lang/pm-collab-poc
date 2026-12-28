@@ -20,18 +20,20 @@ import {
   getMergedTaskWbsTree,
 } from '@/lib/plan-diagnostics';
 import {
-  formatShortMemberName,
-  formatTaskAssignees,
-  getMemberInitial,
   getTaskAssigneeIds,
+  isTaskExcludedFromStats,
+  resolveMemberDisplayName,
   type AssigneeOption,
   type PlanMilestone,
   type PlanPhase,
   type SubtaskRecord,
+  type TaskLifecycleState,
   type TaskRecord,
   type WbsNode,
 } from '@/lib/types';
+import { MemberAvatarStack } from '@/components/MemberIdentity';
 import { MultiAssigneePicker } from '@/components/MultiAssigneePicker';
+import type { DrawerPart } from '@/components/TaskInspectorDrawer';
 
 export type SharedGanttMode = 'assign' | 'preview' | 'execute';
 
@@ -43,6 +45,9 @@ export interface SharedWbsGanttSheetProps {
   tasks: TaskRecord[];
   subtasks: SubtaskRecord[];
   wbsNodes?: Record<string, WbsNode[]>;
+  taskStates?: Record<string, TaskLifecycleState>;
+  memberNicknames?: Record<string, string>;
+  actorMemberId?: string;
   assignees: AssigneeOption[];
   taskAssignees: Record<string, string[]>;
   dependencies: Record<string, string[]>;
@@ -61,13 +66,14 @@ export interface SharedWbsGanttSheetProps {
     task: TaskRecord,
     nextMemberIds: string[]
   ) => Promise<void> | void;
+  onUpdateNickname?: (memberId: string, nickname: string) => void;
   onTogglePredecessor?: (taskId: string, predId: string) => Promise<void> | void;
   onRemovePredecessor?: (taskId: string, predId: string) => Promise<void> | void;
   onToggleSubtask?: (subtask: SubtaskRecord) => Promise<void> | void;
   onToggleWbsNode?: (taskId: string, nodeId: string) => Promise<void> | void;
   onTriggerDeliver?: (task: TaskRecord) => void;
   onReopenTask?: (task: TaskRecord) => Promise<void> | void;
-  onInspectTask?: (task: TaskRecord) => void;
+  onInspectTask?: (task: TaskRecord, part?: DrawerPart) => void;
   onEditPhaseStructure?: (phaseId: string) => void;
 }
 
@@ -90,6 +96,9 @@ export function SharedWbsGanttSheet({
   tasks,
   subtasks,
   wbsNodes,
+  taskStates,
+  memberNicknames,
+  actorMemberId,
   assignees,
   taskAssignees,
   dependencies,
@@ -101,6 +110,7 @@ export function SharedWbsGanttSheet({
   onPatchTaskField,
   onPatchMilestoneDate,
   onSetTaskAssignees,
+  onUpdateNickname,
   onTogglePredecessor,
   onRemovePredecessor,
   onToggleSubtask,
@@ -142,17 +152,24 @@ export function SharedWbsGanttSheet({
   const [axisWidth, setAxisWidth] = useState<number>(540);
   const [manualRange, setManualRange] = useState<boolean>(false);
   const [dragFlight, setDragFlight] = useState<{ taskId: string; dueIso: string } | null>(null);
+  const [trialEdit, setTrialEdit] = useState<{ taskId: string; prevDue: string | null; nextDue: string } | null>(null);
+  const [lastUndo, setLastUndo] = useState<{ task: TaskRecord; prevDue: string | null; label: string } | null>(null);
+
+  const visibleWbsTasks = useMemo(
+    () => tasks.filter((t) => !isTaskExcludedFromStats(t.id, taskStates)),
+    [tasks, taskStates]
+  );
 
   // Compute smart default timeline origin based on tasks
   const autoOriginOffset = useMemo(() => {
-    const allDates = tasks
+    const allDates = visibleWbsTasks
       .flatMap((t) => [t.start_date, t.due_date])
       .filter((d): d is string => Boolean(d))
       .sort();
     if (allDates.length === 0) return -2;
     const minOff = diffDays(today, allDates[0]);
     return Math.min(-1, minOff - 1);
-  }, [tasks, today]);
+  }, [visibleWbsTasks, today]);
 
   const [originOffset, setOriginOffset] = useState<number>(autoOriginOffset);
 
@@ -179,13 +196,13 @@ export function SharedWbsGanttSheet({
     () => new Map<string, PlanMilestone>(milestones.map((m) => [m.id, m])),
     [milestones]
   );
-  const assigneeMap = useMemo(
-    () => new Map<string, string>(assignees.map((a) => [a.id, a.display_name])),
+  const assigneeById = useMemo(
+    () => new Map<string, AssigneeOption>(assignees.map((a) => [a.id, a])),
     [assignees]
   );
   const taskTitleMap = useMemo(
-    () => new Map<string, string>(tasks.map((t) => [t.id, t.title])),
-    [tasks]
+    () => new Map<string, string>(visibleWbsTasks.map((t) => [t.id, t.title])),
+    [visibleWbsTasks]
   );
   const subtaskById = useMemo(
     () => new Map<string, SubtaskRecord>(subtasks.map((s) => [s.id, s])),
@@ -195,7 +212,7 @@ export function SharedWbsGanttSheet({
   // When parent highlights a task (e.g. clicking Diagnostic issue in Step 04), auto-unfold its phase, shift timeline & scroll into view
   useEffect(() => {
     if (!highlightedTaskId) return;
-    const target = tasks.find((t) => t.id === highlightedTaskId);
+    const target = visibleWbsTasks.find((t) => t.id === highlightedTaskId);
     if (!target) return;
 
     const ms = target.milestone_id ? milestoneMap.get(target.milestone_id) : undefined;
@@ -213,7 +230,7 @@ export function SharedWbsGanttSheet({
     if (rowEl) {
       rowEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
-  }, [highlightedTaskId, milestoneMap, originOffset, tasks, today, windowDays]);
+  }, [highlightedTaskId, milestoneMap, originOffset, visibleWbsTasks, today, windowDays]);
 
   const phaseIdSet = useMemo(() => new Set(phases.map((p) => p.id)), [phases]);
   const validMilestones = useMemo(
@@ -230,8 +247,8 @@ export function SharedWbsGanttSheet({
     [validMilestones, phaseIdSet]
   );
   const ungroupedTasks = useMemo(
-    () => tasks.filter((t) => !t.milestone_id || !milestoneIdSet.has(t.milestone_id)),
-    [tasks, milestoneIdSet]
+    () => visibleWbsTasks.filter((t) => !t.milestone_id || !milestoneIdSet.has(t.milestone_id)),
+    [visibleWbsTasks, milestoneIdSet]
   );
 
   const structuredGroups = useMemo(() => {
@@ -255,7 +272,7 @@ export function SharedWbsGanttSheet({
         goal: ph.goal || '',
         milestones: phMs.map((m) => ({
           milestone: m,
-          tasks: tasks.filter((t) => t.milestone_id === m.id),
+          tasks: visibleWbsTasks.filter((t) => t.milestone_id === m.id),
         })),
       });
     });
@@ -268,7 +285,7 @@ export function SharedWbsGanttSheet({
         isDirect: true,
         milestones: directMilestones.map((m) => ({
           milestone: m,
-          tasks: tasks.filter((t) => t.milestone_id === m.id),
+          tasks: visibleWbsTasks.filter((t) => t.milestone_id === m.id),
         })),
       });
     }
@@ -284,12 +301,17 @@ export function SharedWbsGanttSheet({
     }
 
     return groups;
-  }, [phases, validMilestones, tasks, directMilestones, ungroupedTasks]);
+  }, [phases, validMilestones, visibleWbsTasks, directMilestones, ungroupedTasks]);
 
   const effectiveDates = useCallback(
-    (task: TaskRecord): { startIso: string; dueIso: string; hasDates: boolean } => {
-      const overrideDue =
-        dragFlight?.taskId === task.id ? dragFlight.dueIso : task.due_date;
+    (task: TaskRecord): { startIso: string; dueIso: string; hasDates: boolean; isTrial: boolean } => {
+      const isDragging = dragFlight?.taskId === task.id;
+      const isTrial = trialEdit?.taskId === task.id;
+      const overrideDue = isDragging
+        ? dragFlight.dueIso
+        : isTrial
+          ? trialEdit.nextDue
+          : task.due_date;
       const rawDue = overrideDue || task.start_date || today;
       const rawStart = task.start_date || overrideDue || today;
       const safeStart = rawStart <= rawDue ? rawStart : rawDue;
@@ -297,9 +319,10 @@ export function SharedWbsGanttSheet({
         startIso: safeStart,
         dueIso: rawDue,
         hasDates: Boolean(overrideDue || task.start_date),
+        isTrial: Boolean(isDragging || isTrial),
       };
     },
-    [dragFlight, today]
+    [dragFlight, trialEdit, today]
   );
 
   // Axis days
@@ -443,7 +466,7 @@ export function SharedWbsGanttSheet({
     }
   };
 
-  // Drag right edge of Gantt bar to adjust due date
+  // Drag right edge of Gantt bar to enter trial due-date mode (confirm before commit)
   const handleBarGrabPointerDown = (
     e: ReactPointerEvent<HTMLButtonElement>,
     task: TaskRecord,
@@ -483,8 +506,12 @@ export function SharedWbsGanttSheet({
       setDragFlight(null);
       if (commit && moved) {
         const finalDue = addDays(today, currentOffset);
-        if (finalDue !== task.due_date && onPatchTaskField) {
-          void onPatchTaskField(task, 'due_date', finalDue);
+        if (finalDue !== task.due_date) {
+          setTrialEdit({
+            taskId: task.id,
+            prevDue: task.due_date,
+            nextDue: finalDue,
+          });
         }
       }
     };
@@ -653,6 +680,79 @@ export function SharedWbsGanttSheet({
           </button>
         </div>
       </div>
+
+      {/* Trial Reschedule Confirm Bar or Undo Bar */}
+      {trialEdit && (() => {
+        const targetTask = visibleWbsTasks.find((t) => t.id === trialEdit.taskId);
+        if (!targetTask) return null;
+        return (
+          <div className="swg-trial-bar" data-testid="swg-trial-reschedule-bar" role="status">
+            <span>
+              試排「<strong>{targetTask.title}</strong>」截止日：
+              {trialEdit.prevDue ? formatMD(trialEdit.prevDue) : '未排'} →{' '}
+              <b>{formatMD(trialEdit.nextDue)}</b>
+            </span>
+            <div className="swg-trial-acts">
+              <button
+                type="button"
+                className="swg-btn-ghost"
+                onClick={() => setTrialEdit(null)}
+              >
+                取消試排
+              </button>
+              <button
+                type="button"
+                className="swg-btn-primary"
+                data-testid="swg-confirm-trial-btn"
+                onClick={async () => {
+                  const snapPrev = trialEdit.prevDue;
+                  const nextDue = trialEdit.nextDue;
+                  setTrialEdit(null);
+                  if (onPatchTaskField) {
+                    await onPatchTaskField(targetTask, 'due_date', nextDue);
+                    setLastUndo({
+                      task: targetTask,
+                      prevDue: snapPrev,
+                      label: `已將「${targetTask.title}」調整至 ${formatMD(nextDue)}`,
+                    });
+                  }
+                }}
+              >
+                確認改期 ✓
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {!trialEdit && lastUndo && (
+        <div className="swg-trial-bar ok" data-testid="swg-undo-bar" role="status">
+          <span>{lastUndo.label}</span>
+          <div className="swg-trial-acts">
+            <button
+              type="button"
+              className="swg-btn-ghost"
+              data-testid="swg-undo-btn"
+              onClick={async () => {
+                const u = lastUndo;
+                setLastUndo(null);
+                if (onPatchTaskField) {
+                  await onPatchTaskField(u.task, 'due_date', u.prevDue || '');
+                }
+              }}
+            >
+              復原
+            </button>
+            <button
+              type="button"
+              className="swg-btn-ghost"
+              onClick={() => setLastUndo(null)}
+            >
+              關閉
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Resizable Split Sheet */}
       <div
@@ -880,11 +980,14 @@ export function SharedWbsGanttSheet({
                             </div>
                           ) : (
                             msTasks.map((task) => {
-                              const { startIso, dueIso, hasDates } = effectiveDates(task);
+                              const { startIso, dueIso, hasDates, isTrial } = effectiveDates(task);
                               const tree = getMergedTaskWbsTree(task.id, subtasks, wbsNodes);
                               const counts = countAllWbsNodes(tree);
                               const isSubsExpanded = Boolean(expandedTaskSubs[task.id]);
                               const selectedIds = getTaskAssigneeIds(task, taskAssignees);
+                              const ownerMembers = selectedIds
+                                .map((id) => assigneeById.get(id))
+                                .filter((m): m is AssigneeOption => Boolean(m));
                               const isDone = task.progress_status === 'done';
                               const isUnassigned = !isDone && selectedIds.length === 0;
                               const isLateVsMs = Boolean(
@@ -916,7 +1019,7 @@ export function SharedWbsGanttSheet({
                               const predSet = new Set(predIds);
                               const readiness = getPredecessorReadiness(
                                 task.id,
-                                tasks,
+                                visibleWbsTasks,
                                 dependencies
                               );
                               const isPredOpen = openPredTaskId === task.id;
@@ -941,11 +1044,17 @@ export function SharedWbsGanttSheet({
                                   windowDays) *
                                 100;
 
-                              const ownerLabel = formatTaskAssignees(
-                                task,
-                                taskAssignees,
-                                assigneeMap
-                              );
+                              const ownerLabel = ownerMembers.length > 0
+                                ? ownerMembers
+                                    .map((m) =>
+                                      resolveMemberDisplayName(m, {
+                                        actorMemberId,
+                                        isPmActor: canEditSchedule,
+                                        memberNicknames,
+                                      })
+                                    )
+                                    .join('、')
+                                : '未分配';
 
                               return (
                                 <div
@@ -1007,18 +1116,15 @@ export function SharedWbsGanttSheet({
                                           )}
 
                                           <div className="swg-title-main">
-                                            <span
-                                              className={`swg-task-title${
+                                            <button
+                                              type="button"
+                                              className={`swg-task-title-btn${
                                                 isDone ? ' done' : ''
                                               }`}
-                                              onClick={() => {
-                                                if (mode === 'execute' && onInspectTask) {
-                                                  onInspectTask(task);
-                                                }
-                                              }}
+                                              onClick={() => onInspectTask?.(task, '')}
                                             >
                                               {task.title}
-                                            </span>
+                                            </button>
                                             <div className="swg-task-badges">
                                               {isLateVsMs && (
                                                 <span className="swg-tag err">晚於里程碑</span>
@@ -1037,7 +1143,7 @@ export function SharedWbsGanttSheet({
                                               {mode === 'assign' &&
                                                 canEditSchedule &&
                                                 onTogglePredecessor &&
-                                                tasks.length > 1 && (
+                                                visibleWbsTasks.length > 1 && (
                                                   <button
                                                     type="button"
                                                     className="swg-pred-btn"
@@ -1054,37 +1160,47 @@ export function SharedWbsGanttSheet({
                                           </div>
                                         </div>
 
-                                        {/* Column 2: Assignee */}
+                                        {/* Column 2: Assignee (dot / stacked avatars -> Drawer 'members' or inline MultiAssigneePicker) */}
                                         <div className="swg-owner-col">
-                                          {canEditSchedule && onSetTaskAssignees ? (
+                                          {mode === 'assign' && canEditSchedule && onSetTaskAssignees ? (
                                             <MultiAssigneePicker
                                               taskId={task.id}
                                               assignees={assignees}
                                               selectedIds={selectedIds}
+                                              actorMemberId={actorMemberId}
+                                              isPmActor={canEditSchedule}
+                                              memberNicknames={memberNicknames}
                                               testIdPrefix={`shared-assignee-${mode}`}
                                               onChange={(nextIds) =>
                                                 void onSetTaskAssignees(task, nextIds)
                                               }
+                                              onUpdateNickname={onUpdateNickname}
                                             />
+                                          ) : onInspectTask ? (
+                                            <button
+                                              type="button"
+                                              className="swg-owner-trigger"
+                                              aria-label={`${task.title} 的負責人：${ownerLabel}`}
+                                              onClick={() => onInspectTask(task, 'members')}
+                                            >
+                                              <MemberAvatarStack
+                                                members={ownerMembers}
+                                                actorMemberId={actorMemberId}
+                                                isPmActor={canEditSchedule}
+                                                memberNicknames={memberNicknames}
+                                                size="sm"
+                                                showNames
+                                              />
+                                            </button>
                                           ) : (
-                                            <span className="swg-owner-readonly" title={ownerLabel}>
-                                              {selectedIds[0] && (
-                                                <span className="swg-av">
-                                                  {getMemberInitial(
-                                                    assigneeMap.get(selectedIds[0]) || '成'
-                                                  )}
-                                                </span>
-                                              )}
-                                              {ownerLabel === '未分配'
-                                                ? '未分配'
-                                                : selectedIds
-                                                    .map((id) =>
-                                                      formatShortMemberName(
-                                                        assigneeMap.get(id) || '成員'
-                                                      )
-                                                    )
-                                                    .join('、')}
-                                            </span>
+                                            <MemberAvatarStack
+                                              members={ownerMembers}
+                                              actorMemberId={actorMemberId}
+                                              isPmActor={canEditSchedule}
+                                              memberNicknames={memberNicknames}
+                                              size="sm"
+                                              showNames
+                                            />
                                           )}
                                         </div>
 
@@ -1111,12 +1227,12 @@ export function SharedWbsGanttSheet({
                                                 isLateVsMs || isOverDeadline || isInverse
                                                   ? ' err'
                                                   : ''
-                                              }`}
+                                              }${isTrial ? ' proposed' : ''}`}
                                               aria-label={`${task.title} 完成日`}
                                               disabled={!canEditSchedule}
                                               value={
-                                                dragFlight?.taskId === task.id
-                                                  ? dragFlight.dueIso
+                                                isTrial
+                                                  ? dueIso
                                                   : task.due_date ?? ''
                                               }
                                               onChange={(e) =>
@@ -1130,28 +1246,17 @@ export function SharedWbsGanttSheet({
                                           </>
                                         ) : (
                                           <div className="swg-due-col">
-                                            {canEditSchedule && onPatchTaskField ? (
-                                              <input
-                                                type="date"
-                                                className={`swg-date-inp${
-                                                  isLateVsMs || isOverDeadline || isInverse
-                                                    ? ' err'
-                                                    : ''
-                                                }`}
-                                                aria-label={`${task.title} 完成日`}
-                                                value={
-                                                  dragFlight?.taskId === task.id
-                                                    ? dragFlight.dueIso
-                                                    : task.due_date ?? ''
-                                                }
-                                                onChange={(e) =>
-                                                  onPatchTaskField(
-                                                    task,
-                                                    'due_date',
-                                                    e.target.value
-                                                  )
-                                                }
-                                              />
+                                            {onInspectTask ? (
+                                              <button
+                                                type="button"
+                                                className={`swg-date-trigger${
+                                                  isLateVsMs || isOverDeadline ? ' err' : ''
+                                                }${isTrial ? ' proposed' : ''}`}
+                                                aria-label={`調整 ${task.title} 排程`}
+                                                onClick={() => onInspectTask(task, 'dates')}
+                                              >
+                                                {hasDates ? formatMD(dueIso) : '未排'}
+                                              </button>
                                             ) : (
                                               <span
                                                 className={`swg-date-txt${
@@ -1289,11 +1394,13 @@ export function SharedWbsGanttSheet({
                                               className={`swg-bar${
                                                 isDone
                                                   ? ' done'
-                                                  : hasConflict
-                                                    ? ' risk'
-                                                    : task.progress_status === 'in_progress'
-                                                      ? ' doing'
-                                                      : ''
+                                                  : isTrial
+                                                    ? ' trial'
+                                                    : hasConflict
+                                                      ? ' risk'
+                                                      : task.progress_status === 'in_progress'
+                                                        ? ' doing'
+                                                        : ''
                                               }${
                                                 dragFlight?.taskId === task.id
                                                   ? ' dragging'
@@ -1307,9 +1414,7 @@ export function SharedWbsGanttSheet({
                                             >
                                               {widthPct > 12 && (
                                                 <span className="swg-bar-lbl">
-                                                  {dragFlight?.taskId === task.id
-                                                    ? formatMD(dragFlight.dueIso)
-                                                    : formatMD(dueIso)}
+                                                  {formatMD(dueIso)}
                                                 </span>
                                               )}
                                             </div>
@@ -1333,19 +1438,18 @@ export function SharedWbsGanttSheet({
                                                 onKeyDown={(e) => {
                                                   if (
                                                     (e.key === 'ArrowLeft' ||
-                                                      e.key === 'ArrowRight') &&
-                                                    onPatchTaskField
+                                                      e.key === 'ArrowRight')
                                                   ) {
                                                     e.preventDefault();
                                                     const delta =
                                                       e.key === 'ArrowLeft' ? -1 : 1;
                                                     const nextIso = addDays(dueIso, delta);
                                                     if (nextIso >= startIso) {
-                                                      void onPatchTaskField(
-                                                        task,
-                                                        'due_date',
-                                                        nextIso
-                                                      );
+                                                      setTrialEdit({
+                                                        taskId: task.id,
+                                                        prevDue: task.due_date,
+                                                        nextDue: nextIso,
+                                                      });
                                                     }
                                                   }
                                                 }}

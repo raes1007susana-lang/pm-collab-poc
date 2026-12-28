@@ -42,12 +42,22 @@ export interface WbsNode {
   children?: WbsNode[];
 }
 
+export interface TaskLifecycleState {
+  cancelled?: boolean;
+  cancelReason?: string;
+  trashed?: boolean;
+  trashedAt?: string;
+  description?: string;
+}
+
 export interface ProjectPlanJson {
   phases: PlanPhase[];
   milestones: PlanMilestone[];
   dependencies?: Record<string, string[]>; // taskId -> predecessor taskIds
   taskAssignees?: Record<string, string[]>; // taskId -> memberIds (multi-assignee; falls back to task.assignee_member_id)
   memberRoles?: Record<string, MemberRoleType>; // memberId -> simple collaboration role (誰做事/誰配合/誰驗收)
+  memberNicknames?: Record<string, string>; // memberId -> project-local nickname (never alters member ID or color)
+  taskStates?: Record<string, TaskLifecycleState>; // taskId -> cancel / trash / description state (backward-compatible)
   wbsNodes?: Record<string, WbsNode[]>; // taskId -> recursive unlimited-depth breakdown nodes
   projectType?: string;
   shareCode?: string; // Permanent Google-auth join share code (e.g. PM-7K3M-9W)
@@ -76,6 +86,7 @@ export interface AssigneeOption {
   display_name: string;
   role: 'pm' | 'member';
   specialty: string;
+  email?: string;
 }
 
 export interface MemberRecord {
@@ -306,6 +317,38 @@ export function normalizePlanJson(raw: unknown): ProjectPlanJson {
     return out;
   };
 
+  const memberNicknames: Record<string, string> = {};
+  if (obj.memberNicknames && typeof obj.memberNicknames === 'object' && !Array.isArray(obj.memberNicknames)) {
+    for (const [mid, nick] of Object.entries(obj.memberNicknames as Record<string, unknown>)) {
+      if (typeof mid === 'string' && mid.trim() && typeof nick === 'string' && nick.trim()) {
+        memberNicknames[mid.trim()] = nick.trim().slice(0, 30);
+      }
+    }
+  }
+
+  const taskStates: Record<string, TaskLifecycleState> = {};
+  if (obj.taskStates && typeof obj.taskStates === 'object' && !Array.isArray(obj.taskStates)) {
+    for (const [tid, st] of Object.entries(obj.taskStates as Record<string, unknown>)) {
+      if (typeof tid !== 'string' || !tid.trim() || !st || typeof st !== 'object') continue;
+      const s = st as Record<string, unknown>;
+      const clean: TaskLifecycleState = {};
+      if (s.cancelled === true) clean.cancelled = true;
+      if (typeof s.cancelReason === 'string' && s.cancelReason.trim()) {
+        clean.cancelReason = s.cancelReason.trim().slice(0, 300);
+      }
+      if (s.trashed === true) clean.trashed = true;
+      if (typeof s.trashedAt === 'string' && s.trashedAt.trim()) {
+        clean.trashedAt = s.trashedAt.trim();
+      }
+      if (typeof s.description === 'string' && s.description.trim()) {
+        clean.description = s.description.slice(0, 2000);
+      }
+      if (Object.keys(clean).length > 0) {
+        taskStates[tid.trim()] = clean;
+      }
+    }
+  }
+
   const wbsNodes: Record<string, WbsNode[]> = {};
   if (obj.wbsNodes && typeof obj.wbsNodes === 'object' && !Array.isArray(obj.wbsNodes)) {
     for (const [taskId, nodes] of Object.entries(obj.wbsNodes as Record<string, unknown>)) {
@@ -323,6 +366,8 @@ export function normalizePlanJson(raw: unknown): ProjectPlanJson {
     dependencies,
     taskAssignees,
     ...(Object.keys(memberRoles).length > 0 ? { memberRoles } : {}),
+    ...(Object.keys(memberNicknames).length > 0 ? { memberNicknames } : {}),
+    ...(Object.keys(taskStates).length > 0 ? { taskStates } : {}),
     ...(Object.keys(wbsNodes).length > 0 ? { wbsNodes } : {}),
     ...(projectType ? { projectType } : {}),
     ...(shareCode ? { shareCode } : {}),
@@ -363,7 +408,7 @@ export function getTaskAssigneeIds(
 }
 
 /**
- * Formats a member's display name into a short, readable label without raw email domains.
+ * Formats a member's display name or email into a short, readable label without raw email domains.
  */
 export function formatShortMemberName(rawName: string): string {
   const trimmed = (rawName || '').trim();
@@ -371,22 +416,123 @@ export function formatShortMemberName(rawName: string): string {
   if (trimmed.includes('@')) {
     const local = trimmed.split('@')[0].trim();
     if (!local) return '成員';
-    if (local.length <= 10) return local;
     const firstPart = local.split(/[._+-]/)[0]?.trim() ?? '';
-    if (firstPart.length >= 3 && firstPart.length <= 10) {
+    if (firstPart.length >= 2 && firstPart.length <= 9) {
       return firstPart;
     }
+    if (local.length <= 9) return local;
     return `${local.slice(0, 8)}…`;
   }
   return trimmed;
 }
 
 /**
- * Returns a consistent single-character avatar initial matching the short name.
+ * Returns a deterministic 0..4 theme index strictly keyed by stable member ID.
+ * Renaming or reordering members will NEVER alter their avatar color.
  */
+export function stableMemberThemeIndex(memberId: string): number {
+  let hash = 0;
+  for (let i = 0; i < memberId.length; i++) {
+    hash = (hash * 31 + memberId.charCodeAt(i)) >>> 0;
+  }
+  return hash % 5;
+}
+
+/**
+ * Resolves the display label for a member:
+ * 1) Self -> '我'
+ * 2) Project-local nickname (non-email)
+ * 3) Display name (non-email)
+ * 4) Short alias derived from email local part
+ */
+export function resolveMemberDisplayName(
+  member: Pick<AssigneeOption, 'id' | 'display_name' | 'role' | 'email'>,
+  options?: {
+    actorMemberId?: string;
+    isPmActor?: boolean;
+    memberNicknames?: Record<string, string>;
+  }
+): string {
+  const isSelf =
+    (options?.actorMemberId && member.id === options.actorMemberId) ||
+    Boolean(options?.isPmActor && member.role === 'pm');
+  if (isSelf) return '我';
+
+  const nick = (options?.memberNicknames?.[member.id] ?? '').trim();
+  if (nick && !nick.includes('@')) return nick;
+
+  const dn = (member.display_name || '').trim();
+  if (dn && !dn.includes('@')) return dn;
+
+  const emailSource = (member.email || dn).trim();
+  return formatShortMemberName(emailSource);
+}
+
+/**
+ * Returns a consistent 1-2 character avatar mark strictly from stable identity fields.
+ */
+export function getMemberAvatarMark(
+  member: Pick<AssigneeOption, 'id' | 'display_name' | 'role' | 'email'>,
+  memberNicknames?: Record<string, string>
+): string {
+  const nick = (memberNicknames?.[member.id] ?? '').trim();
+  if (nick && !nick.includes('@')) return Array.from(nick)[0].toUpperCase();
+  const dn = (member.display_name || '').trim();
+  if (dn && !dn.includes('@')) return Array.from(dn)[0].toUpperCase();
+  const email = (member.email || dn).trim();
+  if (email.includes('@')) {
+    const parts = email.split('@')[0].split(/[._+-]/).filter(Boolean);
+    if (parts.length >= 2) {
+      return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+    }
+    return (parts[0]?.[0] || '?').toUpperCase();
+  }
+  return '?';
+}
+
 export function getMemberInitial(rawName: string): string {
   const short = formatShortMemberName(rawName);
   return (short[0] || '?').toUpperCase();
+}
+
+export function isTaskCancelled(
+  taskId: string,
+  taskStates?: Record<string, TaskLifecycleState>
+): boolean {
+  return Boolean(taskStates?.[taskId]?.cancelled);
+}
+
+export function isTaskTrashed(
+  taskId: string,
+  taskStates?: Record<string, TaskLifecycleState>
+): boolean {
+  return Boolean(taskStates?.[taskId]?.trashed);
+}
+
+export function isTaskExcludedFromStats(
+  taskId: string,
+  taskStates?: Record<string, TaskLifecycleState>
+): boolean {
+  const st = taskStates?.[taskId];
+  return Boolean(st?.cancelled || st?.trashed);
+}
+
+/**
+ * Computes valid task completion stats excluding cancelled and trashed tasks
+ * from both numerator and denominator.
+ */
+export function computeValidCompletionStats(
+  tasks: Array<Pick<TaskRecord, 'id' | 'progress_status'>>,
+  taskStates?: Record<string, TaskLifecycleState>
+): { done: number; total: number; pct: number } {
+  const eligible = tasks.filter((t) => !isTaskExcludedFromStats(t.id, taskStates));
+  const done = eligible.filter((t) => t.progress_status === 'done').length;
+  const total = eligible.length;
+  return {
+    done,
+    total,
+    pct: total > 0 ? Math.round((done / total) * 100) : 0,
+  };
 }
 
 /**

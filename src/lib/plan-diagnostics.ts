@@ -3,10 +3,12 @@ import { getPredecessorReadiness } from '@/lib/dependencies';
 import {
   formatShortMemberName,
   getTaskAssigneeIds,
+  isTaskExcludedFromStats,
   type AssigneeOption,
   type PlanMilestone,
   type PlanPhase,
   type SubtaskRecord,
+  type TaskLifecycleState,
   type TaskRecord,
   type WbsNode,
 } from '@/lib/types';
@@ -89,6 +91,8 @@ export function evaluatePlanDiagnostics(params: {
   taskAssignees: Record<string, string[]>;
   dependencies: Record<string, string[]>;
   projectDeadline: string | null;
+  taskStates?: Record<string, TaskLifecycleState>;
+  memberNicknames?: Record<string, string>;
   today?: string;
 }): PlanDiagnosticReport {
   const {
@@ -98,12 +102,19 @@ export function evaluatePlanDiagnostics(params: {
     taskAssignees,
     dependencies,
     projectDeadline,
+    taskStates,
+    memberNicknames,
   } = params;
   const today = params.today || todayIso();
-  const activeTasks = tasks.filter((t) => t.progress_status !== 'done');
+  const activeTasks = tasks.filter(
+    (t) => t.progress_status !== 'done' && !isTaskExcludedFromStats(t.id, taskStates)
+  );
   const msMap = new Map(milestones.map((m) => [m.id, m]));
   const assigneeMap = new Map(
-    assignees.map((a) => [a.id, formatShortMemberName(a.display_name)])
+    assignees.map((a) => [
+      a.id,
+      memberNicknames?.[a.id]?.trim() || formatShortMemberName(a.display_name),
+    ])
   );
 
   const issues: PlanDiagnosticIssue[] = [];
