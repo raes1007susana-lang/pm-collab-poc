@@ -34,12 +34,21 @@ export interface GoogleMemberEntry {
   joinedAt: string;
 }
 
+export interface WbsNode {
+  id: string;
+  title: string;
+  done?: boolean;
+  subtaskId?: string; // links depth-1 node to PostgreSQL subtasks row when persisted
+  children?: WbsNode[];
+}
+
 export interface ProjectPlanJson {
   phases: PlanPhase[];
   milestones: PlanMilestone[];
   dependencies?: Record<string, string[]>; // taskId -> predecessor taskIds
   taskAssignees?: Record<string, string[]>; // taskId -> memberIds (multi-assignee; falls back to task.assignee_member_id)
   memberRoles?: Record<string, MemberRoleType>; // memberId -> simple collaboration role (誰做事/誰配合/誰驗收)
+  wbsNodes?: Record<string, WbsNode[]>; // taskId -> recursive unlimited-depth breakdown nodes
   projectType?: string;
   shareCode?: string; // Permanent Google-auth join share code (e.g. PM-7K3M-9W)
   googleMembers?: Record<string, GoogleMemberEntry>; // auth.users.id -> permanent member binding
@@ -272,12 +281,49 @@ export function normalizePlanJson(raw: unknown): ProjectPlanJson {
     }
   }
 
+  const sanitizeWbsNodes = (list: unknown, depth = 0): WbsNode[] => {
+    if (!Array.isArray(list) || depth > 12) return [];
+    const out: WbsNode[] = [];
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const title = typeof rec.title === 'string' ? rec.title.slice(0, 200) : '';
+      const id =
+        typeof rec.id === 'string' && rec.id.trim()
+          ? rec.id.trim()
+          : `wn-${Math.random().toString(36).slice(2, 8)}`;
+      const children = sanitizeWbsNodes(rec.children, depth + 1);
+      out.push({
+        id,
+        title,
+        ...(typeof rec.done === 'boolean' ? { done: rec.done } : {}),
+        ...(typeof rec.subtaskId === 'string' && rec.subtaskId.trim()
+          ? { subtaskId: rec.subtaskId.trim() }
+          : {}),
+        ...(children.length > 0 ? { children } : {}),
+      });
+    }
+    return out;
+  };
+
+  const wbsNodes: Record<string, WbsNode[]> = {};
+  if (obj.wbsNodes && typeof obj.wbsNodes === 'object' && !Array.isArray(obj.wbsNodes)) {
+    for (const [taskId, nodes] of Object.entries(obj.wbsNodes as Record<string, unknown>)) {
+      if (typeof taskId !== 'string' || !taskId.trim()) continue;
+      const clean = sanitizeWbsNodes(nodes);
+      if (clean.length > 0) {
+        wbsNodes[taskId] = clean;
+      }
+    }
+  }
+
   return {
     phases,
     milestones,
     dependencies,
     taskAssignees,
     ...(Object.keys(memberRoles).length > 0 ? { memberRoles } : {}),
+    ...(Object.keys(wbsNodes).length > 0 ? { wbsNodes } : {}),
     ...(projectType ? { projectType } : {}),
     ...(shareCode ? { shareCode } : {}),
     ...(Object.keys(googleMembers).length > 0 ? { googleMembers } : {}),

@@ -135,6 +135,7 @@ export async function GET(
           dependencies: planJson.dependencies,
           taskAssignees: planJson.taskAssignees,
           memberRoles: planJson.memberRoles,
+          wbsNodes: planJson.wbsNodes,
           projectType: planJson.projectType,
         };
 

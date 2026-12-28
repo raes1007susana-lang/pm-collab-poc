@@ -1687,6 +1687,34 @@ export default function ProjectHomePage() {
         onTriggerDeliver={(task) => setPendingDeliveryTaskId(task.id)}
         onReopenTask={(task) => void submitTaskFieldPatch(task, 'progress_status', 'todo')}
         onToggleSubtask={(st) => void handleToggleSubtask(st)}
+        onToggleWbsNode={async (taskId, nodeId) => {
+          if (!isPm || !snapshot) return;
+          const toggleInTree = (nodes: import('@/lib/types').WbsNode[]): import('@/lib/types').WbsNode[] =>
+            nodes.map((n) => {
+              if (n.id === nodeId) return { ...n, done: !n.done };
+              if (n.children && n.children.length > 0) return { ...n, children: toggleInTree(n.children) };
+              return n;
+            });
+          const curMap = snapshot.project.plan_json?.wbsNodes ?? {};
+          const nextMap = { ...curMap, [taskId]: toggleInTree(curMap[taskId] ?? []) };
+          setSaveState('saving');
+          const res = await fetch(`/api/projects/${projectId}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              planJson: {
+                ...snapshot.project.plan_json,
+                wbsNodes: nextMap,
+              },
+            }),
+          });
+          if (res.ok) {
+            setSaveState('saved');
+            await fetchSnapshot();
+          } else {
+            setSaveState('error');
+          }
+        }}
         onQuickSaveDates={(task, sDate, dDate) =>
           void handleQuickSaveDates(task, sDate, dDate)
         }

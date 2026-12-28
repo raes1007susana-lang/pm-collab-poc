@@ -72,6 +72,8 @@ interface ExtractedSemantics {
   isPlaytest: boolean;
   isTraining: boolean;
   isOralCheck: boolean;
+  isInterview: boolean;
+  isPresentation: boolean;
   isWebsiteOrApp: boolean;
   isSopOrProcurement: boolean;
   hasExplicitVenueNeed: boolean;
@@ -142,7 +144,7 @@ function extractGoalSemantics(text: string): ExtractedSemantics {
   }
 
   const outputMatch = cleaned.match(
-    /(回饋摘要|試玩報告|分析報告|口頭演練|通過紀錄|操作手冊|SOP|流程表單|簡報|網頁|網站|頁面|原型|名單|紀錄)/i
+    /(回饋摘要|試玩報告|改善建議|分析報告|口頭演練|通過紀錄|操作手冊|SOP|流程表單|操作步驟|簡報|網頁|網站|頁面|原型|名單|紀錄)/i
   );
 
   return {
@@ -153,6 +155,8 @@ function extractGoalSemantics(text: string): ExtractedSemantics {
     isPlaytest: /(試玩|桌遊|遊戲|測試者|玩家|playtest)/i.test(cleaned),
     isTraining: /(訓練|志工|導覽|培訓|教學|上課|工作坊)/i.test(cleaned),
     isOralCheck: /(口頭|演練|考核|通過|驗收演練|試講)/i.test(cleaned),
+    isInterview: /(訪談|访谈|受訪|人因|易用性|使用者研究)/i.test(cleaned),
+    isPresentation: /(簡報|分組報告|課堂|上台|彩排|pitch|發表)/i.test(cleaned),
     isWebsiteOrApp: /(網頁|網站|上線|頁面|功能|開發|串接|系統|App|MVP)/i.test(cleaned),
     isSopOrProcurement: /(核銷|採購|合約|法務|SOP|流程|表單|簽核|報帳)/i.test(cleaned),
     hasExplicitVenueNeed: /(場地|會議室|教室|現場|線下|場次)/.test(cleaned),
@@ -686,6 +690,166 @@ export function generateReverseWbsDraft(input: GenerateWbsInput): GeneratedWbsDr
           role: 'approver',
           preds: ['t4'],
           subtasks: ['歸檔通過名單給配合窗口／排班負責人'],
+        },
+      ],
+    };
+  } else if (sem.isInterview) {
+    const interviewee = sem.countLabel || '目標受訪者';
+    const receiver = /設計師/.test(semanticSource) ? '設計師' : '專案團隊';
+    bp = {
+      phases: [
+        { key: 'ph-1', name: '階段一：訪綱設計與受訪邀約', goal: `確定想觀察的步驟與 ${interviewee} 時段` },
+        { key: 'ph-2', name: '階段二：執行訪談與現場觀察', goal: '每場留下可追溯的卡點紀錄與原話' },
+        { key: 'ph-3', name: '階段三：整理難點清單並交付', goal: `交給${receiver}能直接修改的具體問題` },
+      ],
+      milestones: [
+        {
+          key: 'ms-1',
+          phaseKey: 'ph-1',
+          name: `${interviewee}與訪綱就緒`,
+          frac: 0.32,
+          criteria: `${interviewee}皆已確定時段與訪談方式，並寫好要實測的操作步驟`,
+        },
+        {
+          key: 'ms-2',
+          phaseKey: 'ph-2',
+          name: '完成所有場次訪談與觀察紀錄',
+          frac: 0.76,
+          criteria: '每場都有獨立觀察紀錄，清楚指出受訪者在哪個步驟停下來',
+        },
+        {
+          key: 'ms-3',
+          phaseKey: 'ph-3',
+          name: `交付核心操作難點清單給${receiver}`,
+          frac: 1.0,
+          criteria: `列出最常卡住的操作步驟並附上觀察證據交給${receiver}`,
+        },
+      ],
+      tasks: [
+        {
+          key: 't1',
+          milestoneKey: 'ms-1',
+          title: `擬定要觀察的操作步驟與訪談提綱`,
+          startFrac: 0,
+          endFrac: 0.22,
+          role: 'approver',
+          preds: [],
+          subtasks: ['列出 3–5 個一定要測的核心操作流程', '避免只問「好不好用」，改問實際任務怎麼做'],
+        },
+        {
+          key: 't2',
+          milestoneKey: 'ms-1',
+          title: `邀約 ${interviewee} 並敲定每場訪談時段`,
+          startFrac: 0.08,
+          endFrac: 0.32,
+          role: 'doer1',
+          preds: [],
+          subtasks: ['整理受訪候選名單與聯絡窗口', '發出時段確認與會議連結／地點'],
+        },
+        {
+          key: 't3',
+          milestoneKey: 'ms-2',
+          title: `先試跑 1 場並完成全部 ${interviewee} 訪談`,
+          startFrac: 0.34,
+          endFrac: 0.76,
+          role: 'doer2',
+          preds: ['t1', 't2'],
+          subtasks: ['先用訪談提綱試走 1 場微調順序', '每場即時記下受訪者停頓的畫面與原話'],
+        },
+        {
+          key: 't4',
+          milestoneKey: 'ms-3',
+          title: `彙整重複卡點並交付操作難點清單給${receiver}`,
+          startFrac: 0.78,
+          endFrac: 1.0,
+          role: 'approver',
+          preds: ['t3'],
+          subtasks: ['依操作步驟歸納最常卡住的前 3 個問題', `附上具體觀察範例與截圖交給${receiver}`],
+        },
+      ],
+    };
+  } else if (sem.isPresentation) {
+    const durationMatch = semanticSource.match(/(\d+)\s*分鐘/);
+    const duration = durationMatch ? `${durationMatch[1]} 分鐘` : '指定時間';
+    bp = {
+      phases: [
+        { key: 'ph-1', name: '階段一：主軸大綱與時間分配', goal: `把 ${duration} 明確分給每位講者` },
+        { key: 'ph-2', name: '階段二：分頭製作與合併簡報', goal: '對齊版面風格並整合為同一份檔案' },
+        { key: 'ph-3', name: '階段三：計時彩排與正式發表', goal: '確保每人順利上台且不超時' },
+      ],
+      milestones: [
+        {
+          key: 'ms-1',
+          phaseKey: 'ph-1',
+          name: '簡報架構與每人段落定案',
+          frac: 0.28,
+          criteria: `每段都有明確講者、負責頁數與 ${duration} 內的時間上限`,
+        },
+        {
+          key: 'ms-2',
+          phaseKey: 'ph-2',
+          name: '完整投影片定稿可進行彩排',
+          frac: 0.68,
+          criteria: '所有人的投影片已合成一份完整可播放檔案',
+        },
+        {
+          key: 'ms-3',
+          phaseKey: 'ph-3',
+          name: '完成全員計時彩排與正式上台報告',
+          frac: 1.0,
+          criteria: `全員一起計時彩排通過，簡報於 ${duration} 內順利報告完畢`,
+        },
+      ],
+      tasks: [
+        {
+          key: 't1',
+          milestoneKey: 'ms-1',
+          title: `確認簡報核心重點與 ${duration} 分段時間表`,
+          startFrac: 0,
+          endFrac: 0.28,
+          role: 'approver',
+          preds: [],
+          subtasks: ['選出觀眾一定要記住的 3 個核心結論', '確認每位組員負責的段落與秒數'],
+        },
+        {
+          key: 't2',
+          milestoneKey: 'ms-2',
+          title: '各自完成負責頁數的投影片草稿',
+          startFrac: 0.3,
+          endFrac: 0.56,
+          role: 'doer1',
+          preds: ['t1'],
+          subtasks: ['套用共同母片模板，每頁只放一個重點', '寫下上台時要講的關鍵逐字重點'],
+        },
+        {
+          key: 't3',
+          milestoneKey: 'ms-2',
+          title: '合併全組投影片並統一開場與結尾轉場',
+          startFrac: 0.56,
+          endFrac: 0.68,
+          role: 'doer2',
+          preds: ['t2'],
+          subtasks: ['對齊字體與圖表大小', '確認檔案在現場設備能正常播放'],
+        },
+        {
+          key: 't4',
+          milestoneKey: 'ms-3',
+          title: `全員計時彩排 1 次並修剪超時段落`,
+          startFrac: 0.7,
+          endFrac: 0.9,
+          role: 'partner',
+          preds: ['t3'],
+          subtasks: [`實際拿碼錶計時確認壓在 ${duration} 內`, '微調交棒話術與簡報頁數'],
+        },
+        {
+          key: 't5',
+          milestoneKey: 'ms-3',
+          title: '定稿最終簡報檔並完成正式上台報告',
+          startFrac: 0.9,
+          endFrac: 1.0,
+          role: 'approver',
+          preds: ['t4'],
+          subtasks: ['備份 PDF 與簡報檔至隨身碟／雲端', '全員完成正式發表'],
         },
       ],
     };

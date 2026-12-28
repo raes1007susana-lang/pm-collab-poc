@@ -24,6 +24,8 @@ import {
   type TaskRecord,
 } from '@/lib/types';
 
+import { SharedWbsGanttSheet } from '@/components/SharedWbsGanttSheet';
+
 export interface SwitcherProjectItem {
   id: string;
   name: string;
@@ -51,6 +53,7 @@ export interface SplitProjectWorkspaceProps {
   onTriggerDeliver: (task: TaskRecord) => void;
   onReopenTask: (task: TaskRecord) => Promise<void> | void;
   onToggleSubtask: (subtask: SubtaskRecord) => Promise<void> | void;
+  onToggleWbsNode?: (taskId: string, nodeId: string) => Promise<void> | void;
   onQuickSaveDates: (
     task: TaskRecord,
     newStartDate: string | null,
@@ -91,6 +94,7 @@ export function SplitProjectWorkspace({
   onTriggerDeliver,
   onReopenTask,
   onToggleSubtask,
+  onToggleWbsNode,
   onQuickSaveDates,
   onCreateInlineTask,
   onOpenMemberDrawer,
@@ -127,6 +131,7 @@ export function SplitProjectWorkspace({
   );
 
   // Split view UI state
+  const [listMode, setListMode] = useState<'urgency' | 'wbs'>('urgency');
   const [split, setSplit] = useState<number>(0.48);
   const [rememberSplit, setRememberSplit] = useState<number>(0.48);
   const [ganttOpen, setGanttOpen] = useState<boolean>(true);
@@ -922,9 +927,9 @@ export function SplitProjectWorkspace({
                 <button
                   type="button"
                   className="helpkey duet-btn-outlined"
-                  onClick={() => router.push(`/project/${project.id}/plan`)}
+                  onClick={() => router.push(`/project/${project.id}/plan?step=2`)}
                 >
-                  <span>編輯規劃</span>
+                  <span>工作拆解與規劃 ↗</span>
                 </button>
               </div>
             )}
@@ -1145,62 +1150,88 @@ export function SplitProjectWorkspace({
                 </button>
               )}
 
-              <div className="period">
+              <div className="duet-view-switch" role="tablist" aria-label="任務排列方式">
                 <button
                   type="button"
-                  className="icon back"
-                  aria-label="往前一週"
-                  onClick={() => {
-                    setManualRange(true);
-                    setOriginOffset((o) => clamp(o - 7, -60, 120));
-                  }}
+                  role="tab"
+                  aria-selected={listMode === 'urgency'}
+                  className={listMode === 'urgency' ? 'on' : ''}
+                  onClick={() => setListMode('urgency')}
                 >
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <path d="m15 18-6-6 6-6" />
-                  </svg>
-                </button>
-                <span className="periodtext">
-                  {formatMD(periodStartIso)} – {formatMD(periodEndIso)}
-                </span>
-                <button
-                  type="button"
-                  className="icon forward"
-                  aria-label="往後一週"
-                  onClick={() => {
-                    setManualRange(true);
-                    setOriginOffset((o) => clamp(o + 7, -60, 120));
-                  }}
-                >
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <path d="m9 18 6-6-6-6" />
-                  </svg>
+                  依到期順序
                 </button>
                 <button
                   type="button"
-                  className="tod duet-btn-subtle"
-                  onClick={() => {
-                    setManualRange(false);
-                    setOriginOffset(windowDays === 10 ? -3 : -4);
-                  }}
+                  role="tab"
+                  aria-selected={listMode === 'wbs'}
+                  data-testid="workspace-wbs-view-tab"
+                  className={listMode === 'wbs' ? 'on' : ''}
+                  onClick={() => setListMode('wbs')}
                 >
-                  今天
+                  依階段 WBS
                 </button>
               </div>
 
-              <button
-                type="button"
-                className="toggle"
-                aria-expanded={ganttOpen}
-                data-testid="toggle-gantt-btn"
-                onClick={() => toggleGanttOpen(!ganttOpen)}
-              >
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <path d="M6 5h12" />
-                  <path d="M4 12h10" />
-                  <path d="M12 19h8" />
-                </svg>
-                <span>{ganttOpen ? '收起甘特圖' : '展開甘特圖'}</span>
-              </button>
+              {listMode === 'urgency' && (
+                <>
+                  <div className="period">
+                    <button
+                      type="button"
+                      className="icon back"
+                      aria-label="往前一週"
+                      onClick={() => {
+                        setManualRange(true);
+                        setOriginOffset((o) => clamp(o - 7, -60, 120));
+                      }}
+                    >
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <path d="m15 18-6-6 6-6" />
+                      </svg>
+                    </button>
+                    <span className="periodtext">
+                      {formatMD(periodStartIso)} – {formatMD(periodEndIso)}
+                    </span>
+                    <button
+                      type="button"
+                      className="icon forward"
+                      aria-label="往後一週"
+                      onClick={() => {
+                        setManualRange(true);
+                        setOriginOffset((o) => clamp(o + 7, -60, 120));
+                      }}
+                    >
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <path d="m9 18 6-6-6-6" />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      className="tod duet-btn-subtle"
+                      onClick={() => {
+                        setManualRange(false);
+                        setOriginOffset(windowDays === 10 ? -3 : -4);
+                      }}
+                    >
+                      今天
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="toggle"
+                    aria-expanded={ganttOpen}
+                    data-testid="toggle-gantt-btn"
+                    onClick={() => toggleGanttOpen(!ganttOpen)}
+                  >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M6 5h12" />
+                      <path d="M4 12h10" />
+                      <path d="M12 19h8" />
+                    </svg>
+                    <span>{ganttOpen ? '收起甘特圖' : '展開甘特圖'}</span>
+                  </button>
+                </>
+              )}
             </div>
 
             {/* Inline quick-add bar */}
@@ -1282,7 +1313,41 @@ export function SplitProjectWorkspace({
               </div>
             )}
 
-            {/* ===== Split Sheet (.sheet) ===== */}
+            {listMode === 'wbs' ? (
+              <SharedWbsGanttSheet
+                mode="execute"
+                defaultSplit={0.55}
+                phases={project.plan_json?.phases ?? []}
+                milestones={milestones}
+                tasks={visibleTasks}
+                subtasks={snapshot.subtasks}
+                wbsNodes={project.plan_json?.wbsNodes}
+                assignees={snapshot.assignees}
+                taskAssignees={taskAssignees}
+                dependencies={dependencies}
+                projectDeadline={project.deadline}
+                projectDeadlineLabel={project.deadline_label}
+                canEditSchedule={isPm}
+                onPatchTaskField={(t, field, val) => {
+                  if (field === 'due_date') {
+                    void onQuickSaveDates(t, t.start_date, val);
+                  } else if (field === 'start_date') {
+                    void onQuickSaveDates(t, val || null, t.due_date || today);
+                  }
+                }}
+                onToggleSubtask={onToggleSubtask}
+                onToggleWbsNode={onToggleWbsNode}
+                onTriggerDeliver={onTriggerDeliver}
+                onReopenTask={onReopenTask}
+                onInspectTask={onInspectTask}
+                onEditPhaseStructure={
+                  isPm
+                    ? () => router.push(`/project/${project.id}/plan?step=2`)
+                    : undefined
+                }
+              />
+            ) : (
+            /* ===== Split Sheet (.sheet) ===== */
             <div
               className={`sheet ${resizing ? 'resizing' : ''}`}
               ref={sheetRef}
@@ -1833,6 +1898,7 @@ export function SplitProjectWorkspace({
                 </span>
               </button>
             </div>
+            )}
 
             {/* Footer Legend (.foot) */}
             <div className="foot">

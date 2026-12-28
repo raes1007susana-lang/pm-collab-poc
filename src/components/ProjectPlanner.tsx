@@ -2,10 +2,8 @@
 
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CascadeRescheduleModal } from '@/components/CascadeRescheduleModal';
-import { GanttChart } from '@/components/GanttChart';
-import { MultiAssigneePicker } from '@/components/MultiAssigneePicker';
 import {
   IconChev,
   IconDown,
@@ -13,10 +11,10 @@ import {
   IconUp,
   IconX,
 } from '@/components/Icons';
-import { avatarColorFor, formatMD } from '@/lib/dates';
+import { SharedWbsGanttSheet } from '@/components/SharedWbsGanttSheet';
+import { addDays, diffDays, formatMD, todayIso } from '@/lib/dates';
 import {
   computeCascadeImpact,
-  getPredecessorReadiness,
   getValidMilestones,
   pruneDependencies,
   wouldCreateCycle,
@@ -24,7 +22,12 @@ import {
   type ImpactedTaskItem,
 } from '@/lib/dependencies';
 import {
-  formatTaskAssignees,
+  evaluatePlanDiagnostics,
+  getMergedTaskWbsTree,
+  PLAN_GOAL_PRESETS,
+  suggestTaskSplitParts,
+} from '@/lib/plan-diagnostics';
+import {
   getTaskAssigneeIds,
   type AssigneeOption,
   type MemberRoleType,
@@ -32,56 +35,63 @@ import {
   type PlanPhase,
   type ProjectRecord,
   type ProjectSnapshot,
+  type SubtaskRecord,
   type TaskRecord,
+  type WbsNode,
 } from '@/lib/types';
-import type {
-  GeneratedWbsDraft,
-  ProjectTemplateType,
-  ReverseStakeholderInput,
+import {
+  generateReverseWbsDraft,
+  type GeneratedWbsDraft,
+  type ProjectTemplateType,
+  type ReverseStakeholderInput,
 } from '@/lib/wbs-generator';
 
-const STEPS: Array<{ label: string; title: string; hint: string }> = [
-  {
-    label: '專案定義',
-    title: '你想完成什麼專案？',
-    hint: '可直接使用下方「反向拆解／匯入 Markdown」一鍵產生草案，或手動填寫專案定義。',
-  },
-  {
-    label: '階段規劃',
-    title: '這個專案分成哪些階段？',
-    hint: '把專案分成幾個大段，例如 MVP 1.0',
-  },
-  {
-    label: '里程碑',
-    title: '每個階段要達成什麼成果？',
-    hint: '寫下可驗收的成果，例如遊戲介紹網頁上線',
-  },
-  {
-    label: '主要任務',
-    title: '達成這些成果需要哪些主要任務？',
-    hint: '把成果拆成可指派的工作，例如畫網頁線框圖',
-  },
-  {
-    label: '時程與分工',
-    title: '安排時程與分工',
-    hint: '設定團隊成員、任務起訖日與前置任務，調整任務日期不會改動專案 Deadline。',
-  },
-  {
-    label: '規劃預覽',
-    title: '確認規劃',
-    hint: '確認結構與甘特圖時程，按「完成規劃」即可進入專案主頁。',
-  },
+const FOUR_STEPS: Array<{
+  num: number;
+  label: string;
+  sub: string;
+}> = [
+  { num: 1, label: '專案定義', sub: '想完成什麼？' },
+  { num: 2, label: '工作拆解', sub: '階段・里程碑・任務' },
+  { num: 3, label: '時程與分工', sub: '誰做・何時完成' },
+  { num: 4, label: '規劃預覽', sub: '真的做完得了嗎？' },
 ];
 
+const DIRECT_PH_ID = '__direct__';
 const UNGROUPED_MS_ID = '__ungrouped__';
-const DIRECT_PH_ID = '__direct_project__';
 
 function makeLocalId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID().slice(0, 8)}`;
+  }
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
+function makeUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+function mapUrlStep(rawStep: number): number {
+  if (!Number.isInteger(rawStep) || rawStep < 1) return 1;
+  if (rawStep === 1) return 1;
+  if (rawStep >= 2 && rawStep <= 4) {
+    // Support both new 4-step (?step=2..4) and legacy bookmarks (?step=5 -> 3, ?step=6 -> 4)
+    return rawStep;
+  }
+  if (rawStep === 5) return 3;
+  if (rawStep >= 6) return 4;
+  return 1;
+}
+
 interface ProjectPlannerProps {
-  projectId: string | null; // null when creating a brand-new project at /plan/new
+  projectId: string | null; // null at /plan/new
 }
 
 interface PendingCascadeContext {
@@ -94,110 +104,202 @@ interface PendingCascadeContext {
 export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const initialStepParam = Number(searchParams.get('step') || '1');
-  const clampedInitialStep =
-    Number.isInteger(initialStepParam) && initialStepParam >= 1 && initialStepParam <= 6
-      ? initialStepParam
-      : 1;
+  const rawStepParam = Number(searchParams.get('step') || '1');
+  // Preserve direct query routing: ?step=2 -> Step 2 (工作拆解), ?step=3 -> Step 3, ?step=4 -> Step 4
+  const initialStep = projectId ? mapUrlStep(rawStepParam) : 1;
 
-  const [step, setStep] = useState<number>(projectId ? clampedInitialStep : 1);
-  const [loading, setLoading] = useState<boolean>(Boolean(projectId));
-  const [saving, setSaving] = useState(false);
-  const [savedLabel, setSavedLabel] = useState('');
-  const [errorMsg, setErrorMsg] = useState('');
-  const [finishMissing, setFinishMissing] = useState<{
-    needMilestone: boolean;
-    needTask: boolean;
-  } | null>(null);
-
-  // Project definition fields (Step 1)
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(projectId);
-  const [planned, setPlanned] = useState(false);
-  const [name, setName] = useState('');
-  const [purpose, setPurpose] = useState('');
-  const [scopeIn, setScopeIn] = useState('');
-  const [scopeOut, setScopeOut] = useState('');
-  const [deliverable, setDeliverable] = useState('');
-  const [deadline, setDeadline] = useState('');
-  const [noDeadline, setNoDeadline] = useState(false);
-  const [deadlineLabel, setDeadlineLabel] = useState('Deadline');
-
-  // Reverse WBS & Markdown Importer state (Step 1)
-  const [step1Mode, setStep1Mode] = useState<'reverse' | 'markdown' | 'manual'>(
-    projectId ? 'manual' : 'reverse'
+  const [step, setStep] = useState<number>(initialStep);
+  const [maxVisitedStep, setMaxVisitedStep] = useState<number>(
+    projectId ? Math.max(4, initialStep) : 1
   );
-  const [reverseOpen, setReverseOpen] = useState<boolean>(!projectId);
-  const [projectType, setProjectType] = useState<ProjectTemplateType>('pilot');
-  const [reverseStakeholders, setReverseStakeholders] = useState<ReverseStakeholderInput[]>([]);
-  const [revStName, setRevStName] = useState('');
-  const [revStRole, setRevStRole] = useState<MemberRoleType>('doer');
-  const [revStSpec, setRevStSpec] = useState('');
-  const [markdownInput, setMarkdownInput] = useState('');
-  const [generatingWbs, setGeneratingWbs] = useState(false);
-  const [applyingWbs, setApplyingWbs] = useState(false);
-  const [generatedWbsResult, setGeneratedWbsResult] = useState<{
-    mode: 'ai' | 'markdown' | 'template';
-    draft: GeneratedWbsDraft;
+  const [loading, setLoading] = useState<boolean>(Boolean(projectId));
+  const [saving, setSaving] = useState<boolean>(false);
+  const [savedLabel, setSavedLabel] = useState<string>('');
+  const [errorMsg, setErrorMsg] = useState<string>('');
+  const [noticeMsg, setNoticeMsg] = useState<{
+    text: string;
+    tone: 'ok' | 'warn';
   } | null>(null);
+  const [guides, setGuides] = useState<boolean>(true);
+  const [localPreviewMode, setLocalPreviewMode] = useState<boolean>(false);
 
-  // Plan structure (Steps 2–3, plus dependencies, multi-assignees & memberRoles)
+  // Core Project Fields (Step 01)
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(projectId);
+  const [planned, setPlanned] = useState<boolean>(false);
+  const [step1Tab, setStep1Tab] = useState<'goal' | 'markdown'>('goal');
+  const [selectedPresetIdx, setSelectedPresetIdx] = useState<number>(
+    projectId ? -1 : 0
+  );
+  const [goal, setGoal] = useState<string>(
+    projectId ? '' : PLAN_GOAL_PRESETS[0].goal
+  );
+  const [name, setName] = useState<string>(
+    projectId ? '' : PLAN_GOAL_PRESETS[0].name
+  );
+  const [customName, setCustomName] = useState<boolean>(Boolean(projectId));
+  const [deliverable, setDeliverable] = useState<string>(
+    projectId ? '' : PLAN_GOAL_PRESETS[0].goal
+  );
+  const [customProof, setCustomProof] = useState<boolean>(Boolean(projectId));
+  const [purpose, setPurpose] = useState<string>('');
+  const [scopeIn, setScopeIn] = useState<string>('');
+  const [scopeOut, setScopeOut] = useState<string>('');
+  const [deadline, setDeadline] = useState<string>(
+    projectId ? '' : PLAN_GOAL_PRESETS[0].deadline
+  );
+  const [noDeadline, setNoDeadline] = useState<boolean>(false);
+  const [deadlineLabel, setDeadlineLabel] = useState<string>('Deadline');
+  const [projectType, setProjectType] = useState<ProjectTemplateType>(
+    projectId ? 'pilot' : PLAN_GOAL_PRESETS[0].projectType
+  );
+
+  // Step 01 helpers: 3-question scaffold, criteria editor, stakeholders & Markdown
+  const [scaffoldOpen, setScaffoldOpen] = useState<boolean>(false);
+  const [scaffold, setScaffold] = useState<[string, string, string]>(['', '', '']);
+  const [editingProof, setEditingProof] = useState<boolean>(false);
+  const [stakeholderBoxOpen, setStakeholderBoxOpen] = useState<boolean>(false);
+  const [reverseStakeholders, setReverseStakeholders] = useState<ReverseStakeholderInput[]>([]);
+  const [revStName, setRevStName] = useState<string>('');
+  const [revStRole, setRevStRole] = useState<MemberRoleType>('doer');
+  const [revStSpec, setRevStSpec] = useState<string>('');
+  const [markdownInput, setMarkdownInput] = useState<string>('');
+  const [builtGoalSignature, setBuiltGoalSignature] = useState<string | null>(null);
+  const [goalChangePrompt, setGoalChangePrompt] = useState<boolean>(false);
+  const [generatingWbs, setGeneratingWbs] = useState<boolean>(false);
+  const [wbsCoachingTips, setWbsCoachingTips] = useState<string[]>([]);
+
+  // WBS Hierarchy Data (Step 02–04)
   const [phases, setPhases] = useState<PlanPhase[]>([]);
   const [milestones, setMilestones] = useState<PlanMilestone[]>([]);
+  const [tasks, setTasks] = useState<TaskRecord[]>([]);
+  const [subtasks, setSubtasks] = useState<SubtaskRecord[]>([]);
+  const [wbsNodes, setWbsNodes] = useState<Record<string, WbsNode[]>>({});
   const [dependencies, setDependencies] = useState<Record<string, string[]>>({});
   const [taskAssignees, setTaskAssignees] = useState<Record<string, string[]>>({});
   const [memberRoles, setMemberRoles] = useState<Record<string, MemberRoleType>>({});
-  const [openPredPickerId, setOpenPredPickerId] = useState<string | null>(null);
-  const [extraOpen, setExtraOpen] = useState<Record<string, boolean>>({});
-  const [treeClosed, setTreeClosed] = useState<Record<string, boolean>>({});
+  const [assignees, setAssignees] = useState<AssigneeOption[]>([
+    { id: 'local-pm', display_name: '我（PM）', role: 'pm', specialty: '專案協調與驗收' },
+  ]);
 
-  // Real DB tasks & team members (Steps 4–6)
-  const [tasks, setTasks] = useState<TaskRecord[]>([]);
-  const [assignees, setAssignees] = useState<AssigneeOption[]>([]);
+  // Step 02 UI selections & collapsible WBS state
+  const [selPhaseId, setSelPhaseId] = useState<string>('');
+  const [selMilestoneId, setSelMilestoneId] = useState<string>('');
+  const [editingMsCriteriaId, setEditingMsCriteriaId] = useState<string | null>(null);
+  // IMPORTANT: Beginner default = only collapsed to Main Tasks! Subtasks expand on click.
+  const [expandedTaskIds, setExpandedTaskIds] = useState<Record<string, boolean>>({});
+  const [collapsedWbsNodeIds, setCollapsedWbsNodeIds] = useState<Record<string, boolean>>({});
+  const [splittingTaskId, setSplittingTaskId] = useState<string | null>(null);
+  const [splitDraftA, setSplitDraftA] = useState<string>('');
+  const [splitDraftB, setSplitDraftB] = useState<string>('');
+  const [newTaskTitle, setNewTaskTitle] = useState<string>('');
+  const [newSubInputs, setNewSubInputs] = useState<Record<string, string>>({});
+  const [newChildInputs, setNewChildInputs] = useState<Record<string, string>>({});
+  const [addingChildParentId, setAddingChildParentId] = useState<string | null>(null);
+  const [showFullWbsOverview, setShowFullWbsOverview] = useState<boolean>(false);
 
-  // Selection state for split panels
-  const [selPh3, setSelPh3] = useState<string>(DIRECT_PH_ID);
-  const [selMs4, setSelMs4] = useState<string>(UNGROUPED_MS_ID);
-  const [newTaskMsId, setNewTaskMsId] = useState<string>(UNGROUPED_MS_ID);
-  const [selPh5, setSelPh5] = useState<string>(DIRECT_PH_ID);
-
-  // Inputs for adding task (Step 4) & collapsible member form (Step 5)
-  const [newTaskName, setNewTaskName] = useState('');
-  const [showAddMemberForm, setShowAddMemberForm] = useState(false);
-  const [newMemberName, setNewMemberName] = useState('');
-  const [newMemberSpecialty, setNewMemberSpecialty] = useState('');
-
-  // Cascade reschedule modal state (Step 5)
+  // Step 03 UI controls
+  const [showAddMemberForm, setShowAddMemberForm] = useState<boolean>(false);
+  const [newMemberName, setNewMemberName] = useState<string>('');
+  const [newMemberSpecialty, setNewMemberSpecialty] = useState<string>('');
+  const [newMemberRoleType, setNewMemberRoleType] = useState<MemberRoleType>('doer');
   const [pendingCascade, setPendingCascade] =
     useState<PendingCascadeContext | null>(null);
+
+  // Step 04 UI diagnostic locate state
+  const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
+  const [flaggedTaskIds, setFlaggedTaskIds] = useState<Set<string>>(new Set());
+
+  const wbsSaveTimerRef = useRef<number | null>(null);
+  const today = todayIso();
+
+  // Suggest live name & deliverable checklist from goal sentence in Step 01
+  const syncLiveSuggestionFromGoal = useCallback(
+    (nextGoal: string, forceName = false, forceProof = false) => {
+      const trimmed = nextGoal.trim();
+      if (!trimmed) {
+        if (!customName || forceName) setName('');
+        if (!customProof || forceProof) setDeliverable('');
+        return;
+      }
+      const previewDraft = generateReverseWbsDraft({
+        deliverable: trimmed,
+        deadline: noDeadline ? null : deadline || null,
+        projectType,
+        today,
+      });
+      if (!customName || forceName) {
+        setName(previewDraft.projectName);
+      }
+      if (!customProof || forceProof) {
+        const proofLines = previewDraft.milestones
+          .map((m) => m.criteria || m.name)
+          .filter(Boolean);
+        setDeliverable(
+          proofLines.length > 0 ? proofLines.join('\n') : previewDraft.deliverable
+        );
+      }
+    },
+    [customName, customProof, deadline, noDeadline, projectType, today]
+  );
+
+  // Initialize live suggestion on /plan/new preset load & check PM auth status cleanly
+  useEffect(() => {
+    if (!projectId) {
+      if (goal && (!deliverable || deliverable === goal)) {
+        syncLiveSuggestionFromGoal(goal, false, true);
+      }
+      void fetch('/api/auth/me', { cache: 'no-store' })
+        .then(async (res) => {
+          if (!res.ok) return;
+          const data = (await res.json()) as { authenticated?: boolean };
+          if (!data.authenticated) {
+            setLocalPreviewMode(true);
+          }
+        })
+        .catch(() => {
+          setLocalPreviewMode(true);
+        });
+    }
+    // Run once at mount for /plan/new preset preview
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const hydrateFromSnapshot = useCallback((snap: ProjectSnapshot) => {
     const p: ProjectRecord = snap.project;
     setActiveProjectId(p.id);
     setPlanned(p.planned);
     setName(p.name);
+    setCustomName(true);
     setPurpose(p.purpose || '');
+    setGoal(p.purpose || p.deliverable || p.name || '');
     setScopeIn(p.scope_in || '');
     setScopeOut(p.scope_out || '');
     setDeliverable(p.deliverable || '');
+    setCustomProof(Boolean(p.deliverable));
     setDeadline(p.deadline || '');
     setNoDeadline(!p.deadline);
     setDeadlineLabel(p.deadline_label || 'Deadline');
-    setPhases(p.plan_json?.phases ?? []);
-    setMilestones(p.plan_json?.milestones ?? []);
-    setDependencies(p.plan_json?.dependencies ?? {});
-    setTaskAssignees(p.plan_json?.taskAssignees ?? {});
-    setMemberRoles(p.plan_json?.memberRoles ?? {});
+    const pj = p.plan_json;
+    setPhases(pj?.phases ?? []);
+    setMilestones(pj?.milestones ?? []);
+    setDependencies(pj?.dependencies ?? {});
+    setTaskAssignees(pj?.taskAssignees ?? {});
+    setMemberRoles(pj?.memberRoles ?? {});
+    setWbsNodes(pj?.wbsNodes ?? {});
     if (
-      p.plan_json?.projectType === 'pilot' ||
-      p.plan_json?.projectType === 'launch' ||
-      p.plan_json?.projectType === 'event' ||
-      p.plan_json?.projectType === 'ops' ||
-      p.plan_json?.projectType === 'custom'
+      pj?.projectType === 'pilot' ||
+      pj?.projectType === 'launch' ||
+      pj?.projectType === 'event' ||
+      pj?.projectType === 'ops' ||
+      pj?.projectType === 'custom'
     ) {
-      setProjectType(p.plan_json.projectType);
+      setProjectType(pj.projectType);
     }
     setTasks(snap.tasks ?? []);
+    setSubtasks(snap.subtasks ?? []);
     setAssignees(snap.assignees ?? []);
+    setBuiltGoalSignature((p.purpose || p.deliverable || p.name || '').trim());
+    setMaxVisitedStep(4);
   }, []);
 
   const loadExistingProject = useCallback(
@@ -207,7 +309,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
       try {
         const res = await fetch(`/api/projects/${pid}`, { cache: 'no-store' });
         if (res.status === 401 || res.status === 403) {
-          setErrorMsg('請先以專案 PM 帳號登入後再進行專案規劃。');
+          setErrorMsg('請先以專案 PM 帳號登入後再編輯專案規劃。');
           return;
         }
         if (!res.ok) {
@@ -234,6 +336,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     }
   }, [projectId, loadExistingProject]);
 
+  // Derived WBS references
   const phaseIdSet = useMemo(() => new Set(phases.map((p) => p.id)), [phases]);
   const directMilestones = useMemo(
     () => milestones.filter((m) => !m.ph || !phaseIdSet.has(m.ph)),
@@ -243,101 +346,59 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     () => getValidMilestones(milestones),
     [milestones]
   );
-  const orderedMilestones = useMemo(
-    () => [
-      ...phases.flatMap((ph) => milestones.filter((m) => m.ph === ph.id)),
-      ...directMilestones,
-    ],
-    [phases, milestones, directMilestones]
+  const milestoneIdSet = useMemo(
+    () => new Set(milestones.map((m) => m.id)),
+    [milestones]
+  );
+  const ungroupedTasks = useMemo(
+    () => tasks.filter((t) => !t.milestone_id || !milestoneIdSet.has(t.milestone_id)),
+    [tasks, milestoneIdSet]
   );
 
-  // Keep split panel selections valid across phase/milestone additions & deletions
-  const ungroupedCount = tasks.filter(
-    (t) => !t.milestone_id || !milestones.some((m) => m.id === t.milestone_id)
-  ).length;
+  // Keep Step 02 selections valid cleanly
+  useEffect(() => {
+    const hasActivePh =
+      phases.some((p) => p.id === selPhaseId) ||
+      (selPhaseId === DIRECT_PH_ID && (directMilestones.length > 0 || phases.length === 0));
+    if (!hasActivePh) {
+      if (phases.length > 0) {
+        setSelPhaseId(phases[0].id);
+      } else {
+        setSelPhaseId(DIRECT_PH_ID);
+      }
+    }
+  }, [phases, directMilestones.length, selPhaseId]);
+
+  const currentPhaseMilestones = useMemo(() => {
+    if (selPhaseId === DIRECT_PH_ID || phases.length === 0) {
+      return directMilestones;
+    }
+    return milestones.filter((m) => m.ph === selPhaseId);
+  }, [selPhaseId, phases.length, directMilestones, milestones]);
 
   useEffect(() => {
-    if (phases.length > 0) {
-      const validSel3 =
-        phases.some((x) => x.id === selPh3) ||
-        (selPh3 === DIRECT_PH_ID && directMilestones.length > 0);
-      if (!validSel3) {
-        setSelPh3(phases[0].id);
+    const valid =
+      currentPhaseMilestones.some((m) => m.id === selMilestoneId) ||
+      (selMilestoneId === UNGROUPED_MS_ID && ungroupedTasks.length > 0);
+    if (!valid) {
+      if (currentPhaseMilestones.length > 0) {
+        setSelMilestoneId(currentPhaseMilestones[0].id);
+      } else if (ungroupedTasks.length > 0) {
+        setSelMilestoneId(UNGROUPED_MS_ID);
+      } else {
+        setSelMilestoneId('');
       }
-    } else if (selPh3 !== DIRECT_PH_ID) {
-      setSelPh3(DIRECT_PH_ID);
     }
-
-    if (phases.length > 0) {
-      const validSel5 =
-        phases.some((x) => x.id === selPh5) ||
-        (selPh5 === DIRECT_PH_ID && directMilestones.length > 0) ||
-        (selPh5 === UNGROUPED_MS_ID && ungroupedCount > 0);
-      if (!validSel5) {
-        setSelPh5(phases[0].id);
-      }
-    } else if (directMilestones.length > 0) {
-      const validSel5 =
-        selPh5 === DIRECT_PH_ID ||
-        (selPh5 === UNGROUPED_MS_ID && ungroupedCount > 0);
-      if (!validSel5) {
-        setSelPh5(DIRECT_PH_ID);
-      }
-    } else if (selPh5 !== UNGROUPED_MS_ID) {
-      setSelPh5(UNGROUPED_MS_ID);
-    }
-
-    if (selMs4 !== UNGROUPED_MS_ID) {
-      if (
-        orderedMilestones.length > 0 &&
-        !orderedMilestones.some((m) => m.id === selMs4)
-      ) {
-        setSelMs4(orderedMilestones[0].id);
-        setNewTaskMsId(orderedMilestones[0].id);
-      } else if (orderedMilestones.length === 0) {
-        setSelMs4(UNGROUPED_MS_ID);
-        setNewTaskMsId(UNGROUPED_MS_ID);
-      }
-    } else if (
-      orderedMilestones.length > 0 &&
-      tasks.length === 0 &&
-      step === 4
-    ) {
-      // Auto-select first milestone when entering Step 4 with no tasks yet
-      setSelMs4(orderedMilestones[0].id);
-      setNewTaskMsId(orderedMilestones[0].id);
-    }
-  }, [
-    phases,
-    directMilestones.length,
-    orderedMilestones,
-    selPh3,
-    selMs4,
-    selPh5,
-    tasks.length,
-    ungroupedCount,
-    step,
-  ]);
-
-  // Clear finish validation banner once requirements are satisfied
-  useEffect(() => {
-    if (!finishMissing) return;
-    const stillNeedMs = validMilestones.length === 0;
-    const stillNeedTask = tasks.length === 0;
-    if (!stillNeedMs && !stillNeedTask) {
-      setFinishMissing(null);
-    }
-  }, [finishMissing, validMilestones.length, tasks.length]);
+  }, [currentPhaseMilestones, selMilestoneId, ungroupedTasks.length]);
 
   const markSaved = (prefix = '已儲存') => {
     const d = new Date();
     setSavedLabel(
-      `${prefix} ${String(d.getHours()).padStart(2, '0')}:${String(
-        d.getMinutes()
-      ).padStart(2, '0')}`
+      `${prefix} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
     );
   };
 
+  // Persist Project Metadata + plan_json (supports graceful local preview fallback if not signed in)
   async function saveProjectMeta(overrides?: {
     name?: string;
     purpose?: string;
@@ -349,69 +410,75 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     dependencies?: Record<string, string[]>;
     taskAssignees?: Record<string, string[]>;
     memberRoles?: Record<string, MemberRoleType>;
+    wbsNodes?: Record<string, WbsNode[]>;
     projectType?: ProjectTemplateType;
     planned?: boolean;
     noDeadline?: boolean;
     deadline?: string;
     labelPrefix?: string;
-  }): Promise<string | null> {
-    const trimmedName = (overrides?.name ?? name).trim();
+  }): Promise<{ id: string | null; isLocalOnly: boolean }> {
+    const trimmedName = (overrides?.name ?? name).trim() || goal.trim().slice(0, 28);
     if (!trimmedName) {
-      setErrorMsg('請先填寫專案名稱。');
-      return null;
+      setErrorMsg('請先填寫專案名稱或目標。');
+      return { id: null, isLocalOnly: true };
+    }
+
+    if (localPreviewMode) {
+      markSaved('本地試排');
+      return { id: activeProjectId || 'local-preview', isLocalOnly: true };
     }
 
     const effNoDl = overrides?.noDeadline ?? noDeadline;
     const effDl = effNoDl ? null : (overrides?.deadline ?? deadline).trim() || null;
-    const effPhases = overrides?.phases ?? phases;
-    const effMiles = overrides?.milestones ?? milestones;
-    const effDeps = overrides?.dependencies ?? dependencies;
-    const effTaskAssignees = overrides?.taskAssignees ?? taskAssignees;
-    const effMemberRoles = overrides?.memberRoles ?? memberRoles;
-    const effProjectType = overrides?.projectType ?? projectType;
-    const effPlanned = overrides?.planned ?? planned;
+    const planJsonPayload = {
+      phases: overrides?.phases ?? phases,
+      milestones: overrides?.milestones ?? milestones,
+      dependencies: overrides?.dependencies ?? dependencies,
+      taskAssignees: overrides?.taskAssignees ?? taskAssignees,
+      memberRoles: overrides?.memberRoles ?? memberRoles,
+      wbsNodes: overrides?.wbsNodes ?? wbsNodes,
+      projectType: overrides?.projectType ?? projectType,
+    };
 
     setSaving(true);
     setErrorMsg('');
 
     try {
-      const planJsonPayload = {
-        phases: effPhases,
-        milestones: effMiles,
-        dependencies: effDeps,
-        taskAssignees: effTaskAssignees,
-        memberRoles: effMemberRoles,
-        projectType: effProjectType,
-      };
-
       if (!activeProjectId) {
         const res = await fetch('/api/projects', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             name: trimmedName,
-            purpose: overrides?.purpose ?? purpose,
+            purpose: overrides?.purpose ?? (goal.trim() || purpose),
             scopeIn: overrides?.scopeIn ?? scopeIn,
             scopeOut: overrides?.scopeOut ?? scopeOut,
             deliverable: overrides?.deliverable ?? deliverable,
             deadline: effDl,
             deadlineLabel: deadlineLabel.trim() || 'Deadline',
-            planned: effPlanned,
+            planned: overrides?.planned ?? planned,
             planJson: planJsonPayload,
           }),
         });
+
+        if (res.status === 401 || res.status === 403 || res.status >= 500) {
+          // Seamless fallback so interactive preview/demo never hits a brick wall
+          setLocalPreviewMode(true);
+          markSaved('試排預覽中');
+          return { id: 'local-preview', isLocalOnly: true };
+        }
+
         const data = (await res.json().catch(() => ({}))) as {
-          ok?: boolean;
           project?: ProjectRecord;
           error?: string;
         };
         if (!res.ok || !data.project) {
           setErrorMsg(data.error || '建立專案失敗');
-          return null;
+          return { id: null, isLocalOnly: true };
         }
         setActiveProjectId(data.project.id);
         markSaved(overrides?.labelPrefix ?? '已儲存草稿');
-        return data.project.id;
+        return { id: data.project.id, isLocalOnly: false };
       }
 
       const res = await fetch(`/api/projects/${activeProjectId}`, {
@@ -419,159 +486,119 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: trimmedName,
-          purpose: overrides?.purpose ?? purpose,
+          purpose: overrides?.purpose ?? (goal.trim() || purpose),
           scopeIn: overrides?.scopeIn ?? scopeIn,
           scopeOut: overrides?.scopeOut ?? scopeOut,
           deliverable: overrides?.deliverable ?? deliverable,
           deadline: effDl,
           deadlineLabel: deadlineLabel.trim() || 'Deadline',
-          planned: effPlanned,
+          planned: overrides?.planned ?? planned,
           planJson: planJsonPayload,
         }),
       });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        error?: string;
-      };
       if (!res.ok) {
-        setErrorMsg(data.error || '儲存專案規劃失敗');
-        return null;
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setErrorMsg(err.error || '儲存專案規劃失敗');
+        return { id: activeProjectId, isLocalOnly: false };
       }
       markSaved(overrides?.labelPrefix ?? '已儲存');
-      return activeProjectId;
+      return { id: activeProjectId, isLocalOnly: false };
     } catch {
-      setErrorMsg('網路錯誤，儲存失敗。');
-      return null;
+      setLocalPreviewMode(true);
+      markSaved('離線試排');
+      return { id: 'local-preview', isLocalOnly: true };
     } finally {
       setSaving(false);
     }
   }
 
-  function handleAddReverseStakeholder() {
-    const cleanName = revStName.trim();
-    if (!cleanName) return;
-    setReverseStakeholders((prev) => [
-      ...prev.filter((x) => x.name !== cleanName),
-      { name: cleanName, roleType: revStRole, specialty: revStSpec.trim() },
-    ]);
-    setRevStName('');
-    setRevStSpec('');
-  }
-
-  async function handleMarkdownFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const text = await file.text();
-    setMarkdownInput(text.slice(0, 12000));
-    e.target.value = '';
-  }
-
-  async function handleGenerateWbsDraft() {
-    setGeneratingWbs(true);
-    setErrorMsg('');
-    try {
-      const res = await fetch('/api/plan/generate-wbs', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          projectName: name.trim(),
-          deliverable: deliverable.trim(),
-          deadline: noDeadline ? null : deadline.trim() || null,
-          projectType,
-          stakeholders: reverseStakeholders,
-          markdownContent: step1Mode === 'markdown' ? markdownInput : '',
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        mode?: 'ai' | 'markdown' | 'template';
-        draft?: GeneratedWbsDraft;
-        error?: string;
-      };
-      if (!res.ok || !data.ok || !data.draft) {
-        setErrorMsg(data.error || '產生草案失敗，請檢查輸入內容。');
-        return;
+  const scheduleMetaSave = useCallback(
+    (nextWbsNodes?: Record<string, WbsNode[]>, nextPhases?: PlanPhase[], nextMiles?: PlanMilestone[]) => {
+      if (wbsSaveTimerRef.current) {
+        window.clearTimeout(wbsSaveTimerRef.current);
       }
-      setGeneratedWbsResult({ mode: data.mode || 'template', draft: data.draft });
-    } catch {
-      setErrorMsg('網路錯誤，無法產生 WBS 草案。');
-    } finally {
-      setGeneratingWbs(false);
-    }
-  }
-
-  async function handleApplyWbsDraft(options?: { goHome?: boolean }) {
-    if (!generatedWbsResult) return;
-    const goHome = Boolean(options?.goHome);
-    const draft = generatedWbsResult.draft;
-    setApplyingWbs(true);
-    setErrorMsg('');
-
-    try {
-      const resolvedName = (draft.projectName.trim() || name.trim() || '新專案').slice(0, 120);
-      const resolvedPurpose = purpose.trim() || draft.purpose;
-      const resolvedDeliverable = deliverable.trim() || draft.deliverable;
-      const resolvedScopeIn = scopeIn.trim() || draft.scopeIn;
-      const resolvedScopeOut = scopeOut.trim() || draft.scopeOut;
-
-      setName(resolvedName);
-      setPurpose(resolvedPurpose);
-      setDeliverable(resolvedDeliverable);
-      setScopeIn(resolvedScopeIn);
-      setScopeOut(resolvedScopeOut);
-
-      // 1. Build phases & milestones with stable local IDs
-      const phaseKeyToId = new Map<string, string>();
-      const newPhases: PlanPhase[] = draft.phases.map((p) => {
-        const id = makeLocalId('ph');
-        phaseKeyToId.set(p.key, id);
-        return { id, name: p.name, goal: p.goal || '', s: '', e: '' };
-      });
-
-      const msKeyToId = new Map<string, string>();
-      const newMilestones: PlanMilestone[] = draft.milestones.map((m) => {
-        const id = makeLocalId('ms');
-        msKeyToId.set(m.key, id);
-        return {
-          id,
-          ph: phaseKeyToId.get(m.phaseKey) || '',
-          name: m.name,
-          date: m.date || '',
-          st: 'plan',
-          expect: '',
-          cr: m.criteria || '',
-          records: [],
-        };
-      });
-
-      const pid = await saveProjectMeta({
-        name: resolvedName,
-        purpose: resolvedPurpose,
-        deliverable: resolvedDeliverable,
-        scopeIn: resolvedScopeIn,
-        scopeOut: resolvedScopeOut,
-        phases: newPhases,
-        milestones: newMilestones,
-        projectType: draft.projectType,
-        labelPrefix: '已建立草案',
-      });
-      if (!pid) return;
-
-      // 2. Ensure stakeholders exist as project members & record their 3-type roles
-      const currentAssignees = [...assignees];
-      const nextMemberRoles: Record<string, MemberRoleType> = { ...memberRoles };
-      const nameToMemberId = new Map<string, string>();
-      for (const a of currentAssignees) {
-        nameToMemberId.set(a.display_name, a.id);
-      }
-
-      for (const st of reverseStakeholders) {
-        const existingId = nameToMemberId.get(st.name);
-        if (existingId) {
-          nextMemberRoles[existingId] = st.roleType;
-          continue;
+      wbsSaveTimerRef.current = window.setTimeout(() => {
+        if (!localPreviewMode && activeProjectId) {
+          void saveProjectMeta({
+            ...(nextWbsNodes ? { wbsNodes: nextWbsNodes } : {}),
+            ...(nextPhases ? { phases: nextPhases } : {}),
+            ...(nextMiles ? { milestones: nextMiles } : {}),
+            labelPrefix: '已自動儲存',
+          });
         }
-        const mRes = await fetch(`/api/projects/${pid}/members`, {
+      }, 450);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeProjectId, localPreviewMode]
+  );
+
+  // Convert GeneratedWbsDraft into real Phases, Milestones, Tasks, Subtasks & recursive WbsNodes
+  async function applyDraftToWorkspace(draft: GeneratedWbsDraft) {
+    const resolvedName = (name.trim() || draft.projectName.trim() || '新專案').slice(0, 120);
+    const resolvedDeliverable = deliverable.trim() || draft.deliverable;
+    const resolvedPurpose = goal.trim() || draft.purpose;
+
+    setName(resolvedName);
+    setPurpose(resolvedPurpose);
+    setDeliverable(resolvedDeliverable);
+    setScopeIn(scopeIn.trim() || draft.scopeIn);
+    setScopeOut(scopeOut.trim() || draft.scopeOut);
+    setProjectType(draft.projectType);
+    setWbsCoachingTips([
+      ...(draft.missingQuestions ?? []),
+      ...(draft.dateWarnings ?? []),
+    ]);
+
+    const phaseKeyToId = new Map<string, string>();
+    const newPhases: PlanPhase[] = draft.phases.map((p) => {
+      const id = makeLocalId('ph');
+      phaseKeyToId.set(p.key, id);
+      return { id, name: p.name, goal: p.goal || '', s: '', e: '' };
+    });
+
+    const msKeyToId = new Map<string, string>();
+    const newMilestones: PlanMilestone[] = draft.milestones.map((m) => {
+      const id = makeLocalId('ms');
+      msKeyToId.set(m.key, id);
+      return {
+        id,
+        ph: phaseKeyToId.get(m.phaseKey) || newPhases[0]?.id || '',
+        name: m.name,
+        date: m.date || '',
+        st: 'plan',
+        expect: '',
+        cr: m.criteria || '',
+        records: [],
+      };
+    });
+
+    const saveRes = await saveProjectMeta({
+      name: resolvedName,
+      purpose: resolvedPurpose,
+      deliverable: resolvedDeliverable,
+      scopeIn: scopeIn.trim() || draft.scopeIn,
+      scopeOut: scopeOut.trim() || draft.scopeOut,
+      phases: newPhases,
+      milestones: newMilestones,
+      projectType: draft.projectType,
+      labelPrefix: '已建立 WBS 草案',
+    });
+
+    const currentAssignees = [...assignees];
+    const nextMemberRoles: Record<string, MemberRoleType> = { ...memberRoles };
+    const nameToId = new Map<string, string>();
+    for (const a of currentAssignees) {
+      nameToId.set(a.display_name, a.id);
+    }
+
+    // Create stakeholders as members (server or local preview)
+    for (const st of reverseStakeholders) {
+      if (nameToId.has(st.name)) {
+        nextMemberRoles[nameToId.get(st.name)!] = st.roleType;
+        continue;
+      }
+      if (!saveRes.isLocalOnly && saveRes.id) {
+        const mRes = await fetch(`/api/projects/${saveRes.id}/members`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -584,30 +611,48 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
         };
         if (mRes.ok && mData.member) {
           currentAssignees.push(mData.member);
-          nameToMemberId.set(mData.member.display_name, mData.member.id);
+          nameToId.set(mData.member.display_name, mData.member.id);
           nextMemberRoles[mData.member.id] = st.roleType;
+          continue;
         }
       }
+      const localMem: AssigneeOption = {
+        id: makeLocalId('mem'),
+        display_name: st.name,
+        role: 'member',
+        specialty: st.specialty || '',
+      };
+      currentAssignees.push(localMem);
+      nameToId.set(localMem.display_name, localMem.id);
+      nextMemberRoles[localMem.id] = st.roleType;
+    }
 
-      // 3. Create tasks & subtasks in DB, mapping keys to real UUIDs
-      const createdTasks: TaskRecord[] = [...tasks];
-      const taskKeyToId = new Map<string, string>();
-      const nextTaskAssignees: Record<string, string[]> = { ...taskAssignees };
+    // Build real tasks & subtasks + initial WbsNodes tree
+    const nextTasks: TaskRecord[] = [];
+    const nextSubtasks: SubtaskRecord[] = [];
+    const nextWbsNodes: Record<string, WbsNode[]> = {};
+    const taskKeyToId = new Map<string, string>();
+    const nextTaskAssignees: Record<string, string[]> = {};
+    const nowIso = new Date().toISOString();
 
-      for (const tk of draft.tasks) {
-        const msId = msKeyToId.get(tk.milestoneKey) ?? null;
-        const matchedMemberIds = tk.assigneeNames
-          .map((nm) => nameToMemberId.get(nm))
-          .filter((id): id is string => Boolean(id));
-        const primaryAssigneeId = matchedMemberIds[0] ?? null;
+    for (const tk of draft.tasks) {
+      const msId = msKeyToId.get(tk.milestoneKey) ?? null;
+      const matchedIds = tk.assigneeNames
+        .map((nm) => nameToId.get(nm))
+        .filter((id): id is string => Boolean(id));
+      const primaryAssignee = matchedIds[0] ?? null;
 
-        const tRes = await fetch(`/api/projects/${pid}/tasks`, {
+      let createdTask: TaskRecord | null = null;
+      const createdSubsForTask: SubtaskRecord[] = [];
+
+      if (!saveRes.isLocalOnly && saveRes.id) {
+        const tRes = await fetch(`/api/projects/${saveRes.id}/tasks`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             title: tk.title,
             milestoneId: msId,
-            assigneeMemberId: primaryAssigneeId,
+            assigneeMemberId: primaryAssignee,
             startDate: tk.startDate || null,
             dueDate: tk.dueDate || null,
             initialSubtaskTitle: tk.subtasks[0] || '',
@@ -615,238 +660,444 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
         });
         const tData = (await tRes.json().catch(() => ({}))) as {
           task?: TaskRecord;
+          subtask?: SubtaskRecord;
         };
         if (tRes.ok && tData.task) {
-          createdTasks.push(tData.task);
-          taskKeyToId.set(tk.key, tData.task.id);
-          if (matchedMemberIds.length > 0) {
-            nextTaskAssignees[tData.task.id] = matchedMemberIds;
+          createdTask = tData.task;
+          if (tData.subtask) {
+            createdSubsForTask.push(tData.subtask);
           }
           for (const subTitle of tk.subtasks.slice(1)) {
-            await fetch(`/api/projects/${pid}/tasks/${tData.task.id}/subtasks`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                title: subTitle,
-                clientRequestId: makeLocalId('sub'),
-              }),
-            });
+            const sRes = await fetch(
+              `/api/projects/${saveRes.id}/tasks/${createdTask.id}/subtasks`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  title: subTitle,
+                  clientRequestId: makeUuid(),
+                }),
+              }
+            );
+            const sData = (await sRes.json().catch(() => ({}))) as {
+              subtask?: SubtaskRecord;
+            };
+            if (sRes.ok && sData.subtask) {
+              createdSubsForTask.push(sData.subtask);
+            }
           }
         }
       }
 
-      // 4. Wire dependencies using real task IDs
-      const nextDeps: Record<string, string[]> = { ...dependencies };
-      for (const tk of draft.tasks) {
-        const realId = taskKeyToId.get(tk.key);
-        if (!realId) continue;
-        const realPreds = tk.predecessorKeys
-          .map((pk) => taskKeyToId.get(pk))
-          .filter((id): id is string => Boolean(id) && id !== realId);
-        if (realPreds.length > 0) {
-          nextDeps[realId] = realPreds;
+      if (!createdTask) {
+        const tid = makeUuid();
+        createdTask = {
+          id: tid,
+          project_id: saveRes.id || 'local-preview',
+          milestone_id: msId,
+          title: tk.title,
+          title_version: 1,
+          start_date: tk.startDate || null,
+          start_date_version: 1,
+          due_date: tk.dueDate || null,
+          due_date_version: 1,
+          assignee_member_id: primaryAssignee,
+          assignee_version: 1,
+          progress_status: 'todo',
+          progress_status_version: 1,
+          progress_note: '',
+          progress_note_version: 1,
+          blocker: '',
+          blocker_version: 1,
+          created_at: nowIso,
+          updated_at: nowIso,
+        };
+        for (const subTitle of tk.subtasks) {
+          createdSubsForTask.push({
+            id: makeUuid(),
+            task_id: tid,
+            project_id: saveRes.id || 'local-preview',
+            title: subTitle,
+            completed: false,
+            completed_version: 1,
+            updated_at: nowIso,
+          });
         }
       }
 
-      setPhases(newPhases);
-      setMilestones(newMilestones);
-      setAssignees(currentAssignees);
-      setTasks(createdTasks);
-      setTaskAssignees(nextTaskAssignees);
-      setDependencies(nextDeps);
-      setMemberRoles(nextMemberRoles);
+      nextTasks.push(createdTask);
+      nextSubtasks.push(...createdSubsForTask);
+      taskKeyToId.set(tk.key, createdTask.id);
+      if (matchedIds.length > 0) {
+        nextTaskAssignees[createdTask.id] = matchedIds;
+      }
+      if (createdSubsForTask.length > 0) {
+        nextWbsNodes[createdTask.id] = createdSubsForTask.map((s) => ({
+          id: `sub-${s.id}`,
+          subtaskId: s.id,
+          title: s.title,
+          done: s.completed,
+        }));
+      }
+    }
 
+    const nextDeps: Record<string, string[]> = {};
+    for (const tk of draft.tasks) {
+      const realId = taskKeyToId.get(tk.key);
+      if (!realId) continue;
+      const preds = tk.predecessorKeys
+        .map((pk) => taskKeyToId.get(pk))
+        .filter((id): id is string => Boolean(id) && id !== realId);
+      if (preds.length > 0) {
+        nextDeps[realId] = preds;
+      }
+    }
+
+    setPhases(newPhases);
+    setMilestones(newMilestones);
+    setAssignees(currentAssignees);
+    setTasks(nextTasks);
+    setSubtasks(nextSubtasks);
+    setWbsNodes(nextWbsNodes);
+    setTaskAssignees(nextTaskAssignees);
+    setDependencies(nextDeps);
+    setMemberRoles(nextMemberRoles);
+    setExpandedTaskIds({}); // Beginner default: collapsed to Main Tasks only
+    setSelPhaseId(newPhases[0]?.id || DIRECT_PH_ID);
+    setSelMilestoneId(newMilestones[0]?.id || '');
+    setBuiltGoalSignature(goal.trim());
+    setGoalChangePrompt(false);
+
+    if (!saveRes.isLocalOnly && saveRes.id) {
       await saveProjectMeta({
         name: resolvedName,
         purpose: resolvedPurpose,
         deliverable: resolvedDeliverable,
-        scopeIn: resolvedScopeIn,
-        scopeOut: resolvedScopeOut,
-        planned: goHome ? true : undefined,
         phases: newPhases,
         milestones: newMilestones,
         dependencies: nextDeps,
         taskAssignees: nextTaskAssignees,
         memberRoles: nextMemberRoles,
+        wbsNodes: nextWbsNodes,
         projectType: draft.projectType,
-        labelPrefix: goHome ? '已完成快速開案' : '已套用草案',
+        labelPrefix: '已建立 WBS 草案',
       });
-
-      setGeneratedWbsResult(null);
-      setReverseOpen(false);
-      if (goHome) {
-        router.push(`/project/${pid}`);
-        return;
-      }
       if (!projectId) {
-        router.replace(`/project/${pid}/plan?step=5`);
+        router.replace(`/project/${saveRes.id}/plan?step=2`);
       }
-      setStep(5);
-      window.scrollTo({ top: 0 });
-    } finally {
-      setApplyingWbs(false);
     }
   }
 
-  async function goToStep(targetStep: number) {
-    if (targetStep > 1 && !name.trim()) {
-      setErrorMsg('請先填寫專案名稱再繼續。');
+  // Step 01 -> Step 02 action
+  async function handleStep1Next(how?: 'keep' | 'rebuild') {
+    setErrorMsg('');
+    if (step1Tab === 'markdown') {
+      if (!markdownInput.trim()) {
+        setErrorMsg('請先貼上會議紀錄或上傳 .md 筆記內容。');
+        return;
+      }
+      setGeneratingWbs(true);
+      try {
+        let draft: GeneratedWbsDraft | null = null;
+        if (!localPreviewMode) {
+          try {
+            const res = await fetch('/api/plan/generate-wbs', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                projectName: name.trim(),
+                deliverable: deliverable.trim(),
+                deadline: noDeadline ? null : deadline.trim() || null,
+                projectType,
+                stakeholders: reverseStakeholders,
+                markdownContent: markdownInput,
+              }),
+            });
+            if (res.ok) {
+              const json = (await res.json()) as { draft?: GeneratedWbsDraft };
+              if (json.draft) draft = json.draft;
+            }
+          } catch {
+            // fall back to local parser
+          }
+        }
+        if (!draft) {
+          draft = generateReverseWbsDraft({
+            projectName: name.trim(),
+            deliverable: deliverable.trim(),
+            deadline: noDeadline ? null : deadline.trim() || null,
+            projectType,
+            stakeholders: reverseStakeholders,
+            markdownContent: markdownInput,
+            today,
+          });
+        }
+        await applyDraftToWorkspace(draft);
+        setStep(2);
+        setMaxVisitedStep((m) => Math.max(m, 2));
+        window.scrollTo({ top: 0 });
+      } finally {
+        setGeneratingWbs(false);
+      }
       return;
     }
-    const savedId = await saveProjectMeta({ labelPrefix: '已儲存草稿' });
-    if (!savedId) return;
 
-    if (!projectId) {
-      router.replace(`/project/${savedId}/plan?step=${targetStep}`);
-      setStep(targetStep);
+    if (!goal.trim() && !name.trim()) {
+      setErrorMsg('先寫下一句你想完成的事，或點擊一個範例試試。');
       return;
     }
 
-    setStep(Math.min(6, Math.max(1, targetStep)));
+    const sig = goal.trim();
+    if (
+      !how &&
+      builtGoalSignature !== null &&
+      sig !== builtGoalSignature &&
+      (phases.length > 0 || tasks.length > 0)
+    ) {
+      setGoalChangePrompt(true);
+      return;
+    }
+
+    if (how === 'keep') {
+      setGoalChangePrompt(false);
+      setBuiltGoalSignature(sig);
+      await saveProjectMeta({ labelPrefix: '保留原清單與分工' });
+      setNoticeMsg({ text: '已保留原本的階段、任務與負責人設定。', tone: 'ok' });
+      setStep(2);
+      setMaxVisitedStep((m) => Math.max(m, 2));
+      return;
+    }
+
+    if (builtGoalSignature === null || how === 'rebuild' || (phases.length === 0 && tasks.length === 0)) {
+      setGeneratingWbs(true);
+      try {
+        let draft: GeneratedWbsDraft | null = null;
+        if (!localPreviewMode) {
+          try {
+            const res = await fetch('/api/plan/generate-wbs', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                projectName: name.trim(),
+                deliverable: goal.trim() || deliverable.trim(),
+                deadline: noDeadline ? null : deadline.trim() || null,
+                projectType,
+                stakeholders: reverseStakeholders,
+              }),
+            });
+            if (res.ok) {
+              const json = (await res.json()) as { draft?: GeneratedWbsDraft };
+              if (json.draft) draft = json.draft;
+            }
+          } catch {
+            // fall back to local deterministic generator
+          }
+        }
+        if (!draft) {
+          draft = generateReverseWbsDraft({
+            projectName: name.trim(),
+            deliverable: goal.trim() || deliverable.trim(),
+            deadline: noDeadline ? null : deadline.trim() || null,
+            projectType,
+            stakeholders: reverseStakeholders,
+            today,
+          });
+        }
+        await applyDraftToWorkspace(draft);
+        setStep(2);
+        setMaxVisitedStep((m) => Math.max(m, 2));
+        window.scrollTo({ top: 0 });
+      } finally {
+        setGeneratingWbs(false);
+      }
+      return;
+    }
+
+    await saveProjectMeta({ labelPrefix: '已更新目標' });
+    setStep(2);
+    setMaxVisitedStep((m) => Math.max(m, 2));
+  }
+
+  // Step navigation
+  async function goToStep(target: number) {
+    setErrorMsg('');
+    setNoticeMsg(null);
+    if (target > 1 && step === 1 && phases.length === 0 && tasks.length === 0) {
+      await handleStep1Next();
+      return;
+    }
+    if (step !== target) {
+      await saveProjectMeta({ labelPrefix: '已儲存草稿' });
+    }
+    const clamped = Math.min(4, Math.max(1, target));
+    setStep(clamped);
+    setMaxVisitedStep((m) => Math.max(m, clamped));
+    if (activeProjectId && !localPreviewMode && projectId) {
+      window.history.replaceState(null, '', `/project/${activeProjectId}/plan?step=${clamped}`);
+    }
     window.scrollTo({ top: 0 });
   }
 
-  async function handleSaveDraft() {
-    const savedId = await saveProjectMeta({ labelPrefix: '草稿已儲存' });
-    if (!savedId) return;
-    if (!projectId) {
-      router.replace(`/project/${savedId}/plan?step=${step}`);
-    }
-  }
-
-  async function handleFinishPlan() {
-    const needMilestone = validMilestones.length === 0;
-    const needTask = tasks.length === 0;
-    if (needMilestone || needTask) {
-      setFinishMissing({ needMilestone, needTask });
-      setErrorMsg('');
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-      return;
-    }
-
-    setFinishMissing(null);
-    const savedId = await saveProjectMeta({
-      planned: true,
-      milestones: validMilestones,
-      labelPrefix: '已完成規劃',
-    });
-    if (!savedId) return;
-    router.push(`/project/${savedId}`);
-  }
-
-  // Step 2: Phase helpers
-  function addPhase() {
-    const nextPh: PlanPhase = {
+  // Step 02: Phase CRUD
+  function handleAddPhase() {
+    const num = String(phases.length + 1).padStart(2, '0');
+    const newPh: PlanPhase = {
       id: makeLocalId('ph'),
-      name: '',
+      name: `階段 ${num}：新增階段`,
       goal: '',
       s: '',
       e: '',
     };
-    setPhases((prev) => [...prev, nextPh]);
+    const next = [...phases, newPh];
+    setPhases(next);
+    setSelPhaseId(newPh.id);
+    setSelMilestoneId('');
+    scheduleMetaSave(undefined, next);
   }
 
-  function updatePhase(id: string, field: keyof PlanPhase, val: string) {
-    setPhases((prev) =>
-      prev.map((x) => (x.id === id ? { ...x, [field]: val } : x))
-    );
+  function handleUpdatePhase(phId: string, field: 'name' | 'goal', value: string) {
+    const next = phases.map((p) => (p.id === phId ? { ...p, [field]: value } : p));
+    setPhases(next);
+    scheduleMetaSave(undefined, next);
   }
 
-  function movePhase(id: string, dir: -1 | 1) {
-    setPhases((prev) => {
-      const i = prev.findIndex((x) => x.id === id);
-      const j = i + dir;
-      if (i < 0 || j < 0 || j >= prev.length) return prev;
-      const copy = prev.slice();
-      [copy[i], copy[j]] = [copy[j], copy[i]];
-      return copy;
-    });
+  function handleMovePhase(phId: string, dir: -1 | 1) {
+    const idx = phases.findIndex((p) => p.id === phId);
+    const nextIdx = idx + dir;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= phases.length) return;
+    const copy = phases.slice();
+    [copy[idx], copy[nextIdx]] = [copy[nextIdx], copy[idx]];
+    setPhases(copy);
+    scheduleMetaSave(undefined, copy);
   }
 
-  function removePhase(id: string) {
-    setPhases((prev) => prev.filter((x) => x.id !== id));
-    // Reassign milestones in deleted phase to direct project milestones instead of losing them
-    setMilestones((prev) =>
-      prev.map((m) => (m.ph === id ? { ...m, ph: '' } : m))
-    );
+  function handleRemovePhase(phId: string) {
+    const nextPhases = phases.filter((p) => p.id !== phId);
+    const nextMiles = milestones.map((m) => (m.ph === phId ? { ...m, ph: '' } : m));
+    setPhases(nextPhases);
+    setMilestones(nextMiles);
+    scheduleMetaSave(undefined, nextPhases, nextMiles);
+    setNoticeMsg({ text: '已移除階段，所屬里程碑保留於未歸類項目。', tone: 'ok' });
   }
 
-  // Step 3: Milestone helpers
-  function addMilestone(phId: string) {
-    const nextMs: PlanMilestone = {
+  // Step 02: Milestone CRUD inside active phase
+  function handleAddMilestone(phId: string) {
+    const newMs: PlanMilestone = {
       id: makeLocalId('ms'),
       ph: phId === DIRECT_PH_ID ? '' : phId,
-      name: '',
+      name: '新里程碑：確認階段交付成果',
       date: '',
       st: 'plan',
       expect: '',
       cr: '',
       records: [],
     };
-    setMilestones((prev) => [...prev, nextMs]);
+    const next = [...milestones, newMs];
+    setMilestones(next);
+    setSelMilestoneId(newMs.id);
+    setEditingMsCriteriaId(newMs.id);
+    scheduleMetaSave(undefined, undefined, next);
   }
 
-  function updateMilestone(id: string, field: keyof PlanMilestone, val: string) {
-    setMilestones((prev) =>
-      prev.map((m) => (m.id === id ? { ...m, [field]: val } : m))
-    );
+  function handleUpdateMilestone(msId: string, field: keyof PlanMilestone, value: string) {
+    const next = milestones.map((m) => (m.id === msId ? { ...m, [field]: value } : m));
+    setMilestones(next);
+    scheduleMetaSave(undefined, undefined, next);
   }
 
-  function removeMilestone(id: string) {
-    setMilestones((prev) => prev.filter((m) => m.id !== id));
+  function handleMoveMilestone(msId: string, dir: -1 | 1) {
+    const sameGroup = currentPhaseMilestones;
+    const gIdx = sameGroup.findIndex((m) => m.id === msId);
+    const target = sameGroup[gIdx + dir];
+    if (!target) return;
+    const i1 = milestones.findIndex((m) => m.id === msId);
+    const i2 = milestones.findIndex((m) => m.id === target.id);
+    const copy = milestones.slice();
+    [copy[i1], copy[i2]] = [copy[i2], copy[i1]];
+    setMilestones(copy);
+    scheduleMetaSave(undefined, undefined, copy);
   }
 
-  // Step 4: Real DB task creation & removal
-  async function handleAddTask(milestoneId: string | null) {
-    const title = newTaskName.trim();
-    if (!title) return;
+  function handleRemoveMilestone(msId: string) {
+    const nextMiles = milestones.filter((m) => m.id !== msId);
+    setMilestones(nextMiles);
+    scheduleMetaSave(undefined, undefined, nextMiles);
+    setNoticeMsg({ text: '已移除里程碑，既有任務將保留在未歸類清單中。', tone: 'ok' });
+  }
 
-    const pid = activeProjectId || (await saveProjectMeta());
-    if (!pid) return;
+  // Step 02: Main Task CRUD
+  async function handleAddMainTask(explicitTitle?: string, milestoneIdOverride?: string) {
+    const clean = (explicitTitle ?? newTaskTitle).trim();
+    if (!clean) return;
+    const targetMsId =
+      milestoneIdOverride ??
+      (selMilestoneId && selMilestoneId !== UNGROUPED_MS_ID ? selMilestoneId : null);
 
-    const resolvedMsId =
-      milestoneId && milestoneId !== UNGROUPED_MS_ID ? milestoneId : null;
-
-    setSaving(true);
-    setErrorMsg('');
-    try {
-      const res = await fetch(`/api/projects/${pid}/tasks`, {
+    let created: TaskRecord | null = null;
+    if (!localPreviewMode && activeProjectId) {
+      const res = await fetch(`/api/projects/${activeProjectId}/tasks`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title,
-          milestoneId: resolvedMsId,
-        }),
+        body: JSON.stringify({ title: clean, milestoneId: targetMsId }),
       });
-      const data = (await res.json().catch(() => ({}))) as {
-        task?: TaskRecord;
-        error?: string;
-      };
-      if (!res.ok || !data.task) {
-        setErrorMsg(data.error || '新增任務失敗');
-        return;
+      const data = (await res.json().catch(() => ({}))) as { task?: TaskRecord };
+      if (res.ok && data.task) {
+        created = data.task;
       }
-      setTasks((prev) => [...prev, data.task!]);
-      setNewTaskName('');
-      // Switch active left-nav selection to the chosen milestone so user sees the newly created task immediately
-      setSelMs4(resolvedMsId ?? UNGROUPED_MS_ID);
-      markSaved();
-    } finally {
-      setSaving(false);
     }
+
+    if (!created) {
+      const nowIso = new Date().toISOString();
+      created = {
+        id: makeUuid(),
+        project_id: activeProjectId || 'local-preview',
+        milestone_id: targetMsId,
+        title: clean,
+        title_version: 1,
+        start_date: null,
+        start_date_version: 1,
+        due_date: null,
+        due_date_version: 1,
+        assignee_member_id: null,
+        assignee_version: 1,
+        progress_status: 'todo',
+        progress_status_version: 1,
+        progress_note: '',
+        progress_note_version: 1,
+        blocker: '',
+        blocker_version: 1,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+    }
+
+    setTasks((prev) => [...prev, created!]);
+    if (!explicitTitle) setNewTaskTitle('');
+    return created;
   }
 
   async function patchTaskRaw(
     task: TaskRecord,
-    field:
-      | 'title'
-      | 'start_date'
-      | 'due_date'
-      | 'assignee_member_id'
-      | 'milestone_id',
+    field: 'title' | 'start_date' | 'due_date' | 'assignee_member_id' | 'milestone_id',
     value: string
   ): Promise<TaskRecord | null> {
-    if (!activeProjectId) return null;
+    if (localPreviewMode || !activeProjectId) {
+      const nextVal = value === '' ? null : value;
+      let updatedLocal: TaskRecord | null = null;
+      setTasks((prev) =>
+        prev.map((t) => {
+          if (t.id !== task.id) return t;
+          updatedLocal = {
+            ...t,
+            [field]: nextVal,
+            updated_at: new Date().toISOString(),
+          };
+          return updatedLocal;
+        })
+      );
+      return updatedLocal;
+    }
+
     const expectedVersion =
       field === 'title'
         ? task.title_version
@@ -858,28 +1109,23 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
               ? task.assignee_version
               : 1;
 
-    const res = await fetch(
-      `/api/projects/${activeProjectId}/tasks/${task.id}`,
-      {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          field,
-          expectedVersion,
-          value: value === '' ? null : value,
-        }),
-      }
-    );
+    const res = await fetch(`/api/projects/${activeProjectId}/tasks/${task.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        field,
+        expectedVersion,
+        value: value === '' ? null : value,
+      }),
+    });
     const data = (await res.json().catch(() => ({}))) as {
       task?: TaskRecord;
       current_task?: TaskRecord;
       error?: string;
     };
     if (res.status === 409 && data.current_task) {
-      setTasks((prev) =>
-        prev.map((t) => (t.id === task.id ? data.current_task! : t))
-      );
-      setErrorMsg('該欄位剛被更新，已同步為最新版本，請再次確認。');
+      setTasks((prev) => prev.map((t) => (t.id === task.id ? data.current_task! : t)));
+      setErrorMsg('該欄位剛被協作者更新，已同步最新版本。');
       return null;
     }
     if (!res.ok || !data.task) {
@@ -892,23 +1138,13 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
 
   async function handlePatchTask(
     task: TaskRecord,
-    field:
-      | 'title'
-      | 'start_date'
-      | 'due_date'
-      | 'assignee_member_id'
-      | 'milestone_id',
+    field: 'title' | 'start_date' | 'due_date' | 'assignee_member_id' | 'milestone_id',
     value: string
   ) {
-    if (!activeProjectId) return;
-
-    // Check finish-to-start dependency impact when changing start_date or due_date
     if (field === 'due_date' || field === 'start_date') {
-      const nextStart =
-        field === 'start_date' ? value || null : task.start_date;
+      const nextStart = field === 'start_date' ? value || null : task.start_date;
       const nextDue = field === 'due_date' ? value || null : task.due_date;
-      const effDeadline = noDeadline ? null : deadline.trim() || null;
-
+      const effDl = noDeadline ? null : deadline.trim() || null;
       const impact = computeCascadeImpact({
         changedTaskId: task.id,
         newStartDate: nextStart,
@@ -916,187 +1152,365 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
         tasks,
         dependencies,
         milestones: validMilestones,
-        projectDeadline: effDeadline,
-        projectDeadlineLabel: deadlineLabel.trim() || 'Deadline',
+        projectDeadline: effDl,
+        projectDeadlineLabel: deadlineLabel || 'Deadline',
         assigneeMap,
         taskAssignees,
       });
-
       if (impact && impact.impactedTasks.length > 0) {
         setPendingCascade({ task, field, value, impact });
         return;
       }
     }
-
-    setSaving(true);
-    setErrorMsg('');
-    try {
-      const updated = await patchTaskRaw(task, field, value);
-      if (updated) markSaved();
-    } finally {
-      setSaving(false);
-    }
+    const updated = await patchTaskRaw(task, field, value);
+    if (updated) markSaved();
   }
 
   async function handleConfirmCascade(selectedItems: ImpactedTaskItem[]) {
     if (!pendingCascade) return;
     const { task, field, value } = pendingCascade;
     setSaving(true);
-    setErrorMsg('');
     try {
       await patchTaskRaw(task, field, value);
       for (const item of selectedItems) {
-        const curTask = tasks.find((t) => t.id === item.taskId);
-        if (!curTask) continue;
-        const afterStart = await patchTaskRaw(
-          curTask,
-          'start_date',
-          item.newStartDate
-        );
-        const taskForDue = afterStart ?? curTask;
-        await patchTaskRaw(taskForDue, 'due_date', item.newDueDate);
+        const cur = tasks.find((t) => t.id === item.taskId);
+        if (!cur) continue;
+        const afterStart = await patchTaskRaw(cur, 'start_date', item.newStartDate);
+        await patchTaskRaw(afterStart ?? cur, 'due_date', item.newDueDate);
       }
       setPendingCascade(null);
-      markSaved(
-        selectedItems.length > 0
-          ? `已同步順延 ${selectedItems.length} 項任務`
-          : '已儲存'
-      );
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleCascadeOnlyTrigger() {
-    if (!pendingCascade) return;
-    const { task, field, value } = pendingCascade;
-    setSaving(true);
-    setErrorMsg('');
-    try {
-      await patchTaskRaw(task, field, value);
-      setPendingCascade(null);
-      markSaved();
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleTogglePredecessor(taskId: string, predId: string) {
-    const current = dependencies[taskId] ?? [];
-    const nextDeps = { ...dependencies };
-    if (current.includes(predId)) {
-      const filtered = current.filter((id) => id !== predId);
-      if (filtered.length === 0) {
-        delete nextDeps[taskId];
-      } else {
-        nextDeps[taskId] = filtered;
-      }
-    } else {
-      if (wouldCreateCycle(taskId, predId, dependencies)) {
-        setErrorMsg('不能設定此前置任務，否則會造成循環依賴。');
-        return;
-      }
-      nextDeps[taskId] = [...current, predId];
-    }
-    setDependencies(nextDeps);
-    await saveProjectMeta({ dependencies: nextDeps });
-  }
-
-  async function handleRemovePredecessor(taskId: string, predId: string) {
-    const current = dependencies[taskId] ?? [];
-    const filtered = current.filter((id) => id !== predId);
-    const nextDeps = { ...dependencies };
-    if (filtered.length === 0) {
-      delete nextDeps[taskId];
-    } else {
-      nextDeps[taskId] = filtered;
-    }
-    setDependencies(nextDeps);
-    await saveProjectMeta({ dependencies: nextDeps });
-  }
-
-  async function handleSetTaskAssignees(
-    task: TaskRecord,
-    nextMemberIds: string[]
-  ) {
-    const nextMap = { ...taskAssignees, [task.id]: nextMemberIds };
-    setTaskAssignees(nextMap);
-
-    const primaryId = nextMemberIds[0] ?? '';
-    setSaving(true);
-    setErrorMsg('');
-    try {
-      if ((task.assignee_member_id ?? '') !== primaryId) {
-        await patchTaskRaw(task, 'assignee_member_id', primaryId);
-      }
-      await saveProjectMeta({ taskAssignees: nextMap });
+      markSaved(selectedItems.length > 0 ? `已同步順延 ${selectedItems.length} 項任務` : '已儲存');
     } finally {
       setSaving(false);
     }
   }
 
   async function handleArchiveTask(taskId: string) {
-    if (!activeProjectId) return;
-    setSaving(true);
-    setErrorMsg('');
-    try {
-      const res = await fetch(
-        `/api/projects/${activeProjectId}/tasks/${taskId}`,
-        {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ archive: true }),
-        }
-      );
-      if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
-        setErrorMsg(err.error || '移除任務失敗');
-        return;
-      }
-      const nextTasks = tasks.filter((t) => t.id !== taskId);
-      setTasks(nextTasks);
-      const nextDeps = pruneDependencies(
-        dependencies,
-        new Set(nextTasks.map((t) => t.id))
-      );
-      const nextAssignees = { ...taskAssignees };
-      const hadAssigneeEntry = Object.prototype.hasOwnProperty.call(
-        nextAssignees,
-        taskId
-      );
-      delete nextAssignees[taskId];
+    if (!localPreviewMode && activeProjectId) {
+      await fetch(`/api/projects/${activeProjectId}/tasks/${taskId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ archive: true }),
+      });
+    }
+    const nextTasks = tasks.filter((t) => t.id !== taskId);
+    setTasks(nextTasks);
+    setSubtasks((prev) => prev.filter((s) => s.task_id !== taskId));
+    const nextWbs = { ...wbsNodes };
+    delete nextWbs[taskId];
+    setWbsNodes(nextWbs);
+    const nextDeps = pruneDependencies(dependencies, new Set(nextTasks.map((t) => t.id)));
+    setDependencies(nextDeps);
+    scheduleMetaSave(nextWbs);
+  }
 
-      if (
-        JSON.stringify(nextDeps) !== JSON.stringify(dependencies) ||
-        hadAssigneeEntry
-      ) {
-        setDependencies(nextDeps);
-        setTaskAssignees(nextAssignees);
-        await saveProjectMeta({
-          dependencies: nextDeps,
-          taskAssignees: nextAssignees,
+  // Split one large Main Task into 2 Main Tasks OR 2 Subtasks underneath it
+  async function handleApplyTaskSplit(
+    parentTask: TaskRecord,
+    asSubtasks: boolean
+  ) {
+    const a = splitDraftA.trim();
+    const b = splitDraftB.trim();
+    if (!a || !b) {
+      setErrorMsg('「先做」與「接著做」都要填入具體工作內容。');
+      return;
+    }
+
+    if (asSubtasks) {
+      await handleAddLevel1Subtask(parentTask.id, a);
+      await handleAddLevel1Subtask(parentTask.id, b);
+      setExpandedTaskIds((prev) => ({ ...prev, [parentTask.id]: true }));
+      setNoticeMsg({ text: `已將「${parentTask.title}」細拆為 2 項子任務。`, tone: 'ok' });
+    } else {
+      await patchTaskRaw(parentTask, 'title', a);
+      await handleAddMainTask(b, parentTask.milestone_id || undefined);
+      setNoticeMsg({ text: '已拆成 2 項前後銜接的主要任務，可在下一步調整時程。', tone: 'ok' });
+    }
+    setSplittingTaskId(null);
+  }
+
+  // Level-1 Subtask + Recursive Unlimited-Depth WbsNode Helpers
+  async function handleAddLevel1Subtask(taskId: string, titleOverride?: string) {
+    const title = (titleOverride ?? newSubInputs[taskId] ?? '').trim();
+    if (!title) return;
+
+    let createdSub: SubtaskRecord | null = null;
+    if (!localPreviewMode && activeProjectId) {
+      const res = await fetch(`/api/projects/${activeProjectId}/tasks/${taskId}/subtasks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title, clientRequestId: makeUuid() }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { subtask?: SubtaskRecord };
+      if (res.ok && data.subtask) {
+        createdSub = data.subtask;
+      }
+    }
+
+    if (!createdSub) {
+      createdSub = {
+        id: makeUuid(),
+        task_id: taskId,
+        project_id: activeProjectId || 'local-preview',
+        title,
+        completed: false,
+        completed_version: 1,
+        updated_at: new Date().toISOString(),
+      };
+    }
+
+    setSubtasks((prev) => [...prev, createdSub!]);
+    const currentTree = getMergedTaskWbsTree(taskId, subtasks, wbsNodes);
+    const nextTree: WbsNode[] = [
+      ...currentTree,
+      {
+        id: `sub-${createdSub.id}`,
+        subtaskId: createdSub.id,
+        title: createdSub.title,
+        done: false,
+      },
+    ];
+    const nextMap = { ...wbsNodes, [taskId]: nextTree };
+    setWbsNodes(nextMap);
+    setExpandedTaskIds((prev) => ({ ...prev, [taskId]: true }));
+    if (!titleOverride) {
+      setNewSubInputs((prev) => ({ ...prev, [taskId]: '' }));
+    }
+    scheduleMetaSave(nextMap);
+  }
+
+  function mutateNodeTree(
+    nodes: WbsNode[],
+    targetNodeId: string,
+    action:
+      | { type: 'rename'; title: string }
+      | { type: 'toggle' }
+      | { type: 'addChild'; child: WbsNode }
+      | { type: 'delete' }
+  ): WbsNode[] {
+    const out: WbsNode[] = [];
+    for (const node of nodes) {
+      if (node.id === targetNodeId) {
+        if (action.type === 'delete') continue;
+        if (action.type === 'rename') {
+          out.push({ ...node, title: action.title });
+          continue;
+        }
+        if (action.type === 'toggle') {
+          out.push({ ...node, done: !node.done });
+          continue;
+        }
+        if (action.type === 'addChild') {
+          out.push({
+            ...node,
+            children: [...(node.children ?? []), action.child],
+          });
+          continue;
+        }
+      }
+      if (node.children && node.children.length > 0) {
+        out.push({
+          ...node,
+          children: mutateNodeTree(node.children, targetNodeId, action),
         });
       } else {
-        markSaved();
+        out.push(node);
       }
-    } finally {
-      setSaving(false);
+    }
+    return out;
+  }
+
+  async function handleToggleSubtaskRecord(sub: SubtaskRecord) {
+    const nextVal = !sub.completed;
+    setSubtasks((prev) =>
+      prev.map((s) => (s.id === sub.id ? { ...s, completed: nextVal } : s))
+    );
+    if (!localPreviewMode && activeProjectId) {
+      await fetch(`/api/projects/${activeProjectId}/subtasks/${sub.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          completed: nextVal,
+          expectedCompletedVersion: sub.completed_version,
+        }),
+      });
     }
   }
 
-  // Step 5: Add team member
-  async function handleAddMember(e: React.FormEvent) {
+  async function handleToggleWbsNode(taskId: string, nodeId: string) {
+    const curTree = getMergedTaskWbsTree(taskId, subtasks, wbsNodes);
+    const nextTree = mutateNodeTree(curTree, nodeId, { type: 'toggle' });
+    const nextMap = { ...wbsNodes, [taskId]: nextTree };
+    setWbsNodes(nextMap);
+    scheduleMetaSave(nextMap);
+  }
+
+  function handleAddChildWbsNode(taskId: string, parentNodeId: string) {
+    const title = (newChildInputs[parentNodeId] ?? '').trim();
+    if (!title) return;
+    const child: WbsNode = {
+      id: makeLocalId('wn'),
+      title,
+      done: false,
+    };
+    const curTree = getMergedTaskWbsTree(taskId, subtasks, wbsNodes);
+    const nextTree = mutateNodeTree(curTree, parentNodeId, { type: 'addChild', child });
+    const nextMap = { ...wbsNodes, [taskId]: nextTree };
+    setWbsNodes(nextMap);
+    setNewChildInputs((prev) => ({ ...prev, [parentNodeId]: '' }));
+    setAddingChildParentId(null);
+    setCollapsedWbsNodeIds((prev) => ({ ...prev, [parentNodeId]: false }));
+    scheduleMetaSave(nextMap);
+  }
+
+  function handleRenameWbsNode(taskId: string, node: WbsNode, newTitle: string) {
+    if (node.subtaskId) {
+      setSubtasks((prev) =>
+        prev.map((s) => (s.id === node.subtaskId ? { ...s, title: newTitle } : s))
+      );
+    }
+    const curTree = getMergedTaskWbsTree(taskId, subtasks, wbsNodes);
+    const nextTree = mutateNodeTree(curTree, node.id, { type: 'rename', title: newTitle });
+    const nextMap = { ...wbsNodes, [taskId]: nextTree };
+    setWbsNodes(nextMap);
+    scheduleMetaSave(nextMap);
+  }
+
+  function handleDeleteWbsNode(taskId: string, node: WbsNode) {
+    if (node.subtaskId) {
+      setSubtasks((prev) => prev.filter((s) => s.id !== node.subtaskId));
+    }
+    const curTree = getMergedTaskWbsTree(taskId, subtasks, wbsNodes);
+    const nextTree = mutateNodeTree(curTree, node.id, { type: 'delete' });
+    const nextMap = { ...wbsNodes, [taskId]: nextTree };
+    setWbsNodes(nextMap);
+    scheduleMetaSave(nextMap);
+  }
+
+  // Step 03: Assignee, Dependencies, Auto-schedule & Add Member
+  async function handleSetTaskAssignees(task: TaskRecord, nextMemberIds: string[]) {
+    const nextMap = { ...taskAssignees, [task.id]: nextMemberIds };
+    setTaskAssignees(nextMap);
+    const primary = nextMemberIds[0] ?? '';
+    if ((task.assignee_member_id ?? '') !== primary) {
+      await patchTaskRaw(task, 'assignee_member_id', primary);
+    }
+    if (!localPreviewMode && activeProjectId) {
+      await saveProjectMeta({ taskAssignees: nextMap });
+    }
+  }
+
+  async function handleTogglePredecessor(taskId: string, predId: string) {
+    const cur = dependencies[taskId] ?? [];
+    const nextDeps = { ...dependencies };
+    if (cur.includes(predId)) {
+      const filtered = cur.filter((id) => id !== predId);
+      if (filtered.length === 0) delete nextDeps[taskId];
+      else nextDeps[taskId] = filtered;
+    } else {
+      if (wouldCreateCycle(taskId, predId, dependencies)) {
+        setErrorMsg('不能設定此前置任務，否則會形成循環依賴。');
+        return;
+      }
+      nextDeps[taskId] = [...cur, predId];
+    }
+    setDependencies(nextDeps);
+    if (!localPreviewMode && activeProjectId) {
+      await saveProjectMeta({ dependencies: nextDeps });
+    }
+  }
+
+  async function handleRemovePredecessor(taskId: string, predId: string) {
+    const cur = dependencies[taskId] ?? [];
+    const filtered = cur.filter((id) => id !== predId);
+    const nextDeps = { ...dependencies };
+    if (filtered.length === 0) delete nextDeps[taskId];
+    else nextDeps[taskId] = filtered;
+    setDependencies(nextDeps);
+    if (!localPreviewMode && activeProjectId) {
+      await saveProjectMeta({ dependencies: nextDeps });
+    }
+  }
+
+  async function handleAssignUnassignedToMe() {
+    const me = assignees.find((a) => a.role === 'pm') || assignees[0];
+    if (!me) return;
+    const unassigned = tasks.filter(
+      (t) => t.progress_status !== 'done' && getTaskAssigneeIds(t, taskAssignees).length === 0
+    );
+    if (unassigned.length === 0) return;
+
+    const nextMap = { ...taskAssignees };
+    for (const t of unassigned) {
+      nextMap[t.id] = [me.id];
+      await patchTaskRaw(t, 'assignee_member_id', me.id);
+    }
+    setTaskAssignees(nextMap);
+    if (!localPreviewMode && activeProjectId) {
+      await saveProjectMeta({ taskAssignees: nextMap });
+    }
+    setNoticeMsg({
+      text: `已把 ${unassigned.length} 項尚未分工的任務先指派給「${me.display_name}」。`,
+      tone: 'ok',
+    });
+  }
+
+  async function handleAutoDistributeDates() {
+    if (tasks.length === 0) return;
+    const targetEnd =
+      !noDeadline && deadline && deadline >= addDays(today, 3)
+        ? deadline
+        : addDays(today, Math.max(14, tasks.length * 3));
+    const span = Math.max(4, diffDays(today, targetEnd));
+    const openTasks = tasks.filter((t) => t.progress_status !== 'done');
+    if (openTasks.length === 0) return;
+
+    // Distribute milestone dates + task start/due dates cleanly respecting milestones
+    const msOrder = validMilestones;
+    const nextMiles = milestones.map((m) => {
+      const idx = msOrder.findIndex((x) => x.id === m.id);
+      if (idx < 0 || msOrder.length === 0) return m;
+      const frac = (idx + 1) / msOrder.length;
+      const estDate = addDays(today, Math.max(2, Math.round(span * frac)));
+      return { ...m, date: m.date || estDate };
+    });
+    const msMap = new Map(nextMiles.map((m) => [m.id, m]));
+    setMilestones(nextMiles);
+
+    for (let i = 0; i < openTasks.length; i++) {
+      const t = openTasks[i];
+      const startOff = Math.floor((i * span) / openTasks.length);
+      let dueOff = Math.max(
+        startOff + 1,
+        Math.ceil(((i + 1) * span) / openTasks.length)
+      );
+      let nextStart = addDays(today, startOff);
+      let nextDue = addDays(today, Math.min(span, dueOff));
+      const ms = t.milestone_id ? msMap.get(t.milestone_id) : undefined;
+      if (ms?.date && nextDue > ms.date) {
+        nextDue = ms.date;
+        if (nextStart > nextDue) nextStart = nextDue;
+      }
+      const afterStart = await patchTaskRaw(t, 'start_date', nextStart);
+      await patchTaskRaw(afterStart ?? t, 'due_date', nextDue);
+    }
+    if (!localPreviewMode && activeProjectId) {
+      await saveProjectMeta({ milestones: nextMiles });
+    }
+    setNoticeMsg({
+      text: `已依目標期限（${formatMD(targetEnd)}）重排 ${openTasks.length} 項任務時程，且不晚於所屬里程碑。`,
+      tone: 'ok',
+    });
+  }
+
+  async function handleAddMemberSubmit(e: React.FormEvent) {
     e.preventDefault();
     const displayName = newMemberName.trim();
     if (!displayName) return;
 
-    const pid = activeProjectId || (await saveProjectMeta());
-    if (!pid) return;
-
-    setSaving(true);
-    setErrorMsg('');
-    try {
-      const res = await fetch(`/api/projects/${pid}/members`, {
+    let added: AssigneeOption | null = null;
+    if (!localPreviewMode && activeProjectId) {
+      const res = await fetch(`/api/projects/${activeProjectId}/members`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1104,63 +1518,209 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           specialty: newMemberSpecialty.trim(),
         }),
       });
-      const data = (await res.json().catch(() => ({}))) as {
-        member?: AssigneeOption;
-        error?: string;
+      const data = (await res.json().catch(() => ({}))) as { member?: AssigneeOption };
+      if (res.ok && data.member) added = data.member;
+    }
+
+    if (!added) {
+      added = {
+        id: makeLocalId('mem'),
+        display_name: displayName,
+        role: 'member',
+        specialty: newMemberSpecialty.trim(),
       };
-      if (!res.ok || !data.member) {
-        setErrorMsg(data.error || '加入成員失敗');
-        return;
-      }
-      setAssignees((prev) => [...prev, data.member!]);
-      setNewMemberName('');
-      setNewMemberSpecialty('');
-      markSaved();
-    } finally {
-      setSaving(false);
+    }
+
+    const nextRoles = { ...memberRoles, [added.id]: newMemberRoleType };
+    setAssignees((prev) => [...prev, added!]);
+    setMemberRoles(nextRoles);
+    setNewMemberName('');
+    setNewMemberSpecialty('');
+    setShowAddMemberForm(false);
+    if (!localPreviewMode && activeProjectId) {
+      await saveProjectMeta({ memberRoles: nextRoles });
     }
   }
 
-  const stepFilled = (n: number): boolean => {
-    if (n === 1) return Boolean(name.trim());
-    if (n === 2) return phases.some((x) => x.name.trim());
-    if (n === 3) return validMilestones.length > 0;
-    if (n === 4) return tasks.length > 0;
-    if (n === 5)
-      return (
-        tasks.some(
-          (t) =>
-            t.start_date ||
-            t.due_date ||
-            getTaskAssigneeIds(t, taskAssignees).length > 0
-        ) ||
-        phases.some((x) => x.s || x.e) ||
-        milestones.some((m) => m.date) ||
-        Object.keys(dependencies).length > 0
-      );
-    if (n === 6) return planned;
-    return false;
-  };
+  // Step 04: Finish Plan & Enter Execution Workspace
+  async function handleFinishPlan() {
+    if (validMilestones.length === 0) {
+      setErrorMsg('請先在「02 工作拆解」至少保留 1 個有效里程碑。');
+      return;
+    }
+    if (tasks.length === 0) {
+      setErrorMsg('請先在「02 工作拆解」至少建立 1 項主要任務。');
+      return;
+    }
 
-  const milestoneIdSet = useMemo(
-    () => new Set(milestones.map((m) => m.id)),
-    [milestones]
-  );
-  const ungroupedTasks = useMemo(
-    () =>
-      tasks.filter(
-        (t) => !t.milestone_id || !milestoneIdSet.has(t.milestone_id)
-      ),
-    [tasks, milestoneIdSet]
-  );
+    const res = await saveProjectMeta({
+      planned: true,
+      milestones: validMilestones,
+      labelPrefix: '已完成規劃',
+    });
+
+    if (res.isLocalOnly) {
+      setNoticeMsg({
+        text: '這是一份未登入狀態的本地試排草案。登入 Google 帳號後即可將此完整計畫存入資料庫並邀請團隊協作。',
+        tone: 'warn',
+      });
+      return;
+    }
+    if (res.id) {
+      router.push(`/project/${res.id}`);
+    }
+  }
+
+  const effectiveDeadline = noDeadline ? null : deadline.trim() || null;
   const assigneeMap = useMemo(
     () => new Map(assignees.map((a) => [a.id, a.display_name])),
     [assignees]
   );
-  const taskTitleMap = useMemo(
-    () => new Map(tasks.map((t) => [t.id, t.title])),
-    [tasks]
+
+  const diagnosticReport = useMemo(
+    () =>
+      evaluatePlanDiagnostics({
+        phases,
+        milestones: validMilestones,
+        tasks,
+        assignees,
+        taskAssignees,
+        dependencies,
+        projectDeadline: effectiveDeadline,
+        today,
+      }),
+    [
+      phases,
+      validMilestones,
+      tasks,
+      assignees,
+      taskAssignees,
+      dependencies,
+      effectiveDeadline,
+      today,
+    ]
   );
+
+  const currentMilestoneObj = useMemo(
+    () => milestones.find((m) => m.id === selMilestoneId) || null,
+    [milestones, selMilestoneId]
+  );
+
+  const currentMilestoneTasks = useMemo(() => {
+    if (selMilestoneId === UNGROUPED_MS_ID) return ungroupedTasks;
+    if (!selMilestoneId) return [];
+    return tasks.filter((t) => t.milestone_id === selMilestoneId);
+  }, [selMilestoneId, tasks, ungroupedTasks]);
+
+  const currentPhaseObj = useMemo(
+    () => phases.find((p) => p.id === selPhaseId) || null,
+    [phases, selPhaseId]
+  );
+
+  // Recursive WBS Node renderer for Step 02 (unlimited depth!)
+  const renderWbsTreeNodes = (
+    taskId: string,
+    nodes: WbsNode[],
+    depth: number
+  ): React.ReactNode => {
+    return (
+      <div className={`pc-wbs-children depth-${Math.min(depth, 4)}`}>
+        {nodes.map((node, nIdx) => {
+          const hasChildren = Boolean(node.children && node.children.length > 0);
+          const isCollapsed = Boolean(collapsedWbsNodeIds[node.id]);
+          const isAddingChild = addingChildParentId === node.id;
+          return (
+            <div key={node.id} className="pc-wbs-node-wrap">
+              <div className="pc-wbs-node-row">
+                <button
+                  type="button"
+                  className="pc-wbs-exp"
+                  aria-expanded={!isCollapsed}
+                  aria-label={hasChildren ? '展開或收合子項目' : '無下一層細項'}
+                  disabled={!hasChildren}
+                  onClick={() =>
+                    setCollapsedWbsNodeIds((prev) => ({
+                      ...prev,
+                      [node.id]: !isCollapsed,
+                    }))
+                  }
+                >
+                  {hasChildren ? (isCollapsed ? '▸' : '▾') : '·'}
+                </button>
+                <span className="pc-wbs-lvl-tag">
+                  {depth === 1 ? `子 ${nIdx + 1}` : `L${depth}`}
+                </span>
+                <input
+                  type="text"
+                  className="pc-wbs-title-inp"
+                  value={node.title}
+                  aria-label={`細部工作 ${node.title}`}
+                  placeholder="輸入具體動作..."
+                  onChange={(e) => handleRenameWbsNode(taskId, node, e.target.value)}
+                />
+                <div className="pc-wbs-node-acts">
+                  <button
+                    type="button"
+                    className="pc-chip-btn"
+                    title="不限制層級，繼續往下拆小"
+                    onClick={() =>
+                      setAddingChildParentId((prev) =>
+                        prev === node.id ? null : node.id
+                      )
+                    }
+                  >
+                    ＋ 再拆一層
+                  </button>
+                  <button
+                    type="button"
+                    className="pc-icon-btn"
+                    aria-label={`刪除 ${node.title}`}
+                    onClick={() => handleDeleteWbsNode(taskId, node)}
+                  >
+                    <IconX />
+                  </button>
+                </div>
+              </div>
+
+              {isAddingChild && (
+                <div className="pc-add-child-row">
+                  <input
+                    type="text"
+                    className="pc-inp sm"
+                    value={newChildInputs[node.id] || ''}
+                    placeholder={`繼續拆解「${node.title}」的下一步驟...`}
+                    onChange={(e) =>
+                      setNewChildInputs((prev) => ({
+                        ...prev,
+                        [node.id]: e.target.value,
+                      }))
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddChildWbsNode(taskId, node.id);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="pc-btn-secondary"
+                    onClick={() => handleAddChildWbsNode(taskId, node.id)}
+                  >
+                    新增子層
+                  </button>
+                </div>
+              )}
+
+              {hasChildren &&
+                !isCollapsed &&
+                renderWbsTreeNodes(taskId, node.children!, depth + 1)}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
 
   if (loading) {
     return (
@@ -1170,1863 +1730,1546 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     );
   }
 
-  const effectiveDeadline = noDeadline ? null : deadline.trim() || null;
-
-  // Reusable Step 5 task schedule row with Multi-Assignee & Multi-Predecessor controls
-  const renderStep5TaskList = (list: TaskRecord[]) => (
-    <>
-      <div className="thd">
-        <span>主要任務</span>
-        <span>負責人（可複選）</span>
-        <span>開始日期</span>
-        <span>結束日期／期限</span>
-      </div>
-      {list.map((t) => {
-        const bad = Boolean(
-          t.start_date && t.due_date && t.start_date > t.due_date
-        );
-        const selectedAssigneeIds = getTaskAssigneeIds(t, taskAssignees);
-        const currentPredIds = (dependencies[t.id] ?? []).filter((pid) =>
-          taskTitleMap.has(pid)
-        );
-        const currentPredSet = new Set(currentPredIds);
-        const otherTasks = tasks.filter((other) => other.id !== t.id);
-        const isPredOpen = openPredPickerId === t.id;
-        const readiness = getPredecessorReadiness(t.id, tasks, dependencies);
-
-        return (
-          <div
-            key={t.id}
-            className="trow-block"
-            data-testid={`plan-task-row-${t.id}`}
-          >
-            <div className="trow">
-              <span className="tn">{t.title}</span>
-              <MultiAssigneePicker
-                taskId={t.id}
-                assignees={assignees}
-                selectedIds={selectedAssigneeIds}
-                disabled={saving}
-                testIdPrefix="plan-task-assignee"
-                onChange={(nextIds) => void handleSetTaskAssignees(t, nextIds)}
-              />
-              <input
-                className="fi sm"
-                type="date"
-                data-testid={`plan-task-start-${t.id}`}
-                value={t.start_date ?? ''}
-                onChange={(e) =>
-                  void handlePatchTask(t, 'start_date', e.target.value)
-                }
-              />
-              <input
-                className="fi sm"
-                type="date"
-                data-testid={`plan-task-due-${t.id}`}
-                value={t.due_date ?? ''}
-                onChange={(e) =>
-                  void handlePatchTask(t, 'due_date', e.target.value)
-                }
-              />
-              {bad && <span className="warn">結束日期早於開始日期</span>}
-            </div>
-
-            <div className="tdep-area">
-              <div className="tdep-row">
-                <span className="tdep-lbl">前置任務</span>
-                <div className="tdep-chips">
-                  {currentPredIds.length === 0 ? (
-                    <span className="tdep-none">無前置任務</span>
-                  ) : (
-                    currentPredIds.map((pid) => (
-                      <span
-                        key={pid}
-                        className="tdep-chip"
-                        data-testid={`plan-task-pred-chip-${t.id}-${pid}`}
-                      >
-                        <span>{taskTitleMap.get(pid)}</span>
-                        <button
-                          type="button"
-                          className="tdep-chip-x"
-                          data-testid={`plan-task-pred-remove-${t.id}-${pid}`}
-                          aria-label={`移除前置任務 ${taskTitleMap.get(pid)}`}
-                          onClick={() => void handleRemovePredecessor(t.id, pid)}
-                        >
-                          ×
-                        </button>
-                      </span>
-                    ))
-                  )}
-                </div>
-                {otherTasks.length > 0 && (
-                  <button
-                    type="button"
-                    className="tdep-toggle-btn"
-                    data-testid={`plan-task-pred-toggle-${t.id}`}
-                    aria-expanded={isPredOpen}
-                    onClick={() =>
-                      setOpenPredPickerId((prev) => (prev === t.id ? null : t.id))
-                    }
-                  >
-                    {isPredOpen
-                      ? '完成選擇'
-                      : currentPredIds.length > 0
-                        ? `調整前置（${currentPredIds.length}）`
-                        : '＋ 選擇前置任務'}
-                  </button>
-                )}
-                {readiness.latestEndDate && (
-                  <span className="tdep-meta">
-                    最晚前置日 {formatMD(readiness.latestEndDate)}
-                  </span>
-                )}
-              </div>
-
-              {isPredOpen && otherTasks.length > 0 && (
-                <div
-                  className="tdep-panel"
-                  data-testid={`plan-task-pred-panel-${t.id}`}
-                >
-                  <div className="tdep-panel-hint">
-                    勾選前置任務（可複選；所有前置都完成後，此任務才具備開始條件）：
-                  </div>
-                  <div className="tdep-check-list">
-                    {otherTasks.map((other) => {
-                      const checked = currentPredSet.has(other.id);
-                      const createsCycle =
-                        !checked &&
-                        wouldCreateCycle(t.id, other.id, dependencies);
-                      return (
-                        <label
-                          key={other.id}
-                          className={`tdep-check-item ${
-                            checked ? 'checked' : ''
-                          } ${createsCycle ? 'disabled' : ''}`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            disabled={createsCycle || saving}
-                            data-testid={`plan-task-pred-check-${t.id}-${other.id}`}
-                            onChange={() =>
-                              void handleTogglePredecessor(t.id, other.id)
-                            }
-                          />
-                          <span className="tdep-check-title">{other.title}</span>
-                          {other.due_date && (
-                            <span className="tdep-check-dt">
-                              {formatMD(other.due_date)}
-                            </span>
-                          )}
-                          {createsCycle && (
-                            <span className="tdep-cycle-tag">會造成循環依賴</span>
-                          )}
-                        </label>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        );
-      })}
-    </>
-  );
-
-  // Reusable milestone list renderer for Step 3 (works for both a phase and direct project milestones)
-  const renderMilestoneEditorList = (phId: string, list: PlanMilestone[]) => (
-    <>
-      <div style={{ marginTop: 14 }}>
-        {list.length === 0 && (
-          <p className="hint">
-            還沒有里程碑。寫下這個階段或專案要驗收的具體成果。
-          </p>
-        )}
-        {list.map((m, mIdx) => (
-          <div key={m.id}>
-            <div className="irow">
-              <i className="dia" aria-hidden="true" />
-              <input
-                className="fi"
-                data-testid={`milestone-name-${mIdx}`}
-                value={m.name}
-                onChange={(e) => updateMilestone(m.id, 'name', e.target.value)}
-                placeholder="要達成的成果，例如：遊戲介紹網頁上線"
-                autoComplete="off"
-              />
-              <button
-                className="more"
-                type="button"
-                onClick={() =>
-                  setExtraOpen((prev) => ({
-                    ...prev,
-                    [m.id]: !prev[m.id],
-                  }))
-                }
-              >
-                {m.cr ? '驗收標準 ✓' : '＋ 驗收標準'}
-              </button>
-              <button
-                className="ib"
-                type="button"
-                aria-label="刪除里程碑"
-                onClick={() => removeMilestone(m.id)}
-              >
-                <IconX />
-              </button>
-            </div>
-            {extraOpen[m.id] && (
-              <div className="extra">
-                <input
-                  className="fi sm"
-                  value={m.cr}
-                  onChange={(e) => updateMilestone(m.id, 'cr', e.target.value)}
-                  placeholder="怎樣算達成（選填）"
-                  autoComplete="off"
-                />
-              </div>
-            )}
-          </div>
-        ))}
-      </div>
-      <button
-        className="add"
-        type="button"
-        data-testid="plan-add-milestone"
-        onClick={() => addMilestone(phId)}
-      >
-        ＋ 新增里程碑
-      </button>
-    </>
-  );
+  const proofPoints = deliverable
+    .trim()
+    .split(/\n+/)
+    .map((l) => l.trim())
+    .filter(Boolean);
 
   return (
-    <div data-testid="project-planner-page">
-      {/* Top sticky bar + 6-step bar */}
-      <header className="top">
-        <div className="topin">
-          <Link href="/" className="back">
+    <div
+      id="pm-create"
+      className={guides ? '' : 'hush'}
+      data-testid="project-planner-page"
+    >
+      <div className="pc-frame">
+        {/* Top Chrome Bar */}
+        <header className="pc-bar">
+          <Link href="/" className="pc-nav-link">
             <IconLeft />
-            我的專案
+            <span>我的專案</span>
           </Link>
-          {activeProjectId && planned && (
-            <Link href={`/project/${activeProjectId}`} className="back">
-              返回專案主頁
+          {activeProjectId && planned && !localPreviewMode && (
+            <Link href={`/project/${activeProjectId}`} className="pc-nav-link">
+              返回執行主頁
             </Link>
           )}
-          <div className="ttl">
-            專案規劃｜<b>{name.trim() || '未命名專案'}</b>
+          <span className="pc-bar-sep" aria-hidden="true">›</span>
+          <strong className="pc-bar-title">
+            {projectId ? `調整規劃｜${name || '專案'}` : '建立新專案'}
+          </strong>
+          <div className="pc-bar-right">
+            <span className="pc-saved" data-testid="plan-saved-label">
+              {saving ? '儲存中...' : savedLabel}
+            </span>
+            <button
+              type="button"
+              className="pc-hint-toggle"
+              aria-pressed={guides}
+              onClick={() => setGuides((g) => !g)}
+            >
+              {guides ? '收起引導' : '顯示引導'}
+            </button>
           </div>
-          <span className="saved" aria-live="polite" data-testid="plan-saved-label">
-            {saving ? '儲存中...' : savedLabel}
-          </span>
-        </div>
+        </header>
 
-        {/* 6-Step Progress Bar:
-            目前步驟 = 深藍 #01497C + 粗體
-            已填步驟 = 淺藍 #A9D6E5 + ✓
-            待填步驟 = 淺灰 */}
-        <nav className="steps" aria-label="規劃步驟">
-          {STEPS.map((stInfo, i) => {
-            const n = i + 1;
-            const isCur = n === step;
-            const isFilled = !isCur && stepFilled(n);
-            const stateClass = isCur ? 'cur' : isFilled ? 'done' : 'pending';
+        {localPreviewMode && (
+          <div className="pc-preview-banner">
+            目前為免登入互動試排模式，所有 4 步驟與甘特圖皆可直接操作（登入帳號後可正式建立並邀請團隊協作）。
+          </div>
+        )}
+
+        {noticeMsg && (
+          <div
+            className={`pc-notice ${noticeMsg.tone === 'warn' ? 'warn' : ''}`}
+            role="status"
+          >
+            <span>{noticeMsg.text}</span>
+            <button
+              type="button"
+              className="pc-icon-btn"
+              aria-label="關閉訊息"
+              onClick={() => setNoticeMsg(null)}
+            >
+              <IconX />
+            </button>
+          </div>
+        )}
+
+        {errorMsg && (
+          <div className="pc-notice warn" role="alert">
+            <span>{errorMsg}</span>
+            <button
+              type="button"
+              className="pc-icon-btn"
+              aria-label="關閉錯誤"
+              onClick={() => setErrorMsg('')}
+            >
+              <IconX />
+            </button>
+          </div>
+        )}
+
+        {/* 4-Step Progress Bar */}
+        <nav className="pc-steps" aria-label="規劃步驟">
+          {FOUR_STEPS.map((st) => {
+            const isCurrent = step === st.num;
+            const isVisited = !isCurrent && (st.num < step || (projectId && st.num <= 4));
+            const canClick =
+              st.num === 1 ||
+              st.num <= maxVisitedStep ||
+              Boolean(goal.trim() || name.trim());
             return (
               <button
-                key={n}
+                key={st.num}
                 type="button"
-                className={`st ${stateClass}`}
-                data-testid={`plan-step-${n}`}
-                data-step-state={stateClass}
-                aria-current={isCur ? 'step' : undefined}
-                disabled={!name.trim() && n > 1}
-                onClick={() => void goToStep(n)}
+                className={`pc-step-btn${isVisited ? ' visited' : ''}`}
+                aria-current={isCurrent ? 'step' : undefined}
+                data-testid={`plan-step-${st.num}`}
+                disabled={!canClick}
+                onClick={() => void goToStep(st.num)}
               >
-                <i />
-                <span className="st-lbl">
-                  <em className="st-badge" aria-hidden="true">
-                    {isFilled ? '✓' : n}
-                  </em>
-                  <span className="st-txt">{stInfo.label}</span>
+                <span className="pc-step-num">
+                  {isVisited ? '✓' : `0${st.num}`}
+                </span>
+                <span className="pc-step-txt">
+                  <strong>{st.label}</strong>
+                  <small>{st.sub}</small>
                 </span>
               </button>
             );
           })}
         </nav>
-      </header>
 
-      <main className={`stage${step <= 2 ? ' narrow' : ''}`}>
-        {errorMsg && (
-          <p className="flash fx" style={{ marginTop: 0, marginBottom: 18 }}>
-            {errorMsg}
-          </p>
-        )}
-
-        {finishMissing && (
-          <div
-            className="finish-alert"
-            role="alert"
-            data-testid="finish-validation-error"
-          >
-            <div className="finish-alert-title">
-              尚無法完成規劃，請先補齊必填步驟：
-            </div>
-            <ul className="finish-alert-list">
-              {finishMissing.needMilestone && (
-                <li>
-                  缺少<strong>里程碑</strong>：請回到<strong>第 3 步「里程碑」</strong>
-                  新增至少 1 個有效里程碑。
-                </li>
-              )}
-              {finishMissing.needTask && (
-                <li>
-                  缺少<strong>主要任務</strong>：請回到<strong>第 4 步「主要任務」</strong>
-                  新增至少 1 項主要任務。
-                </li>
-              )}
-            </ul>
-            <div className="finish-alert-actions">
-              {finishMissing.needMilestone && (
-                <button
-                  type="button"
-                  className="btn dark"
-                  data-testid="goto-fix-step-3"
-                  style={{ minHeight: 36, fontSize: 14, padding: '4px 16px' }}
-                  onClick={() => {
-                    setFinishMissing(null);
-                    setStep(3);
-                  }}
-                >
-                  回到第 3 步補里程碑
-                </button>
-              )}
-              {finishMissing.needTask && (
-                <button
-                  type="button"
-                  className="btn dark"
-                  data-testid="goto-fix-step-4"
-                  style={{ minHeight: 36, fontSize: 14, padding: '4px 16px' }}
-                  onClick={() => {
-                    setFinishMissing(null);
-                    setStep(4);
-                  }}
-                >
-                  回到第 4 步補主要任務
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* STEP 1: 新手 3 步快速開案 / Markdown 匯入 / 完整手動規劃分流 */}
-        {step === 1 && (
-          <div>
-            <div className="qhead">
-              <div>
-                <h1 className="q">先說明最後要交什麼，再拆出第一件事</h1>
-                <p className="qs">
-                  第一次帶專案不用先填完複雜表格；選一種最適合你現在狀態的開始方式即可。
-                </p>
+        <div className="pc-page">
+          {/* ==============================================================
+              STEP 01: 專案定義（我到底想完成什麼？）
+             ============================================================== */}
+          {step === 1 && (
+            <section aria-label="步驟一：專案定義">
+              <div className="pc-head-row">
+                <div>
+                  <h1 className="pc-title">專案結束時，你想交出什麼？</h1>
+                  <p className="pc-intro guide">
+                    先用一句話說說看，要幫誰做什麼、最後會留下什麼成果。階段、里程碑與細節工作下一步再一起拆。
+                  </p>
+                </div>
+                <div className="pc-mode-switch" role="tablist" aria-label="輸入方式">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={step1Tab === 'goal'}
+                    className={step1Tab === 'goal' ? 'on' : ''}
+                    onClick={() => setStep1Tab('goal')}
+                  >
+                    目標一句話（推薦）
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={step1Tab === 'markdown'}
+                    className={step1Tab === 'markdown' ? 'on' : ''}
+                    onClick={() => setStep1Tab('markdown')}
+                  >
+                    匯入會議紀錄 Markdown
+                  </button>
+                </div>
               </div>
-            </div>
 
-            <div className="step1-mode-tabs" role="tablist" aria-label="建立專案方式">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={step1Mode === 'reverse'}
-                data-testid="step1-tab-reverse"
-                className={`step1-mode-tab ${step1Mode === 'reverse' ? 'on' : ''}`}
-                onClick={() => {
-                  setStep1Mode('reverse');
-                  setReverseOpen(true);
-                }}
-              >
-                從成果倒推（新手推薦）
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={step1Mode === 'markdown'}
-                data-testid="step1-tab-markdown"
-                className={`step1-mode-tab ${step1Mode === 'markdown' ? 'on' : ''}`}
-                onClick={() => {
-                  setStep1Mode('markdown');
-                  setReverseOpen(true);
-                }}
-              >
-                貼上會議紀錄 Markdown
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={step1Mode === 'manual'}
-                data-testid="step1-tab-manual"
-                className={`step1-mode-tab ${step1Mode === 'manual' ? 'on' : ''}`}
-                onClick={() => {
-                  setStep1Mode('manual');
-                  setReverseOpen(false);
-                }}
-              >
-                自己填完整規劃（6 步）
-              </button>
-            </div>
-
-            {(step1Mode === 'reverse' || step1Mode === 'markdown') && (
-              <div className="sheet rev-wbs-card" data-testid="reverse-wbs-panel">
-                {step1Mode === 'reverse' ? (
-                  <>
-                    <div className="rev-wbs-grid">
-                      <div>
-                        <label className="lbl" htmlFor="rev-del" style={{ marginTop: 0 }}>
-                          1. 最後要交出什麼成果？
-                        </label>
-                        <input
-                          id="rev-del"
-                          className="fi sm"
-                          data-testid="rev-deliverable-input"
-                          value={deliverable}
-                          onChange={(e) => setDeliverable(e.target.value)}
-                          placeholder="例如：找 5 位玩家完成桌遊試玩，交出回饋摘要"
-                        />
-                      </div>
-                      <div>
-                        <label className="lbl" htmlFor="rev-dl" style={{ marginTop: 0 }}>
-                          2. 哪天要用？（選填）
-                        </label>
-                        <input
-                          id="rev-dl"
-                          type="date"
-                          className="fi sm"
-                          data-testid="rev-deadline-input"
-                          value={noDeadline ? '' : deadline}
-                          disabled={noDeadline}
-                          onChange={(e) => setDeadline(e.target.value)}
-                        />
-                      </div>
-                    </div>
-
-                    <label className="lbl">3. 這是什麼類型的小專案？</label>
-                    <div className="rev-type-pills" role="group" aria-label="專案類型">
-                      {(
-                        [
-                          ['pilot', '流程導入 / 試跑 Pilot'],
-                          ['launch', '產品 / 網頁上線'],
-                          ['event', '試玩 / 活動 / 訓練'],
-                          ['ops', '行政 SOP / 採購核銷'],
-                          ['custom', '一般專案'],
-                        ] as Array<[ProjectTemplateType, string]>
-                      ).map(([val, label]) => (
-                        <button
-                          key={val}
-                          type="button"
-                          className={`rev-type-btn ${projectType === val ? 'on' : ''}`}
-                          onClick={() => setProjectType(val)}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-
-                    <div className="rev-wbs-actions" style={{ marginTop: 18 }}>
+              {step1Tab === 'goal' ? (
+                <div className="pc-cols">
+                  <div>
+                    <div className="pc-row-between">
+                      <label className="pc-field-lbl" htmlFor="pc-goal-input">
+                        我想完成的事
+                      </label>
                       <button
                         type="button"
-                        className="btn dark"
-                        data-testid="generate-wbs-draft-btn"
-                        disabled={generatingWbs || applyingWbs}
-                        onClick={() => void handleGenerateWbsDraft()}
+                        className="pc-link guide"
+                        onClick={() => setScaffoldOpen((o) => !o)}
                       >
-                        {generatingWbs ? '正在幫你拆解...' : '先幫我拆成幾件事 →'}
+                        {scaffoldOpen ? '收起填空引導' : '不知道怎麼寫？'}
                       </button>
                     </div>
 
-                    <details className="rev-stakeholder-fold">
-                      <summary>
-                        進階選填：先加入參與夥伴（區分誰做事 / 誰配合 / 誰驗收）
-                        {reverseStakeholders.length > 0 ? `（已加 ${reverseStakeholders.length} 位）` : ''}
-                      </summary>
-                      <p className="rev-role-hint">
-                        小專案預設由 <strong>PM 自己</strong> 擔任里程碑驗收確認人；若已經確定窗口或執行者，可先加入排進草案。
-                      </p>
-                      <div className="rev-stakeholder-form">
+                    {scaffoldOpen && (
+                      <div className="pc-scaffold guide">
+                        <p className="pc-mini">
+                          跟著這三個問題填空，系統會幫你組合成清楚的專案目標：
+                        </p>
                         <input
-                          className="fi sm"
-                          data-testid="rev-stakeholder-name"
-                          value={revStName}
-                          onChange={(e) => setRevStName(e.target.value)}
-                          placeholder="姓名或窗口（如 Miki）"
+                          type="text"
+                          className="pc-inp"
+                          value={scaffold[0]}
+                          placeholder="要找誰？（例如：5 位玩家、4 位受訪者）"
+                          onChange={(e) =>
+                            setScaffold([e.target.value, scaffold[1], scaffold[2]])
+                          }
                         />
-                        <select
-                          className="fi sm"
-                          data-testid="rev-stakeholder-role"
-                          value={revStRole}
-                          onChange={(e) => setRevStRole(e.target.value as MemberRoleType)}
-                        >
-                          <option value="doer">做事的人（執行）</option>
-                          <option value="partner">配合的人（窗口／廠商）</option>
-                          <option value="approver">驗收的人（PM／主管）</option>
-                        </select>
                         <input
-                          className="fi sm"
-                          value={revStSpec}
-                          onChange={(e) => setRevStSpec(e.target.value)}
-                          placeholder="部門／專業（選填）"
+                          type="text"
+                          className="pc-inp"
+                          value={scaffold[1]}
+                          placeholder="一起做什麼？（例如：試玩遊戲並收集操作卡點）"
+                          onChange={(e) =>
+                            setScaffold([scaffold[0], e.target.value, scaffold[2]])
+                          }
+                        />
+                        <input
+                          type="text"
+                          className="pc-inp"
+                          value={scaffold[2]}
+                          placeholder="最後交出什麼？（例如：1 份含 3 項改善建議的報告）"
+                          onChange={(e) =>
+                            setScaffold([scaffold[0], scaffold[1], e.target.value])
+                          }
                         />
                         <button
                           type="button"
-                          className="btn"
-                          data-testid="rev-stakeholder-add"
-                          style={{ minHeight: 38, padding: '4px 16px', fontSize: 13.5, whiteSpace: 'nowrap' }}
-                          onClick={handleAddReverseStakeholder}
+                          className="pc-btn-secondary"
+                          onClick={() => {
+                            const [who, what, out] = scaffold.map((s) => s.trim());
+                            const composed = [
+                              who ? `找 ${who}` : '',
+                              what,
+                              out ? `交出 ${out}` : '',
+                            ]
+                              .filter(Boolean)
+                              .join('，');
+                            if (!composed) {
+                              setErrorMsg('請至少先填入其中一格提示。');
+                              return;
+                            }
+                            const nextG = composed + '。';
+                            setGoal(nextG);
+                            setSelectedPresetIdx(-1);
+                            setScaffoldOpen(false);
+                            syncLiveSuggestionFromGoal(nextG);
+                          }}
                         >
-                          ＋ 加入
+                          填入我的目標 ↵
                         </button>
                       </div>
+                    )}
 
-                      {reverseStakeholders.length > 0 && (
-                        <div className="rev-stakeholder-chips">
-                          {reverseStakeholders.map((st) => (
-                            <span key={st.name} className="rev-st-chip">
-                              <strong>{st.name}</strong>
-                              <em>
-                                {st.roleType === 'doer'
-                                  ? '做事'
-                                  : st.roleType === 'partner'
-                                    ? '配合'
-                                    : '驗收'}
-                              </em>
-                              {st.specialty && <span>· {st.specialty}</span>}
-                              <button
-                                type="button"
-                                aria-label={`移除 ${st.name}`}
-                                onClick={() =>
-                                  setReverseStakeholders((prev) =>
-                                    prev.filter((x) => x.name !== st.name)
-                                  )
-                                }
-                              >
-                                ×
-                              </button>
-                            </span>
-                          ))}
+                    <textarea
+                      id="pc-goal-input"
+                      data-testid="step1-goal-textarea"
+                      className="pc-goal-box"
+                      rows={3}
+                      value={goal}
+                      placeholder="例如：找 5 位玩家試玩創投遊戲，整理回饋，交一份有 3 項改善建議的報告。"
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setGoal(v);
+                        setSelectedPresetIdx(-1);
+                        syncLiveSuggestionFromGoal(v);
+                      }}
+                    />
+
+                    <div className="pc-samples">
+                      <span className="pc-mini">試試範例</span>
+                      {PLAN_GOAL_PRESETS.map((preset, idx) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          className={selectedPresetIdx === idx ? 'chosen' : ''}
+                          onClick={() => {
+                            setSelectedPresetIdx(idx);
+                            setGoal(preset.goal);
+                            setName(preset.name);
+                            setCustomName(false);
+                            setCustomProof(false);
+                            setDeadline(preset.deadline);
+                            setNoDeadline(false);
+                            setProjectType(preset.projectType);
+                            syncLiveSuggestionFromGoal(preset.goal, true, true);
+                            setName(preset.name);
+                          }}
+                        >
+                          {preset.badge}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        className={selectedPresetIdx === -1 ? 'chosen' : ''}
+                        onClick={() => {
+                          setSelectedPresetIdx(-1);
+                          setGoal('');
+                          setName('');
+                          setDeliverable('');
+                          setCustomName(false);
+                          setCustomProof(false);
+                        }}
+                      >
+                        自己寫
+                      </button>
+                    </div>
+
+                    <div className="pc-duefield">
+                      <label className="pc-field-lbl" htmlFor="pc-deadline-inp">
+                        希望哪一天完成？ <span className="pc-mini">選填</span>
+                      </label>
+                      <div className="pc-duebox">
+                        <input
+                          id="pc-deadline-inp"
+                          type="date"
+                          className="pc-inp"
+                          disabled={noDeadline}
+                          value={noDeadline ? '' : deadline}
+                          onChange={(e) => {
+                            setDeadline(e.target.value);
+                            setNoDeadline(false);
+                          }}
+                        />
+                        <label className="pc-check">
+                          <input
+                            type="checkbox"
+                            checked={noDeadline}
+                            onChange={(e) => setNoDeadline(e.target.checked)}
+                          />
+                          還沒決定日期
+                        </label>
+                      </div>
+                      <p className="pc-mini guide" style={{ marginTop: 6 }}>
+                        有日期系統就能幫你試算節奏，後面每個階段與任務都還能隨時微調。
+                      </p>
+                    </div>
+
+                    {/* Optional quick stakeholder setup (hidden until clicked so zero clutter) */}
+                    <div className="pc-stakeholder-fold">
+                      <button
+                        type="button"
+                        className="pc-link"
+                        onClick={() => setStakeholderBoxOpen((o) => !o)}
+                      >
+                        {stakeholderBoxOpen
+                          ? '▾ 收起合作夥伴清單'
+                          : `▸ 這件事會牽涉哪些人？（誰做事／誰配合／誰驗收，已加 ${reverseStakeholders.length} 人）`}
+                      </button>
+                      {stakeholderBoxOpen && (
+                        <div className="pc-stakeholder-card">
+                          <p className="pc-mini">
+                            不用一開始就加齊所有人，先寫下主要做事或配合窗口就好；進階分工也可在第三步再補。
+                          </p>
+                          <div className="pc-st-form">
+                            <input
+                              type="text"
+                              className="pc-inp sm"
+                              value={revStName}
+                              placeholder="姓名／暱稱（如：小美）"
+                              onChange={(e) => setRevStName(e.target.value)}
+                            />
+                            <select
+                              className="pc-inp sm"
+                              aria-label="協作角色"
+                              value={revStRole}
+                              onChange={(e) =>
+                                setRevStRole(e.target.value as MemberRoleType)
+                              }
+                            >
+                              <option value="doer">負責做事</option>
+                              <option value="partner">外部／跨部配合</option>
+                              <option value="approver">驗收確認</option>
+                            </select>
+                            <input
+                              type="text"
+                              className="pc-inp sm"
+                              value={revStSpec}
+                              placeholder="專長或單位（選填）"
+                              onChange={(e) => setRevStSpec(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="pc-btn-secondary"
+                              onClick={() => {
+                                const nm = revStName.trim();
+                                if (!nm) return;
+                                setReverseStakeholders((prev) => [
+                                  ...prev.filter((x) => x.name !== nm),
+                                  {
+                                    name: nm,
+                                    roleType: revStRole,
+                                    specialty: revStSpec.trim(),
+                                  },
+                                ]);
+                                setRevStName('');
+                                setRevStSpec('');
+                              }}
+                            >
+                              ＋ 加入
+                            </button>
+                          </div>
+                          {reverseStakeholders.length > 0 && (
+                            <div className="pc-st-chips">
+                              {reverseStakeholders.map((st) => (
+                                <span key={st.name} className="pc-st-chip">
+                                  <strong>{st.name}</strong>
+                                  <small>
+                                    {st.roleType === 'doer'
+                                      ? '做事'
+                                      : st.roleType === 'partner'
+                                        ? '配合'
+                                        : '驗收'}
+                                  </small>
+                                  <button
+                                    type="button"
+                                    aria-label={`移除 ${st.name}`}
+                                    onClick={() =>
+                                      setReverseStakeholders((prev) =>
+                                        prev.filter((x) => x.name !== st.name)
+                                      )
+                                    }
+                                  >
+                                    ×
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       )}
-                    </details>
-                  </>
-                ) : (
-                  <>
-                    <div className="rev-md-head" style={{ marginTop: 0 }}>
-                      <label className="lbl" htmlFor="rev-md" style={{ margin: 0 }}>
-                        貼上會議紀錄、專案筆記或上傳 .md 檔案
-                      </label>
-                      <label className="rev-md-upload">
+                    </div>
+                  </div>
+
+                  {/* Right Live Preview Card */}
+                  <div className="pc-paper">
+                    <label className="pc-mini" htmlFor="pc-name-live">
+                      專案名稱
+                    </label>
+                    <input
+                      id="pc-name-live"
+                      data-testid="step1-project-name"
+                      type="text"
+                      className="pc-namefield"
+                      value={name}
+                      maxLength={100}
+                      placeholder="依目標建議專案名稱"
+                      onChange={(e) => {
+                        setName(e.target.value);
+                        setCustomName(true);
+                      }}
+                    />
+
+                    <div className="pc-row-between" style={{ marginTop: 18 }}>
+                      <strong className="pc-cap">怎樣算做完？（交付驗收）</strong>
+                      <button
+                        type="button"
+                        className="pc-link"
+                        onClick={() => setEditingProof((e) => !e)}
+                      >
+                        {editingProof ? '✓ 收好' : '✎ 修改'}
+                      </button>
+                    </div>
+
+                    {editingProof ? (
+                      <div style={{ marginTop: 8 }}>
+                        <textarea
+                          rows={4}
+                          className="pc-inp"
+                          value={deliverable}
+                          placeholder="寫下可逐一確認的完成條件（每行一項）"
+                          onChange={(e) => {
+                            setDeliverable(e.target.value);
+                            setCustomProof(true);
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="pc-link"
+                          style={{ marginTop: 6 }}
+                          onClick={() => {
+                            setCustomProof(false);
+                            syncLiveSuggestionFromGoal(goal, false, true);
+                          }}
+                        >
+                          ↺ 套用建議條件
+                        </button>
+                      </div>
+                    ) : proofPoints.length > 0 ? (
+                      <div className="pc-proof-list">
+                        {proofPoints.map((pt, i) => (
+                          <div key={i} className="pc-proof-item">
+                            <span className="pc-check-ico" aria-hidden="true">✓</span>
+                            <span>{pt}</span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="pc-mini" style={{ marginTop: 10 }}>
+                        例如：「5 位玩家都試玩過，每個人都留下一份紀錄與 3 項改善建議」。
+                      </p>
+                    )}
+
+                    <div className="pc-rule guide" />
+                    <p className="pc-mini guide">
+                      💡 想像你把成果交給對象時，他能照這幾點直接確認「做完了」嗎？
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <div className="pc-cols">
+                  <div>
+                    <label className="pc-field-lbl" htmlFor="pc-md-box">
+                      貼上會議紀錄、需求文字或專案大綱（支援 `#` 標題與 `-` 清單）
+                    </label>
+                    <textarea
+                      id="pc-md-box"
+                      rows={9}
+                      className="pc-inp"
+                      value={markdownInput}
+                      placeholder={`# 專案名稱\n## 階段一：準備與規劃\n### 里程碑：名單確認 (01/05)\n- 找齊 5 位玩家並確認時段 @小美\n  - 整理名單\n  - 寄出邀請`}
+                      onChange={(e) => setMarkdownInput(e.target.value)}
+                    />
+                    <div style={{ marginTop: 10 }}>
+                      <label className="pc-upload-btn">
+                        上傳 .md 檔案
                         <input
                           type="file"
                           accept=".md,.markdown,.txt"
-                          onChange={(e) => void handleMarkdownFileUpload(e)}
                           style={{ display: 'none' }}
+                          onChange={async (e) => {
+                            const f = e.target.files?.[0];
+                            if (!f) return;
+                            setMarkdownInput((await f.text()).slice(0, 12000));
+                            e.target.value = '';
+                          }}
                         />
-                        上傳 .md 檔案
                       </label>
                     </div>
-                    <textarea
-                      id="rev-md"
-                      className="fi rev-md-textarea"
-                      data-testid="rev-markdown-input"
-                      value={markdownInput}
-                      onChange={(e) => setMarkdownInput(e.target.value)}
-                      placeholder={`可貼上會議紀錄或簡單清單，例如：\n# 桌遊試玩與回饋整理\n## 階段一：邀約人選\n### 玩家名單確認 (1/10)\n- [ ] 找齊 5 位玩家並確認場次 @Miki\n- [ ] 準備試玩記錄表 (1/12)\n## 階段二：執行與回饋\n### 完成回饋摘要 (1/17)\n- [ ] 執行試玩並彙整回饋摘要`}
-                    />
-                    <div className="rev-wbs-actions">
-                      <button
-                        type="button"
-                        className="btn dark"
-                        data-testid="generate-wbs-draft-btn"
-                        disabled={generatingWbs || applyingWbs}
-                        onClick={() => void handleGenerateWbsDraft()}
-                      >
-                        {generatingWbs ? '正在解析 Markdown...' : '從 Markdown 產生可修改草案 →'}
-                      </button>
-                    </div>
-                  </>
-                )}
-
-                {generatedWbsResult && (
-                  <div className="rev-preview-box" data-testid="generated-wbs-preview">
-                    <div className="rev-preview-head">
-                      <div style={{ flex: 1, minWidth: 220 }}>
-                        <span className="rev-mode-pill">
-                          {generatedWbsResult.mode === 'ai'
-                            ? 'AI 智慧拆解'
-                            : generatedWbsResult.mode === 'markdown'
-                              ? 'Markdown 結構化解析'
-                              : '反向拆解草案（可直接編輯名稱）'}
-                        </span>
-                        <input
-                          className="fi sm"
-                          aria-label="暫擬專案名稱"
-                          value={generatedWbsResult.draft.projectName}
-                          onChange={(e) => {
-                            const nextTitle = e.target.value;
-                            setName(nextTitle);
-                            setGeneratedWbsResult((prev) =>
-                              prev
-                                ? {
-                                    ...prev,
-                                    draft: { ...prev.draft, projectName: nextTitle },
-                                  }
-                                : null
-                            );
-                          }}
-                          style={{ marginTop: 6, fontWeight: 700, fontSize: 16 }}
-                        />
-                      </div>
-                      <div className="rev-apply-actions">
-                        <button
-                          type="button"
-                          className="btn dark"
-                          data-testid="apply-wbs-go-home-btn"
-                          disabled={applyingWbs}
-                          onClick={() => void handleApplyWbsDraft({ goHome: true })}
-                        >
-                          {applyingWbs ? '建立中...' : '建立並立即開始交辦 →'}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn"
-                          data-testid="apply-wbs-draft-btn"
-                          disabled={applyingWbs}
-                          onClick={() => void handleApplyWbsDraft({ goHome: false })}
-                        >
-                          進階微調時程（步驟 5）
-                        </button>
-                      </div>
-                    </div>
-
-                    {(generatedWbsResult.draft.missingQuestions ?? []).length > 0 && (
-                      <div className="rev-missing-box" data-testid="wbs-missing-questions">
-                        <strong>先檢查還缺的條件（補上更不易漏事）：</strong>
-                        <ul>
-                          {generatedWbsResult.draft.missingQuestions!.map((qText, i) => (
-                            <li key={i}>{qText}</li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-
-                    {(generatedWbsResult.draft.dateWarnings ?? []).length > 0 && (
-                      <div className="rev-date-warn-box" data-testid="wbs-date-warnings">
-                        <strong>已自動校正日期邏輯：</strong>
-                        <ul>
-                          {generatedWbsResult.draft.dateWarnings!.map((wText, i) => (
-                            <li key={i}>{wText}</li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-
-                    <ul className="rev-preview-notes">
-                      {generatedWbsResult.draft.notes.map((n, idx) => (
-                        <li key={idx}>{n}</li>
-                      ))}
+                  </div>
+                  <div className="pc-paper">
+                    <strong className="pc-cap">自動解析提示</strong>
+                    <ul className="pc-md-tips">
+                      <li>`## 標題` 會轉成一個「階段」</li>
+                      <li>`### 標題` 會轉成該階段下的「里程碑 ◆」</li>
+                      <li>`- 項目` 會轉成主要任務（有 `@名字` 會自動帶入負責人）</li>
+                      <li>縮排 `  - 子項目` 會自動保留成下層子任務</li>
                     </ul>
-
-                    <div className="rev-preview-tree">
-                      {generatedWbsResult.draft.milestones.map((ms) => {
-                        const msTasks = generatedWbsResult.draft.tasks.filter(
-                          (t) => t.milestoneKey === ms.key
-                        );
-                        return (
-                          <div key={ms.key} className="rev-prev-ms">
-                            <div className="rev-prev-ms-head">
-                              <i className="dia" aria-hidden="true" />
-                              <strong>{ms.name}</strong>
-                              <span>目標 {formatMD(ms.date)}</span>
-                            </div>
-                            <ul>
-                              {msTasks.map((tk) => (
-                                <li key={tk.key}>
-                                  <input
-                                    className="fi sm rev-prev-tk-edit"
-                                    aria-label={`編輯建議任務 ${tk.title}`}
-                                    value={tk.title}
-                                    onChange={(e) => {
-                                      const val = e.target.value;
-                                      setGeneratedWbsResult((prev) =>
-                                        prev
-                                          ? {
-                                              ...prev,
-                                              draft: {
-                                                ...prev.draft,
-                                                tasks: prev.draft.tasks.map((item) =>
-                                                  item.key === tk.key
-                                                    ? { ...item, title: val }
-                                                    : item
-                                                ),
-                                              },
-                                            }
-                                          : null
-                                      );
-                                    }}
-                                  />
-                                  <span className="rev-prev-tk-meta">
-                                    {tk.assigneeNames.length > 0
-                                      ? `${tk.assigneeNames.join('、')} · `
-                                      : ''}
-                                    {formatMD(tk.startDate)}–{formatMD(tk.dueDate)}
-                                  </span>
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {step1Mode === 'manual' && (
-              <div className="sheet">
-                <label className="lbl" htmlFor="p-name" style={{ marginTop: 0 }}>
-                  專案名稱 *
-                </label>
-                <input
-                  className="fi"
-                  id="p-name"
-                  data-testid="plan-project-name"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="例如：創投遊戲開發"
-                  autoComplete="off"
-                />
-
-                <label className="lbl" htmlFor="p-purpose">
-                  專案目的
-                </label>
-                <textarea
-                  className="fi"
-                  id="p-purpose"
-                  data-testid="plan-project-purpose"
-                  value={purpose}
-                  onChange={(e) => setPurpose(e.target.value)}
-                  placeholder="這個專案要達成什麼？"
-                />
-
-                <div className="two">
-                  <div>
-                    <label className="lbl" htmlFor="p-in">
-                      Scope：包含
-                    </label>
-                    <textarea
-                      className="fi"
-                      id="p-in"
-                      value={scopeIn}
-                      onChange={(e) => setScopeIn(e.target.value)}
-                      placeholder="這次會做的範圍"
-                    />
-                  </div>
-                  <div>
-                    <label className="lbl" htmlFor="p-out">
-                      Scope：不包含
-                    </label>
-                    <textarea
-                      className="fi"
-                      id="p-out"
-                      value={scopeOut}
-                      onChange={(e) => setScopeOut(e.target.value)}
-                      placeholder="這次不做的範圍"
-                    />
                   </div>
                 </div>
-
-                <label className="lbl" htmlFor="p-del">
-                  最終交付成果
-                </label>
-                <input
-                  className="fi"
-                  id="p-del"
-                  value={deliverable}
-                  onChange={(e) => setDeliverable(e.target.value)}
-                  placeholder="專案結束時要交出什麼"
-                  autoComplete="off"
-                />
-
-                <label className="lbl" htmlFor="p-dl">
-                  專案 Deadline（獨立標線，不受單筆任務日期影響）
-                </label>
-                <div className="dlrow">
-                  <input
-                    className="fi"
-                    type="date"
-                    id="p-dl"
-                    data-testid="plan-project-deadline"
-                    value={noDeadline ? '' : deadline}
-                    disabled={noDeadline}
-                    onChange={(e) => setDeadline(e.target.value)}
-                    style={{ width: 200 }}
-                  />
-                  <input
-                    className="fi sm"
-                    data-testid="plan-deadline-label"
-                    value={deadlineLabel}
-                    disabled={noDeadline}
-                    onChange={(e) => setDeadlineLabel(e.target.value)}
-                    placeholder="標記名稱（例如 Pitch Day）"
-                    style={{ width: 180 }}
-                  />
-                  <label className="chk">
-                    <input
-                      type="checkbox"
-                      data-testid="plan-no-deadline"
-                      checked={noDeadline}
-                      onChange={(e) => {
-                        setNoDeadline(e.target.checked);
-                        if (e.target.checked) setDeadline('');
-                      }}
-                    />
-                    無固定期限
-                  </label>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* STEP 2: 階段規劃（可略過） */}
-        {step === 2 && (
-          <div>
-            <div className="qhead">
-              <div>
-                <h1 className="q">{STEPS[1].title}</h1>
-                <p className="qs" data-testid="step-2-hint">
-                  {STEPS[1].hint}
-                </p>
-              </div>
-              <button
-                type="button"
-                className="btn"
-                data-testid="plan-skip-step-2"
-                onClick={() => void goToStep(3)}
-                style={{ minHeight: 38, fontSize: 14, padding: '4px 16px' }}
-              >
-                略過階段，直接設里程碑 →
-              </button>
-            </div>
-            <div className="sheet">
-              {phases.length === 0 && (
-                <p className="hint" style={{ margin: '0 0 10px' }}>
-                  階段為選填。如果專案規模較單純，可以直接按右上角「略過階段」或下方「下一步」，直接建立里程碑。
-                </p>
               )}
-              {phases.map((ph, idx) => (
-                <div key={ph.id} className="lrow">
-                  <span className="num">{String(idx + 1).padStart(2, '0')}</span>
-                  <input
-                    className="fi"
-                    data-testid={`phase-name-${idx}`}
-                    value={ph.name}
-                    onChange={(e) => updatePhase(ph.id, 'name', e.target.value)}
-                    placeholder="階段名稱，例如：MVP 1.0"
-                    autoComplete="off"
-                  />
-                  <input
-                    className="fi goal"
-                    value={ph.goal}
-                    onChange={(e) => updatePhase(ph.id, 'goal', e.target.value)}
-                    placeholder="大方向（選填）"
-                    autoComplete="off"
-                  />
-                  <span className="acts">
-                    <button
-                      className="ib"
-                      type="button"
-                      disabled={idx === 0}
-                      aria-label="上移"
-                      onClick={() => movePhase(ph.id, -1)}
-                    >
-                      <IconUp />
-                    </button>
-                    <button
-                      className="ib"
-                      type="button"
-                      disabled={idx === phases.length - 1}
-                      aria-label="下移"
-                      onClick={() => movePhase(ph.id, 1)}
-                    >
-                      <IconDown />
-                    </button>
-                    <button
-                      className="ib"
-                      type="button"
-                      aria-label="刪除階段"
-                      onClick={() => removePhase(ph.id)}
-                    >
-                      <IconX />
-                    </button>
-                  </span>
-                </div>
-              ))}
-              <button
-                className="add"
-                type="button"
-                data-testid="plan-add-phase"
-                onClick={addPhase}
-              >
-                ＋ 新增階段
-              </button>
-            </div>
-          </div>
-        )}
 
-        {/* STEP 3: 里程碑（必填；略過階段後仍可直接於專案下新增） */}
-        {step === 3 && (
-          <div>
-            <div className="qhead">
-              <div>
-                <h1 className="q">{STEPS[2].title}</h1>
-                <p className="qs" data-testid="step-3-hint">
-                  {STEPS[2].hint}
-                </p>
-              </div>
-              <span className="req-badge">必填（完成規劃前至少 1 個）</span>
-            </div>
-
-            {phases.length === 0 ? (
-              <div className="sheet" data-testid="direct-milestone-sheet">
-                <div className="ctx">專案里程碑（未分階段）</div>
-                <h2 className="ctxh">{name.trim() || '本專案'}</h2>
-                <p className="ctxg">
-                  已略過階段規劃，你可以直接在專案下新增可驗收的里程碑；之後有需要仍可回第 2 步補上階段。
-                </p>
-                {renderMilestoneEditorList(DIRECT_PH_ID, directMilestones)}
-              </div>
-            ) : (
-              <div className="split">
-                <nav className="nav" aria-label="階段">
-                  {phases.map((ph) => {
-                    const count = milestones.filter((m) => m.ph === ph.id).length;
-                    return (
-                      <button
-                        key={ph.id}
-                        type="button"
-                        className={`nv ${ph.id === selPh3 ? 'on' : ''}`}
-                        onClick={() => setSelPh3(ph.id)}
-                      >
-                        <span className="t">{ph.name || '未命名階段'}</span>
-                        <span className="c">{count ? `${count} 個` : '—'}</span>
-                      </button>
-                    );
-                  })}
-                  {directMilestones.length > 0 && (
+              {goalChangePrompt && (
+                <div className="pc-goal-prompt" role="alert">
+                  <strong>目標有變動，要保留之前拆好的階段與分工嗎？</strong>
+                  <p className="pc-mini">
+                    重新拆解會依新目標產生建議的階段、里程碑與 {tasks.length} 項左右任務；若你已經微調了很多工作，可以保留原本清單再進第二步改。
+                  </p>
+                  <div className="pc-row">
                     <button
                       type="button"
-                      className={`nv ${selPh3 === DIRECT_PH_ID ? 'on' : ''}`}
-                      onClick={() => setSelPh3(DIRECT_PH_ID)}
+                      className="pc-btn-secondary"
+                      onClick={() => void handleStep1Next('keep')}
                     >
-                      <span className="t">專案直屬里程碑</span>
-                      <span className="c">{directMilestones.length} 個</span>
+                      保留現有清單與分工
                     </button>
-                  )}
-                </nav>
-
-                {selPh3 === DIRECT_PH_ID ? (
-                  <div className="sheet">
-                    <div className="ctx">未歸屬階段</div>
-                    <h2 className="ctxh">專案直屬里程碑</h2>
-                    {renderMilestoneEditorList(DIRECT_PH_ID, directMilestones)}
+                    <button
+                      type="button"
+                      className="pc-btn-primary"
+                      onClick={() => void handleStep1Next('rebuild')}
+                    >
+                      依新目標重新拆解
+                    </button>
                   </div>
-                ) : (
-                  (() => {
-                    const ph = phases.find((x) => x.id === selPh3) || phases[0];
-                    const idx = phases.indexOf(ph);
-                    const phMiles = milestones.filter((m) => m.ph === ph.id);
-                    const nextPh = phases[idx + 1];
-                    return (
-                      <div className="sheet">
-                        <div className="ctx">階段 {idx + 1}</div>
-                        <h2 className="ctxh">{ph.name || '未命名階段'}</h2>
-                        {ph.goal && <p className="ctxg">{ph.goal}</p>}
-                        {renderMilestoneEditorList(ph.id, phMiles)}
-                        {nextPh && (
-                          <div className="nextlink">
-                            <button
-                              className="link"
-                              type="button"
-                              onClick={() => setSelPh3(nextPh.id)}
-                            >
-                              接著規劃：{nextPh.name || '下一個階段'} →
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })()
-                )}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* ==============================================================
+              STEP 02: 工作拆解（三層漸進引導 + 無限層級細拆）
+             ============================================================== */}
+          {step === 2 && (
+            <section aria-label="步驟二：工作拆解" data-testid="step2-wbs-workspace">
+              <div className="pc-head-row">
+                <div>
+                  <h1 className="pc-title">
+                    把這件事分成階段、定好里程碑，再拆出具體工作
+                  </h1>
+                  <p className="pc-intro guide">
+                    一個畫面上完成三層思考：左邊先切出「階段」，右上方寫下該階段要看到的「里程碑 ◆」，右下方拆出「主要任務」與可無限往下拆的「子任務」。
+                  </p>
+                </div>
+                <div className="pc-wbs-stats">
+                  <span>
+                    <b>{phases.length}</b> 階段
+                  </span>
+                  <span>
+                    <b>{validMilestones.length}</b> 里程碑
+                  </span>
+                  <span>
+                    <b>{tasks.length}</b> 主要任務
+                  </span>
+                  <button
+                    type="button"
+                    className="pc-link"
+                    onClick={() => setShowFullWbsOverview((o) => !o)}
+                  >
+                    {showFullWbsOverview ? '收起全覽樹' : '檢視完整階層樹'}
+                  </button>
+                </div>
               </div>
-            )}
-          </div>
-        )}
 
-        {/* STEP 4: 主要任務（必填；新增主要任務時可選所屬里程碑） */}
-        {step === 4 && (
-          <div>
-            <div className="qhead">
-              <div>
-                <h1 className="q">{STEPS[3].title}</h1>
-                <p className="qs" data-testid="step-4-hint">
-                  {STEPS[3].hint}
-                </p>
-              </div>
-              <span className="req-badge">必填（完成規劃前至少 1 項）</span>
-            </div>
+              {wbsCoachingTips.length > 0 && guides && (
+                <div className="pc-coach-strip guide">
+                  <strong className="pc-coach-head">建立專案時可以順便想一下：</strong>
+                  <ul>
+                    {wbsCoachingTips.slice(0, 3).map((tip, i) => (
+                      <li key={i}>{tip}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
 
-            <div className="split">
-              <nav className="nav" aria-label="里程碑">
-                {phases.map((ph) => {
-                  const phMs = milestones.filter((m) => m.ph === ph.id);
-                  if (!phMs.length) return null;
-                  return (
-                    <div key={ph.id}>
-                      <div className="ng">{ph.name || '未命名階段'}</div>
-                      {phMs.map((m) => {
-                        const count = tasks.filter(
-                          (t) => t.milestone_id === m.id
-                        ).length;
-                        return (
-                          <button
-                            key={m.id}
-                            type="button"
-                            className={`nv sub ${m.id === selMs4 ? 'on' : ''}`}
-                            onClick={() => {
-                              setSelMs4(m.id);
-                              setNewTaskMsId(m.id);
-                            }}
-                          >
-                            <span className="t">{m.name || '未命名里程碑'}</span>
-                            <span className="c">{count ? `${count} 項` : '—'}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  );
-                })}
-
-                {directMilestones.length > 0 && (
-                  <div>
-                    <div className="ng">專案里程碑</div>
-                    {directMilestones.map((m) => {
-                      const count = tasks.filter(
-                        (t) => t.milestone_id === m.id
-                      ).length;
+              {showFullWbsOverview && (
+                <div className="pc-overview-box">
+                  <div className="pc-row-between">
+                    <strong className="pc-cap">整份工作分解結構（WBS 總覽）</strong>
+                    <button
+                      type="button"
+                      className="pc-link"
+                      onClick={() => setShowFullWbsOverview(false)}
+                    >
+                      關閉
+                    </button>
+                  </div>
+                  <div className="pc-overview-tree">
+                    {phases.map((ph, idx) => {
+                      const phMiles = milestones.filter((m) => m.ph === ph.id);
                       return (
-                        <button
-                          key={m.id}
-                          type="button"
-                          className={`nv sub ${m.id === selMs4 ? 'on' : ''}`}
-                          onClick={() => {
-                            setSelMs4(m.id);
-                            setNewTaskMsId(m.id);
-                          }}
-                        >
-                          <span className="t">{m.name || '未命名里程碑'}</span>
-                          <span className="c">{count ? `${count} 項` : '—'}</span>
-                        </button>
+                        <div key={ph.id} className="pc-ov-ph">
+                          <div className="pc-ov-ph-title">
+                            <span>{String(idx + 1).padStart(2, '0')}</span>
+                            <strong>{ph.name}</strong>
+                          </div>
+                          {phMiles.map((m) => (
+                            <div key={m.id} className="pc-ov-ms">
+                              <div className="pc-ov-ms-title">
+                                <em>◆</em> {m.name}
+                              </div>
+                              {tasks
+                                .filter((t) => t.milestone_id === m.id)
+                                .map((t, ti) => (
+                                  <div key={t.id} className="pc-ov-tk">
+                                    <span>{String(ti + 1).padStart(2, '0')}</span> {t.title}
+                                  </div>
+                                ))}
+                            </div>
+                          ))}
+                        </div>
                       );
                     })}
                   </div>
-                )}
+                </div>
+              )}
 
-                <div className="ng">其他</div>
-                <button
-                  type="button"
-                  className={`nv sub ${selMs4 === UNGROUPED_MS_ID ? 'on' : ''}`}
-                  onClick={() => {
-                    setSelMs4(UNGROUPED_MS_ID);
-                    setNewTaskMsId(UNGROUPED_MS_ID);
-                  }}
-                >
-                  <span className="t">一般／未歸類任務</span>
-                  <span className="c">
-                    {ungroupedTasks.length ? `${ungroupedTasks.length} 項` : '—'}
-                  </span>
-                </button>
-              </nav>
+              {/* Split Workspace: 2-1 Left Phase Rail | 2-2 + 2-3 Right Milestone & Recursive Tasks */}
+              <div className="pc-wbs-grid">
+                {/* 2-1: Left Phase Rail */}
+                <aside className="pc-phase-rail" aria-label="2-1 階段規劃">
+                  <div className="pc-rail-head">
+                    <span className="pc-layer-badge">2-1 先規劃階段</span>
+                    <p className="pc-rail-q guide">
+                      如果把這個專案從開始到完成分成幾個階段，你覺得會經過哪些過程？
+                    </p>
+                  </div>
 
-              {(() => {
-                const curMs =
-                  selMs4 && selMs4 !== UNGROUPED_MS_ID
-                    ? milestones.find((m) => m.id === selMs4) || null
-                    : null;
-                const curPh = curMs?.ph
-                  ? phases.find((p) => p.id === curMs.ph) || null
-                  : null;
-                const curTasks = curMs
-                  ? tasks.filter((t) => t.milestone_id === curMs.id)
-                  : ungroupedTasks;
+                  <div className="pc-rail-list">
+                    {phases.map((ph, idx) => {
+                      const isSel = ph.id === selPhaseId;
+                      const phMsCount = milestones.filter((m) => m.ph === ph.id).length;
+                      const phTaskCount = tasks.filter((t) =>
+                        milestones.some((m) => m.ph === ph.id && m.id === t.milestone_id)
+                      ).length;
+                      return (
+                        <div
+                          key={ph.id}
+                          className={`pc-rail-item${isSel ? ' active' : ''}`}
+                        >
+                          <button
+                            type="button"
+                            className="pc-rail-btn"
+                            aria-pressed={isSel}
+                            data-testid={`step2-phase-btn-${idx}`}
+                            onClick={() => setSelPhaseId(ph.id)}
+                          >
+                            <span className="pc-phase-idx">
+                              {String(idx + 1).padStart(2, '0')}
+                            </span>
+                            <span className="pc-rail-meta">
+                              <strong>{ph.name || '未命名階段'}</strong>
+                              <small>
+                                {phMsCount} 里程碑 · {phTaskCount} 任務
+                              </small>
+                            </span>
+                          </button>
+                          <div className="pc-rail-sort">
+                            <button
+                              type="button"
+                              aria-label="階段上移"
+                              disabled={idx === 0}
+                              onClick={() => handleMovePhase(ph.id, -1)}
+                            >
+                              <IconUp />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="階段下移"
+                              disabled={idx === phases.length - 1}
+                              onClick={() => handleMovePhase(ph.id, 1)}
+                            >
+                              <IconDown />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
 
-                return (
-                  <div className="sheet">
-                    <div className="ctx">
-                      {curPh
-                        ? curPh.name || '未命名階段'
-                        : curMs
-                          ? '專案里程碑'
-                          : '專案任務'}
-                    </div>
-                    <h2
-                      className="ctxh"
-                      style={{ display: 'flex', alignItems: 'center', gap: 4 }}
-                    >
-                      {curMs && <i className="dia" aria-hidden="true" />}
-                      {curMs ? curMs.name || '未命名里程碑' : '一般／未歸類任務'}
-                    </h2>
-                    {curMs?.cr && <p className="ctxg">驗收標準：{curMs.cr}</p>}
+                    {(directMilestones.length > 0 || phases.length === 0) && (
+                      <button
+                        type="button"
+                        className={`pc-rail-direct${
+                          selPhaseId === DIRECT_PH_ID ? ' active' : ''
+                        }`}
+                        onClick={() => setSelPhaseId(DIRECT_PH_ID)}
+                      >
+                        未分階段項目（{directMilestones.length} 個里程碑）
+                      </button>
+                    )}
+                  </div>
 
-                    <div style={{ marginTop: 14 }}>
-                      {curTasks.length === 0 && (
-                        <p className="hint">
-                          要完成這個成果，需要做哪些主要工作？子任務之後由負責人在專案主頁自行拆解。
-                        </p>
+                  <button
+                    type="button"
+                    className="pc-add-dashed"
+                    data-testid="step2-add-phase"
+                    onClick={handleAddPhase}
+                  >
+                    ＋ 新增階段
+                  </button>
+                </aside>
+
+                {/* Right Canvas: 2-2 Milestone Definition + 2-3 Unlimited Recursive Task Breakdown */}
+                <div className="pc-wbs-canvas">
+                  {/* Phase title bar & 2-2 Milestone selector */}
+                  <div className="pc-phase-box">
+                    <div className="pc-row-between">
+                      <span className="pc-layer-badge">2-2 點進階段，建立里程碑</span>
+                      {currentPhaseObj && (
+                        <button
+                          type="button"
+                          className="pc-danger-link"
+                          onClick={() => handleRemovePhase(currentPhaseObj.id)}
+                        >
+                          刪除此階段
+                        </button>
                       )}
-                      {curTasks.map((t) => (
-                        <div key={t.id} className="irow task-edit-row">
-                          <i className="dot" aria-hidden="true" />
+                    </div>
+
+                    {currentPhaseObj && (
+                      <div className="pc-phase-edit-row">
+                        <input
+                          type="text"
+                          className="pc-phase-title-inp"
+                          aria-label="階段名稱"
+                          value={currentPhaseObj.name}
+                          placeholder="例如：04 使用者測試"
+                          onChange={(e) =>
+                            handleUpdatePhase(currentPhaseObj.id, 'name', e.target.value)
+                          }
+                        />
+                        <input
+                          type="text"
+                          className="pc-phase-goal-inp"
+                          aria-label="階段目標說明"
+                          value={currentPhaseObj.goal}
+                          placeholder="一句話說明這階段在做什麼（選填）"
+                          onChange={(e) =>
+                            handleUpdatePhase(currentPhaseObj.id, 'goal', e.target.value)
+                          }
+                        />
+                      </div>
+                    )}
+
+                    <p className="pc-ms-question guide">
+                      你需要看到什麼成果，才會認為「
+                      <b>{currentPhaseObj?.name || '這個專案'}</b>」已經完成？
+                    </p>
+
+                    {/* Milestone Pills inside Selected Phase */}
+                    <div className="pc-ms-tabs">
+                      {currentPhaseMilestones.map((ms) => {
+                        const isSel = ms.id === selMilestoneId;
+                        const cnt = tasks.filter((t) => t.milestone_id === ms.id).length;
+                        return (
+                          <button
+                            key={ms.id}
+                            type="button"
+                            className={`pc-ms-pill${isSel ? ' active' : ''}`}
+                            aria-pressed={isSel}
+                            data-testid={`step2-ms-pill-${ms.id}`}
+                            onClick={() => setSelMilestoneId(ms.id)}
+                          >
+                            <span className="pc-ms-dia" aria-hidden="true">◆</span>
+                            <span className="pc-ms-pill-txt">
+                              {ms.name || '未命名里程碑'}
+                            </span>
+                            <small>{cnt} 任務</small>
+                          </button>
+                        );
+                      })}
+                      {ungroupedTasks.length > 0 && (
+                        <button
+                          type="button"
+                          className={`pc-ms-pill${
+                            selMilestoneId === UNGROUPED_MS_ID ? ' active' : ''
+                          }`}
+                          onClick={() => setSelMilestoneId(UNGROUPED_MS_ID)}
+                        >
+                          <span>未綁定里程碑</span>
+                          <small>{ungroupedTasks.length}</small>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="pc-ms-add-btn"
+                        data-testid="step2-add-milestone"
+                        onClick={() => handleAddMilestone(selPhaseId || DIRECT_PH_ID)}
+                      >
+                        ＋ 新增里程碑
+                      </button>
+                    </div>
+
+                    {/* Selected Milestone Detail Editor */}
+                    {currentMilestoneObj && (
+                      <div className="pc-ms-card">
+                        <div className="pc-ms-card-top">
+                          <span className="pc-ms-dia lg" aria-hidden="true">◆</span>
                           <input
-                            className="fi"
-                            defaultValue={t.title}
-                            onBlur={(e) => {
-                              const nextVal = e.target.value.trim();
-                              if (nextVal && nextVal !== t.title) {
-                                void handlePatchTask(t, 'title', nextVal);
-                              }
-                            }}
-                            aria-label="主要任務名稱"
+                            type="text"
+                            className="pc-ms-name-inp"
+                            aria-label="里程碑名稱"
+                            value={currentMilestoneObj.name}
+                            placeholder="例如：完成第一輪封閉測試"
+                            onChange={(e) =>
+                              handleUpdateMilestone(
+                                currentMilestoneObj.id,
+                                'name',
+                                e.target.value
+                              )
+                            }
                           />
-                          {orderedMilestones.length > 0 && (
-                            <select
-                              className="fi sm task-ms-select"
-                              aria-label="所屬里程碑"
-                              value={t.milestone_id ?? ''}
-                              onChange={(e) =>
-                                void handlePatchTask(
-                                  t,
-                                  'milestone_id',
-                                  e.target.value
+                          <div className="pc-ms-actions">
+                            <button
+                              type="button"
+                              className="pc-icon-btn"
+                              aria-label="里程碑前移"
+                              onClick={() =>
+                                handleMoveMilestone(currentMilestoneObj.id, -1)
+                              }
+                            >
+                              <IconUp />
+                            </button>
+                            <button
+                              type="button"
+                              className="pc-icon-btn"
+                              aria-label="里程碑後移"
+                              onClick={() =>
+                                handleMoveMilestone(currentMilestoneObj.id, 1)
+                              }
+                            >
+                              <IconDown />
+                            </button>
+                            <button
+                              type="button"
+                              className="pc-link"
+                              onClick={() =>
+                                setEditingMsCriteriaId((id) =>
+                                  id === currentMilestoneObj.id
+                                    ? null
+                                    : currentMilestoneObj.id
                                 )
                               }
                             >
-                              <option value="">一般／未歸類</option>
-                              {orderedMilestones.map((m) => (
-                                <option key={m.id} value={m.id}>
-                                  {m.name || '未命名里程碑'}
-                                </option>
-                              ))}
-                            </select>
-                          )}
-                          <button
-                            className="ib"
-                            type="button"
-                            aria-label="移除任務"
-                            onClick={() => void handleArchiveTask(t.id)}
-                          >
-                            <IconX />
-                          </button>
+                              {editingMsCriteriaId === currentMilestoneObj.id
+                                ? '收起標準'
+                                : currentMilestoneObj.cr
+                                  ? '驗收標準 ✓'
+                                  : '＋ 驗收標準'}
+                            </button>
+                            <button
+                              type="button"
+                              className="pc-icon-btn"
+                              aria-label="移除里程碑"
+                              onClick={() => handleRemoveMilestone(currentMilestoneObj.id)}
+                            >
+                              <IconX />
+                            </button>
+                          </div>
                         </div>
-                      ))}
+
+                        {(editingMsCriteriaId === currentMilestoneObj.id ||
+                          currentMilestoneObj.cr) && (
+                          <div className="pc-ms-criteria-row">
+                            <label className="pc-mini">怎樣算達成此里程碑？</label>
+                            <input
+                              type="text"
+                              className="pc-inp sm"
+                              value={currentMilestoneObj.cr}
+                              placeholder="例如：收齊 5 位玩家試玩回饋表，無嚴重閃退問題"
+                              onChange={(e) =>
+                                handleUpdateMilestone(
+                                  currentMilestoneObj.id,
+                                  'cr',
+                                  e.target.value
+                                )
+                              }
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 2-3: Task Breakdown + Unlimited Depth Tree */}
+                  <div className="pc-tasks-box">
+                    <div className="pc-row-between">
+                      <span className="pc-layer-badge">
+                        2-3 往下拆解任務（保留上下層，不限制拆解深度）
+                      </span>
+                      <span className="pc-mini">
+                        {currentMilestoneTasks.length} 項主要任務
+                      </span>
                     </div>
 
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void handleAddTask(newTaskMsId);
-                      }}
-                      className="add-task-form"
-                    >
-                      <div className="add-task-row">
-                        <input
-                          className="fi"
-                          data-testid="plan-new-task-input"
-                          value={newTaskName}
-                          onChange={(e) => setNewTaskName(e.target.value)}
-                          placeholder="輸入主要任務名稱，例如：畫網頁線框圖"
-                          autoComplete="off"
-                        />
-                        <select
-                          className="fi sm add-task-ms-sel"
-                          data-testid="plan-new-task-milestone"
-                          aria-label="選擇所屬里程碑"
-                          value={newTaskMsId}
-                          onChange={(e) => {
-                            setNewTaskMsId(e.target.value);
-                            setSelMs4(e.target.value);
-                          }}
-                        >
-                          {orderedMilestones.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              里程碑：{m.name || '未命名里程碑'}
-                            </option>
-                          ))}
-                          <option value={UNGROUPED_MS_ID}>
-                            不指定里程碑（一般任務）
-                          </option>
-                        </select>
-                        <button
-                          className="btn dark"
-                          type="submit"
-                          data-testid="plan-add-task-btn"
-                          disabled={saving || !newTaskName.trim()}
-                          style={{ whiteSpace: 'nowrap' }}
-                        >
-                          ＋ 新增任務
-                        </button>
-                      </div>
-                    </form>
-                  </div>
-                );
-              })()}
-            </div>
-          </div>
-        )}
-
-        {/* STEP 5: 時程與分工（清楚的新增成員入口 + 階段/里程碑/任務排程 + 前置任務） */}
-        {step === 5 && (
-          <div>
-            <div className="qhead">
-              <div>
-                <h1 className="q">{STEPS[4].title}</h1>
-                <p className="qs">{STEPS[4].hint}</p>
-              </div>
-            </div>
-
-            {/* 團隊成員區：有文字的新增成員按鈕 + 引導文案，點了才顯示輸入欄位 */}
-            <div className="mem mem-v2" data-testid="plan-team-section">
-              <div className="mem-top">
-                <div className="mem-list">
-                  <h3>團隊成員</h3>
-                  {assignees.length === 0 ? (
-                    <span style={{ fontSize: 14, color: 'var(--mute)' }}>
-                      尚未加入成員
-                    </span>
-                  ) : (
-                    assignees.map((m, idx) => (
-                      <span key={m.id} className="mc">
-                        <span
-                          className="av"
-                          style={{ background: avatarColorFor(m.id, idx) }}
-                        >
-                          {(m.display_name || '?')[0]}
-                        </span>
-                        {m.display_name}
-                        {(m.specialty || m.role === 'pm') && (
-                          <span style={{ color: 'var(--mute)', fontSize: 12 }}>
-                            {m.specialty || 'PM'}
-                          </span>
-                        )}
+                    <div className="pc-teaching-callout guide">
+                      <strong>新手自我檢查：</strong>
+                      <span>
+                        這件事可以直接交給一個人，並且讓他清楚知道要交付什麼嗎？如果還不行，可以再拆小一點。
                       </span>
-                    ))
-                  )}
-                </div>
+                    </div>
 
-                <div className="mem-entry">
-                  <button
-                    type="button"
-                    className="btn mem-toggle-btn"
-                    data-testid="plan-open-add-member"
-                    aria-expanded={showAddMemberForm}
-                    onClick={() => setShowAddMemberForm((prev) => !prev)}
-                  >
-                    {showAddMemberForm ? '收合新增成員' : '＋ 新增成員'}
-                  </button>
-                  <p className="mem-guide" data-testid="plan-member-guide">
-                    你可以先自己規劃，也可以先加名字安排分工。準備好再分享專屬連結，組員點開即可看專案，免註冊、免登入。
+                    {currentMilestoneTasks.length === 0 ? (
+                      <div className="pc-empty-box">
+                        {currentMilestoneObj
+                          ? `為「${currentMilestoneObj.name}」新增第一項主要任務吧！`
+                          : '請先在上方選取或建立一個里程碑，再拆解需要執行的工作。'}
+                      </div>
+                    ) : (
+                      <div className="pc-task-tree-list">
+                        {currentMilestoneTasks.map((task, tIdx) => {
+                          const tree = getMergedTaskWbsTree(task.id, subtasks, wbsNodes);
+                          const isExpanded = Boolean(expandedTaskIds[task.id]);
+                          const isSplitting = splittingTaskId === task.id;
+                          return (
+                            <div
+                              key={task.id}
+                              className={`pc-main-task-card${isExpanded ? ' expanded' : ''}`}
+                              data-testid={`step2-task-${task.id}`}
+                            >
+                              <div className="pc-main-task-row">
+                                <button
+                                  type="button"
+                                  className="pc-task-exp-btn"
+                                  aria-expanded={isExpanded}
+                                  data-testid={`step2-expand-task-${task.id}`}
+                                  title={
+                                    isExpanded
+                                      ? '收合子任務'
+                                      : tree.length > 0
+                                        ? `展開 ${tree.length} 項子任務`
+                                        : '展開或新增子任務'
+                                  }
+                                  onClick={() =>
+                                    setExpandedTaskIds((prev) => ({
+                                      ...prev,
+                                      [task.id]: !isExpanded,
+                                    }))
+                                  }
+                                >
+                                  <span>{isExpanded ? '▾' : '▸'}</span>
+                                  <small>{String(tIdx + 1).padStart(2, '0')}</small>
+                                </button>
+
+                                <input
+                                  type="text"
+                                  className="pc-task-title-inp"
+                                  aria-label="主要任務名稱"
+                                  value={task.title}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setTasks((prev) =>
+                                      prev.map((x) =>
+                                        x.id === task.id ? { ...x, title: val } : x
+                                      )
+                                    );
+                                  }}
+                                  onBlur={(e) =>
+                                    void patchTaskRaw(task, 'title', e.target.value.trim() || task.title)
+                                  }
+                                />
+
+                                {!isExpanded && tree.length > 0 && (
+                                  <button
+                                    type="button"
+                                    className="pc-sub-count-pill"
+                                    onClick={() =>
+                                      setExpandedTaskIds((prev) => ({
+                                        ...prev,
+                                        [task.id]: true,
+                                      }))
+                                    }
+                                  >
+                                    {tree.length} 子任務 ▸
+                                  </button>
+                                )}
+
+                                <div className="pc-task-row-acts">
+                                  <button
+                                    type="button"
+                                    className="pc-chip-btn"
+                                    data-testid={`step2-add-sub-${task.id}`}
+                                    onClick={() => {
+                                      setExpandedTaskIds((prev) => ({
+                                        ...prev,
+                                        [task.id]: true,
+                                      }));
+                                    }}
+                                  >
+                                    ＋ 新增子任務
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="pc-chip-btn subtle"
+                                    onClick={() => {
+                                      if (isSplitting) {
+                                        setSplittingTaskId(null);
+                                      } else {
+                                        const [sA, sB] = suggestTaskSplitParts(task.title);
+                                        setSplitDraftA(sA);
+                                        setSplitDraftB(sB);
+                                        setSplittingTaskId(task.id);
+                                      }
+                                    }}
+                                  >
+                                    {isSplitting ? '收起拆小' : '拆小'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="pc-icon-btn"
+                                    aria-label={`移除任務 ${task.title}`}
+                                    onClick={() => void handleArchiveTask(task.id)}
+                                  >
+                                    <IconX />
+                                  </button>
+                                </div>
+                              </div>
+
+                              {/* Guided Task Split Box */}
+                              {isSplitting && (
+                                <div className="pc-split-helper">
+                                  <strong>
+                                    先做完哪一小步，後面才做得下去？
+                                  </strong>
+                                  <div className="pc-split-inputs">
+                                    <div>
+                                      <label className="pc-mini">先做</label>
+                                      <input
+                                        type="text"
+                                        className="pc-inp sm"
+                                        value={splitDraftA}
+                                        onChange={(e) => setSplitDraftA(e.target.value)}
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="pc-mini">接著做</label>
+                                      <input
+                                        type="text"
+                                        className="pc-inp sm"
+                                        value={splitDraftB}
+                                        onChange={(e) => setSplitDraftB(e.target.value)}
+                                      />
+                                    </div>
+                                  </div>
+                                  <div className="pc-row">
+                                    <button
+                                      type="button"
+                                      className="pc-btn-secondary"
+                                      onClick={() => void handleApplyTaskSplit(task, true)}
+                                    >
+                                      納入「{task.title.slice(0, 12)}」的子任務
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="pc-btn-outline"
+                                      onClick={() => void handleApplyTaskSplit(task, false)}
+                                    >
+                                      獨立拆成兩項主要任務
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="pc-link"
+                                      onClick={() => setSplittingTaskId(null)}
+                                    >
+                                      取消
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Expanded Subtasks + Unlimited Nested Tree */}
+                              {isExpanded && (
+                                <div className="pc-sub-panel">
+                                  {tree.length > 0 &&
+                                    renderWbsTreeNodes(task.id, tree, 1)}
+                                  <div className="pc-add-sub-row">
+                                    <input
+                                      type="text"
+                                      className="pc-inp sm"
+                                      value={newSubInputs[task.id] || ''}
+                                      placeholder="輸入具體子任務（按 Enter 新增）..."
+                                      onChange={(e) =>
+                                        setNewSubInputs((prev) => ({
+                                          ...prev,
+                                          [task.id]: e.target.value,
+                                        }))
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          void handleAddLevel1Subtask(task.id);
+                                        }
+                                      }}
+                                    />
+                                    <button
+                                      type="button"
+                                      className="pc-btn-secondary"
+                                      onClick={() => void handleAddLevel1Subtask(task.id)}
+                                    >
+                                      ＋ 新增子任務
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Add Main Task Bar */}
+                    <div className="pc-add-main-task">
+                      <input
+                        type="text"
+                        className="pc-inp"
+                        data-testid="step2-new-task-input"
+                        value={newTaskTitle}
+                        placeholder="新增一項主要任務，例如：招募 5 位測試玩家..."
+                        onChange={(e) => setNewTaskTitle(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleAddMainTask();
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="pc-btn-secondary"
+                        data-testid="step2-add-task-btn"
+                        disabled={!newTaskTitle.trim()}
+                        onClick={() => void handleAddMainTask()}
+                      >
+                        ＋ 新增主要任務
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* ==============================================================
+              STEP 03: 時程與分工（共用任務清單 55% ／ 甘特圖 45%）
+             ============================================================== */}
+          {step === 3 && (
+            <section aria-label="步驟三：時程與分工" data-testid="step3-assign-workspace">
+              <div className="pc-head-row">
+                <div>
+                  <h1 className="pc-title">誰先開始，什麼時候交給下一位？</h1>
+                  <p className="pc-intro guide">
+                    左邊預設為任務清單（55%），右邊為互動甘特圖（45%）。可自由拖曳中線調整比例、展開子任務，或直接拉動甘特圖色條尾端修改日期。
                   </p>
                 </div>
               </div>
 
-              {showAddMemberForm && (
-                <form
-                  onSubmit={handleAddMember}
-                  className="madd-v2"
-                  data-testid="plan-add-member-form"
-                >
+              {/* Controls Toolbar */}
+              <div className="pc-assign-bar">
+                <div className="pc-assign-group">
+                  <label className="pc-mini" htmlFor="pc-step3-dl">
+                    專案期限
+                  </label>
                   <input
-                    className="fi sm"
-                    data-testid="plan-member-name"
-                    value={newMemberName}
-                    onChange={(e) => setNewMemberName(e.target.value)}
-                    placeholder="成員名稱"
-                    autoComplete="off"
-                    autoFocus
+                    id="pc-step3-dl"
+                    type="date"
+                    className="pc-inp sm"
+                    disabled={noDeadline}
+                    value={noDeadline ? '' : deadline}
+                    onChange={(e) => {
+                      setDeadline(e.target.value);
+                      setNoDeadline(false);
+                    }}
                   />
-                  <input
-                    className="fi sm"
-                    data-testid="plan-member-specialty"
-                    value={newMemberSpecialty}
-                    onChange={(e) => setNewMemberSpecialty(e.target.value)}
-                    placeholder="專業（選填）"
-                    autoComplete="off"
-                  />
+                  <label className="pc-check">
+                    <input
+                      type="checkbox"
+                      checked={noDeadline}
+                      onChange={(e) => setNoDeadline(e.target.checked)}
+                    />
+                    無固定期限
+                  </label>
                   <button
-                    className="btn dark"
-                    type="submit"
-                    data-testid="plan-member-add-btn"
-                    disabled={saving || !newMemberName.trim()}
-                    style={{ minHeight: 38, padding: '4px 16px', fontSize: 14 }}
+                    type="button"
+                    className="pc-btn-outline"
+                    onClick={() => void handleAutoDistributeDates()}
                   >
-                    加入成員
+                    依期限自動試排
+                  </button>
+                </div>
+
+                <div className="pc-assign-group">
+                  <button
+                    type="button"
+                    className="pc-btn-outline"
+                    onClick={() => void handleAssignUnassignedToMe()}
+                  >
+                    未分工的先給我
                   </button>
                   <button
                     type="button"
-                    className="link"
-                    style={{ color: 'var(--ink3)' }}
-                    onClick={() => setShowAddMemberForm(false)}
+                    className="pc-btn-secondary"
+                    onClick={() => setShowAddMemberForm((s) => !s)}
                   >
-                    取消
+                    {showAddMemberForm ? '收起新增成員' : '＋ 新增團隊成員'}
+                  </button>
+                </div>
+              </div>
+
+              {showAddMemberForm && (
+                <form className="pc-add-member-form" onSubmit={(e) => void handleAddMemberSubmit(e)}>
+                  <input
+                    type="text"
+                    className="pc-inp sm"
+                    value={newMemberName}
+                    placeholder="夥伴姓名／暱稱"
+                    required
+                    onChange={(e) => setNewMemberName(e.target.value)}
+                  />
+                  <select
+                    className="pc-inp sm"
+                    aria-label="協作定位"
+                    value={newMemberRoleType}
+                    onChange={(e) =>
+                      setNewMemberRoleType(e.target.value as MemberRoleType)
+                    }
+                  >
+                    <option value="doer">負責做事</option>
+                    <option value="partner">配合窗口</option>
+                    <option value="approver">驗收確認</option>
+                  </select>
+                  <input
+                    type="text"
+                    className="pc-inp sm"
+                    value={newMemberSpecialty}
+                    placeholder="專業／角色（選填）"
+                    onChange={(e) => setNewMemberSpecialty(e.target.value)}
+                  />
+                  <button type="submit" className="pc-btn-primary">
+                    加入團隊
                   </button>
                 </form>
               )}
-            </div>
 
-            <div className="split">
-              <nav className="nav" aria-label="階段排程">
-                {phases.map((ph) => {
-                  const phMs = milestones.filter((m) => m.ph === ph.id);
-                  const phTs = phMs.flatMap((m) =>
-                    tasks.filter((t) => t.milestone_id === m.id)
-                  );
-                  const total = 1 + phMs.length + phTs.length;
-                  const done =
-                    (ph.s && ph.e ? 1 : 0) +
-                    phMs.filter((m) => m.date).length +
-                    phTs.filter((t) => t.start_date && t.due_date).length;
-                  return (
-                    <button
-                      key={ph.id}
-                      type="button"
-                      className={`nv ${ph.id === selPh5 ? 'on' : ''}`}
-                      onClick={() => setSelPh5(ph.id)}
-                    >
-                      <span className="t">{ph.name || '未命名階段'}</span>
-                      <span className="c">
-                        已排 {done}/{total}
-                      </span>
-                    </button>
-                  );
-                })}
-
-                {directMilestones.length > 0 && (
-                  <button
-                    type="button"
-                    className={`nv ${selPh5 === DIRECT_PH_ID ? 'on' : ''}`}
-                    onClick={() => setSelPh5(DIRECT_PH_ID)}
-                  >
-                    <span className="t">專案里程碑</span>
-                    <span className="c">{directMilestones.length} 個</span>
-                  </button>
-                )}
-
-                {ungroupedTasks.length > 0 && (
-                  <button
-                    type="button"
-                    className={`nv ${selPh5 === UNGROUPED_MS_ID ? 'on' : ''}`}
-                    onClick={() => setSelPh5(UNGROUPED_MS_ID)}
-                  >
-                    <span className="t">一般／未歸類任務</span>
-                    <span className="c">{ungroupedTasks.length} 項</span>
-                  </button>
-                )}
-              </nav>
-
-              {(() => {
-                if (selPh5 === UNGROUPED_MS_ID) {
-                  return (
-                    <div className="sheet">
-                      <h2 className="ctxh">一般任務排程與分工</h2>
-                      {ungroupedTasks.length === 0 ? (
-                        <p className="hint">尚無任務，請先回「主要任務」新增。</p>
-                      ) : (
-                        renderStep5TaskList(ungroupedTasks)
-                      )}
-                    </div>
-                  );
+              <SharedWbsGanttSheet
+                mode="assign"
+                defaultSplit={0.55}
+                phases={phases}
+                milestones={milestones}
+                tasks={tasks}
+                subtasks={subtasks}
+                wbsNodes={wbsNodes}
+                assignees={assignees}
+                taskAssignees={taskAssignees}
+                dependencies={dependencies}
+                projectDeadline={effectiveDeadline}
+                projectDeadlineLabel={deadlineLabel}
+                canEditSchedule
+                onPatchTaskField={handlePatchTask}
+                onPatchMilestoneDate={(msId, dateVal) =>
+                  handleUpdateMilestone(msId, 'date', dateVal)
                 }
+                onSetTaskAssignees={handleSetTaskAssignees}
+                onTogglePredecessor={handleTogglePredecessor}
+                onRemovePredecessor={handleRemovePredecessor}
+                onToggleSubtask={handleToggleSubtaskRecord}
+                onToggleWbsNode={handleToggleWbsNode}
+                onEditPhaseStructure={(phId) => {
+                  setSelPhaseId(phId);
+                  void goToStep(2);
+                }}
+              />
+            </section>
+          )}
 
-                if (selPh5 === DIRECT_PH_ID || phases.length === 0) {
-                  return (
-                    <div className="sheet">
-                      <div className="ctx">未分階段</div>
-                      <h2 className="ctxh">專案里程碑與任務排程</h2>
-                      {directMilestones.length === 0 ? (
-                        <p className="hint">尚無里程碑，請先回第 3 步新增。</p>
-                      ) : (
-                        directMilestones.map((m) => {
-                          const mTasks = tasks.filter(
-                            (t) => t.milestone_id === m.id
-                          );
-                          return (
-                            <div key={m.id} className="blk">
-                              <div className="mrow">
-                                <span className="nm">
-                                  <i className="dia" aria-hidden="true" />
-                                  {m.name || '未命名里程碑'}
-                                </span>
-                                <label className="prow">
-                                  目標日期
-                                  <input
-                                    className="fi sm"
-                                    type="date"
-                                    data-testid={`plan-milestone-date-${m.id}`}
-                                    value={m.date}
-                                    onChange={(e) =>
-                                      updateMilestone(m.id, 'date', e.target.value)
-                                    }
-                                    style={{ width: 150 }}
-                                  />
-                                </label>
-                              </div>
-                              {mTasks.length === 0 ? (
-                                <p className="hint" style={{ marginLeft: 26 }}>
-                                  這個里程碑還沒有主要任務。
-                                </p>
-                              ) : (
-                                renderStep5TaskList(mTasks)
-                              )}
-                            </div>
-                          );
-                        })
-                      )}
-                    </div>
-                  );
-                }
-
-                const ph = phases.find((x) => x.id === selPh5) || phases[0];
-                const idx = phases.indexOf(ph);
-                const phMiles = milestones.filter((m) => m.ph === ph.id);
-                const phBad = Boolean(ph.s && ph.e && ph.s > ph.e);
-
-                return (
-                  <div className="sheet">
-                    <div className="ctx">階段 {idx + 1}</div>
-                    <h2 className="ctxh">{ph.name || '未命名階段'}</h2>
-                    <div className="prow" style={{ marginTop: 10 }}>
-                      預估期間
-                      <input
-                        className="fi sm"
-                        type="date"
-                        value={ph.s}
-                        onChange={(e) => updatePhase(ph.id, 's', e.target.value)}
-                      />
-                      –
-                      <input
-                        className="fi sm"
-                        type="date"
-                        value={ph.e}
-                        onChange={(e) => updatePhase(ph.id, 'e', e.target.value)}
-                      />
-                      {phBad && <span className="warn">結束日期早於開始日期</span>}
-                    </div>
-
-                    {phMiles.length === 0 ? (
-                      <p className="hint">這個階段還沒有里程碑。</p>
-                    ) : (
-                      phMiles.map((m) => {
-                        const mTasks = tasks.filter(
-                          (t) => t.milestone_id === m.id
-                        );
-                        return (
-                          <div key={m.id} className="blk">
-                            <div className="mrow">
-                              <span className="nm">
-                                <i className="dia" aria-hidden="true" />
-                                {m.name || '未命名里程碑'}
-                              </span>
-                              <label className="prow">
-                                目標日期
-                                <input
-                                  className="fi sm"
-                                  type="date"
-                                  data-testid={`plan-milestone-date-${m.id}`}
-                                  value={m.date}
-                                  onChange={(e) =>
-                                    updateMilestone(m.id, 'date', e.target.value)
-                                  }
-                                  style={{ width: 150 }}
-                                />
-                              </label>
-                            </div>
-
-                            {mTasks.length === 0 ? (
-                              <p className="hint" style={{ marginLeft: 26 }}>
-                                這個里程碑還沒有主要任務。
-                              </p>
-                            ) : (
-                              renderStep5TaskList(mTasks)
-                            )}
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                );
-              })()}
-            </div>
-          </div>
-        )}
-
-        {/* STEP 6: 規劃預覽 */}
-        {step === 6 && (
-          <div>
-            <div className="qhead">
-              <div>
-                <h1 className="q">{STEPS[5].title}</h1>
-                <p className="qs">{STEPS[5].hint}</p>
-              </div>
-            </div>
-
-            <div className="sheet">
-              <div className="sum">
-                <span>
-                  <b>{phases.length}</b>個階段
-                </span>
-                <span>
-                  <b>{validMilestones.length}</b>個有效里程碑
-                </span>
-                <span>
-                  <b>{tasks.length}</b>項主要任務
-                </span>
-                <span>
-                  <b>{assignees.length}</b>位成員
-                </span>
-              </div>
-              <div className="att">
-                {effectiveDeadline ? (
-                  <span className="okline">
-                    專案 {deadlineLabel || 'Deadline'}：{effectiveDeadline}
+          {/* ==============================================================
+              STEP 04: 規劃預覽（共用任務清單 35% ／ 甘特圖 65% + 新手健檢診斷）
+             ============================================================== */}
+          {step === 4 && (
+            <section aria-label="步驟四：規劃預覽" data-testid="step4-preview-workspace">
+              <div className="pc-head-row">
+                <div>
+                  <h1 className="pc-title">整個計畫真的執行得完嗎？</h1>
+                  <p className="pc-intro guide">
+                    這裡把焦點留給整體時間軸（清單 35% ／ 甘特圖 65%）。點選下方任一健檢提醒，甘特圖會直接捲動並標亮該任務讓你即時修正。
+                  </p>
+                </div>
+                <div className="pc-wbs-stats">
+                  <span>
+                    <b>{phases.length}</b> 階段
                   </span>
-                ) : (
-                  <span style={{ color: 'var(--ink3)' }}>專案期限：無固定期限</span>
-                )}
-                {validMilestones.length === 0 && (
-                  <button type="button" onClick={() => setStep(3)}>
-                    尚未建立里程碑（請回第 3 步補齊）›
-                  </button>
-                )}
-                {tasks.length === 0 && (
-                  <button type="button" onClick={() => setStep(4)}>
-                    尚未建立主要任務（請回第 4 步補齊）›
-                  </button>
-                )}
-                {tasks.filter((t) => !(t.start_date && t.due_date)).length > 0 && (
-                  <button type="button" onClick={() => setStep(5)}>
-                    {tasks.filter((t) => !(t.start_date && t.due_date)).length}{' '}
-                    項任務未設完整起訖日 ›
-                  </button>
-                )}
-                {tasks.filter((t) => getTaskAssigneeIds(t, taskAssignees).length === 0).length > 0 && (
-                  <button type="button" onClick={() => setStep(5)}>
-                    {tasks.filter((t) => getTaskAssigneeIds(t, taskAssignees).length === 0).length}{' '}
-                    項任務未分配負責人 ›
-                  </button>
-                )}
+                  <span>
+                    <b>{validMilestones.length}</b> 里程碑
+                  </span>
+                  <span>
+                    <b>{tasks.length}</b> 任務
+                  </span>
+                  <span>
+                    <b>{assignees.length}</b> 成員
+                  </span>
+                </div>
               </div>
-            </div>
 
-            <div className="sheet sec">
-              <div className="sech">
-                <h3>規劃結構</h3>
-                <span>
-                  <button
-                    className="link"
-                    type="button"
-                    onClick={() => setStep(2)}
-                  >
-                    修改階段
-                  </button>
-                  　
-                  <button
-                    className="link"
-                    type="button"
-                    onClick={() => setStep(3)}
-                  >
-                    修改里程碑
-                  </button>
-                  　
-                  <button
-                    className="link"
-                    type="button"
-                    onClick={() => setStep(4)}
-                  >
-                    修改任務
-                  </button>
-                </span>
-              </div>
-              <div className="tree">
-                {phases.map((ph) => {
-                  const open = !treeClosed[ph.id];
-                  const phMiles = milestones.filter((m) => m.ph === ph.id);
-                  return (
-                    <div key={ph.id}>
+              {/* Planning Health Diagnostics Card */}
+              <div
+                className={`pc-diag-card${
+                  diagnosticReport.issues.length === 0 ? ' clean' : ''
+                }`}
+                data-testid="step4-diagnostics-panel"
+              >
+                <div className="pc-row-between">
+                  <div>
+                    <strong className="pc-cap">
+                      {diagnosticReport.issues.length === 0
+                        ? '✓ 計畫檢查通過：分工、里程碑與時程皆在掌控內'
+                        : `發現 ${diagnosticReport.issues.length} 個可能需要調整的地方（點項目直接定位）`}
+                    </strong>
+                    <p className="pc-mini">
+                      {effectiveDeadline
+                        ? `目標交付日 ${formatMD(effectiveDeadline)}`
+                        : '專案期限待定'}
+                      {diagnosticReport.projectedEndDate
+                        ? ` · 依目前排程預計 ${formatMD(
+                            diagnosticReport.projectedEndDate
+                          )} 完成`
+                        : ''}
+                    </p>
+                  </div>
+                  <div className="pc-row">
+                    {diagnosticReport.unassignedCount > 0 && (
                       <button
                         type="button"
-                        className="tp"
-                        aria-expanded={open}
-                        onClick={() =>
-                          setTreeClosed((prev) => ({
-                            ...prev,
-                            [ph.id]: !prev[ph.id],
-                          }))
-                        }
+                        className="pc-btn-secondary"
+                        onClick={() => void handleAssignUnassignedToMe()}
                       >
-                        <IconChev />
-                        {ph.name || '未命名階段'}
-                        <span className="r">
-                          {ph.s && ph.e
-                            ? `${formatMD(ph.s)}–${formatMD(ph.e)}`
-                            : '未排程'}
-                        </span>
+                        未分工的先給我
                       </button>
-                      {open &&
-                        phMiles.map((m) => (
-                          <div key={m.id}>
-                            <div className="tm">
-                              <i className="dia" aria-hidden="true" />
-                              {m.name || '未命名里程碑'}
-                              <span className="r">
-                                {m.date ? formatMD(m.date) : '未排程'}
-                              </span>
-                            </div>
-                            {tasks
-                              .filter((t) => t.milestone_id === m.id)
-                              .map((t) => {
-                                const preds = (dependencies[t.id] ?? [])
-                                  .map((pid) => taskTitleMap.get(pid))
-                                  .filter(Boolean);
-                                return (
-                                  <div key={t.id} className="tt">
-                                    <i
-                                      className="dot"
-                                      aria-hidden="true"
-                                      style={{ margin: '0 4px' }}
-                                    />
-                                    <span>
-                                      {t.title}
-                                      {preds.length > 0 && (
-                                        <span className="tt-dep">
-                                          （前置：{preds.join('、')}）
-                                        </span>
-                                      )}
-                                    </span>
-                                    <span className="r">
-                                      {formatTaskAssignees(t, taskAssignees, assigneeMap)}
-                                      ・
-                                      {t.start_date && t.due_date
-                                        ? `${formatMD(t.start_date)}–${formatMD(t.due_date)}`
-                                        : t.due_date
-                                          ? formatMD(t.due_date)
-                                          : '未排程'}
-                                    </span>
-                                  </div>
-                                );
-                              })}
-                          </div>
-                        ))}
-                    </div>
-                  );
-                })}
-
-                {directMilestones.map((m) => (
-                  <div key={m.id}>
-                    <div className="tm" style={{ paddingLeft: phases.length > 0 ? 26 : 0 }}>
-                      <i className="dia" aria-hidden="true" />
-                      {m.name || '未命名里程碑'}
-                      <span className="r">
-                        {m.date ? formatMD(m.date) : '未排程'}
-                      </span>
-                    </div>
-                    {tasks
-                      .filter((t) => t.milestone_id === m.id)
-                      .map((t) => {
-                        const preds = (dependencies[t.id] ?? [])
-                          .map((pid) => taskTitleMap.get(pid))
-                          .filter(Boolean);
-                        return (
-                          <div
-                            key={t.id}
-                            className="tt"
-                            style={{ paddingLeft: phases.length > 0 ? 52 : 26 }}
-                          >
-                            <i
-                              className="dot"
-                              aria-hidden="true"
-                              style={{ margin: '0 4px' }}
-                            />
-                            <span>
-                              {t.title}
-                              {preds.length > 0 && (
-                                <span className="tt-dep">
-                                  （前置：{preds.join('、')}）
-                                </span>
-                              )}
-                            </span>
-                            <span className="r">
-                              {formatTaskAssignees(t, taskAssignees, assigneeMap)}
-                              ・
-                              {t.start_date && t.due_date
-                                ? `${formatMD(t.start_date)}–${formatMD(t.due_date)}`
-                                : t.due_date
-                                  ? formatMD(t.due_date)
-                                  : '未排程'}
-                            </span>
-                          </div>
-                        );
-                      })}
+                    )}
+                    <button
+                      type="button"
+                      className="pc-link"
+                      onClick={() => void goToStep(2)}
+                    >
+                      回去修改工作拆解 ↗
+                    </button>
                   </div>
-                ))}
+                </div>
 
-                {ungroupedTasks.length > 0 && (
-                  <div>
-                    <div className="tm">一般／未歸類任務</div>
-                    {ungroupedTasks.map((t) => (
-                      <div key={t.id} className="tt">
-                        <i
-                          className="dot"
-                          aria-hidden="true"
-                          style={{ margin: '0 4px' }}
-                        />
-                        {t.title}
-                        <span className="r">
-                          {formatTaskAssignees(t, taskAssignees, assigneeMap)}
-                          ・
-                          {t.start_date && t.due_date
-                            ? `${formatMD(t.start_date)}–${formatMD(t.due_date)}`
-                            : t.due_date
-                              ? formatMD(t.due_date)
-                              : '未排程'}
+                {diagnosticReport.issues.length > 0 && (
+                  <div className="pc-diag-list">
+                    {diagnosticReport.issues.map((issue) => (
+                      <button
+                        key={issue.id}
+                        type="button"
+                        className={`pc-diag-item sev-${issue.severity}${
+                          highlightedTaskId &&
+                          issue.affectedTaskIds.includes(highlightedTaskId)
+                            ? ' active'
+                            : ''
+                        }`}
+                        data-testid={`diag-issue-${issue.id}`}
+                        onClick={() => {
+                          if (issue.targetTaskId) {
+                            setHighlightedTaskId(issue.targetTaskId);
+                            setFlaggedTaskIds(new Set(issue.affectedTaskIds));
+                          } else if (issue.id === 'missing-milestones') {
+                            void goToStep(2);
+                          }
+                        }}
+                      >
+                        <span className="pc-diag-dot" aria-hidden="true">
+                          {issue.severity === 'error'
+                            ? '!'
+                            : issue.severity === 'warn'
+                              ? '▲'
+                              : 'i'}
                         </span>
-                      </div>
+                        <span className="pc-diag-txt">
+                          <strong>{issue.title}</strong>
+                          <small>{issue.detail}</small>
+                        </span>
+                        {issue.targetTaskId && (
+                          <span className="pc-diag-jump">定位任務 →</span>
+                        )}
+                      </button>
                     ))}
                   </div>
                 )}
               </div>
-            </div>
 
-            <div className="sheet sec">
-              <div className="sech">
-                <h3>時程預覽（甘特圖）</h3>
-                <button className="link" type="button" onClick={() => setStep(5)}>
-                  修改時程與分工
-                </button>
-              </div>
-              <GanttChart
+              <SharedWbsGanttSheet
+                mode="preview"
+                defaultSplit={0.35}
                 phases={phases}
                 milestones={milestones}
                 tasks={tasks}
+                subtasks={subtasks}
+                wbsNodes={wbsNodes}
                 assignees={assignees}
-                dependencies={dependencies}
                 taskAssignees={taskAssignees}
+                dependencies={dependencies}
                 projectDeadline={effectiveDeadline}
-                projectDeadlineLabel={deadlineLabel || 'Deadline'}
-                compact
+                projectDeadlineLabel={deadlineLabel}
+                canEditSchedule
+                highlightedTaskId={highlightedTaskId}
+                flaggedTaskIds={flaggedTaskIds}
+                onPatchTaskField={handlePatchTask}
+                onPatchMilestoneDate={(msId, dateVal) =>
+                  handleUpdateMilestone(msId, 'date', dateVal)
+                }
+                onSetTaskAssignees={handleSetTaskAssignees}
+                onToggleSubtask={handleToggleSubtaskRecord}
+                onToggleWbsNode={handleToggleWbsNode}
+                onEditPhaseStructure={(phId) => {
+                  setSelPhaseId(phId);
+                  void goToStep(2);
+                }}
               />
-            </div>
-          </div>
-        )}
-      </main>
+            </section>
+          )}
+        </div>
 
-      {/* Sticky bottom navigation bar */}
-      {!(step === 1 && step1Mode !== 'manual') ? (
-        <footer className="foot">
-          <div className="footin">
+        {/* Sticky Bottom Footer Actions */}
+        <footer className="pc-bottom">
+          <div className="pc-bottom-l">
+            <button
+              type="button"
+              className="pc-link"
+              data-testid="plan-save-draft-btn"
+              disabled={saving}
+              onClick={() => void saveProjectMeta({ labelPrefix: '草稿已儲存' })}
+            >
+              儲存草稿
+            </button>
+            <span className="pc-mini">
+              {step === 1
+                ? '可隨時切回範例或匯入筆記'
+                : step === 2
+                  ? `${phases.length} 階段 · ${tasks.length} 任務（建立後仍可隨時回來編修）`
+                  : step === 3
+                    ? '調整日期不會自動通知團隊，確認後才會同步'
+                    : '點擊健檢項目即可直接在甘特圖調整'}
+            </span>
+          </div>
+
+          <div className="pc-bottom-r">
             {step > 1 && (
               <button
-                className="btn"
                 type="button"
-                disabled={saving}
-                style={{ whiteSpace: 'nowrap' }}
+                className="pc-btn-outline"
+                disabled={saving || generatingWbs}
                 onClick={() => void goToStep(step - 1)}
               >
-                上一步
+                ← 上一步
               </button>
             )}
-            <button
-              className="btn"
-              type="button"
-              data-testid="plan-save-draft-btn"
-              disabled={!name.trim() || saving}
-              style={{ whiteSpace: 'nowrap' }}
-              onClick={() => void handleSaveDraft()}
-            >
-              存草稿
-            </button>
-            <span className="sp" />
-            <span className="skip">
-              {step === 1 && !name.trim()
-                ? '填寫專案名稱後即可繼續'
-                : step === 2 && !stepFilled(2)
-                  ? '第 2 步可略過'
-                  : step === 3 && !stepFilled(3)
-                    ? '第 3 步為完成規劃必填（可先存草稿）'
-                    : step === 4 && !stepFilled(4)
-                      ? '第 4 步為完成規劃必填（可先存草稿）'
-                      : ''}
-            </span>
-            {step < 6 ? (
+
+            {step === 1 && (
               <button
-                className="btn dark"
                 type="button"
+                className="pc-btn-primary"
                 data-testid="plan-next-btn"
-                disabled={(step === 1 && !name.trim()) || saving}
-                style={{ whiteSpace: 'nowrap' }}
-                onClick={() => void goToStep(step + 1)}
+                disabled={saving || generatingWbs}
+                onClick={() => void handleStep1Next()}
               >
-                下一步 →
+                {generatingWbs
+                  ? '正在拆解階段與任務...'
+                  : '下一步：工作拆解 →'}
               </button>
-            ) : (
+            )}
+
+            {step === 2 && (
               <button
-                className="btn dark"
                 type="button"
+                className="pc-btn-primary"
+                data-testid="plan-next-btn"
+                disabled={saving}
+                onClick={() => void goToStep(3)}
+              >
+                下一步：時程與分工 →
+              </button>
+            )}
+
+            {step === 3 && (
+              <button
+                type="button"
+                className="pc-btn-primary"
+                data-testid="plan-next-btn"
+                disabled={saving}
+                onClick={() => void goToStep(4)}
+              >
+                下一步：規劃預覽 →
+              </button>
+            )}
+
+            {step === 4 && (
+              <button
+                type="button"
+                className="pc-btn-primary"
                 data-testid="plan-finish-btn"
                 disabled={saving}
-                style={{ whiteSpace: 'nowrap' }}
                 onClick={() => void handleFinishPlan()}
               >
-                {planned ? '儲存並返回主頁' : '完成規劃，進主頁'}
+                {planned ? '儲存並返回執行主頁 ✓' : '完成規劃，開始執行 ✓'}
               </button>
             )}
           </div>
         </footer>
-      ) : (
-        <footer className="foot foot-compact">
-          <div className="footin">
-            <span className="skip" style={{ marginLeft: 0 }}>
-              拆完草案即可直接開始交辦，或切回「自己填完整規劃」慢慢設定
-            </span>
-            <span className="sp" />
-            <button
-              type="button"
-              className="link"
-              style={{ whiteSpace: 'nowrap', fontSize: 13 }}
-              onClick={() => {
-                setStep1Mode('manual');
-                setReverseOpen(false);
-              }}
-            >
-              改用完整 6 步規劃 →
-            </button>
-          </div>
-        </footer>
-      )}
+      </div>
 
       {pendingCascade && (
         <CascadeRescheduleModal
           impact={pendingCascade.impact}
           saving={saving}
           onConfirm={(selected) => void handleConfirmCascade(selected)}
-          onOnlyTrigger={() => void handleCascadeOnlyTrigger()}
+          onOnlyTrigger={async () => {
+            await patchTaskRaw(
+              pendingCascade.task,
+              pendingCascade.field,
+              pendingCascade.value
+            );
+            setPendingCascade(null);
+            markSaved();
+          }}
           onCancel={() => setPendingCascade(null)}
         />
       )}
