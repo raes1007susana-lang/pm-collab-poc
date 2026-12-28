@@ -123,6 +123,9 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
   const [deadlineLabel, setDeadlineLabel] = useState('Deadline');
 
   // Reverse WBS & Markdown Importer state (Step 1)
+  const [step1Mode, setStep1Mode] = useState<'reverse' | 'markdown' | 'manual'>(
+    projectId ? 'manual' : 'reverse'
+  );
   const [reverseOpen, setReverseOpen] = useState<boolean>(!projectId);
   const [projectType, setProjectType] = useState<ProjectTemplateType>('pilot');
   const [reverseStakeholders, setReverseStakeholders] = useState<ReverseStakeholderInput[]>([]);
@@ -476,7 +479,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           deadline: noDeadline ? null : deadline.trim() || null,
           projectType,
           stakeholders: reverseStakeholders,
-          markdownContent: markdownInput,
+          markdownContent: step1Mode === 'markdown' ? markdownInput : '',
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
@@ -497,14 +500,15 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     }
   }
 
-  async function handleApplyWbsDraft() {
+  async function handleApplyWbsDraft(options?: { goHome?: boolean }) {
     if (!generatedWbsResult) return;
+    const goHome = Boolean(options?.goHome);
     const draft = generatedWbsResult.draft;
     setApplyingWbs(true);
     setErrorMsg('');
 
     try {
-      const resolvedName = (name.trim() || draft.projectName || '新專案').slice(0, 120);
+      const resolvedName = (draft.projectName.trim() || name.trim() || '新專案').slice(0, 120);
       const resolvedPurpose = purpose.trim() || draft.purpose;
       const resolvedDeliverable = deliverable.trim() || draft.deliverable;
       const resolvedScopeIn = scopeIn.trim() || draft.scopeIn;
@@ -618,7 +622,6 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           if (matchedMemberIds.length > 0) {
             nextTaskAssignees[tData.task.id] = matchedMemberIds;
           }
-          // Create remaining subtasks (index >= 1)
           for (const subTitle of tk.subtasks.slice(1)) {
             await fetch(`/api/projects/${pid}/tasks/${tData.task.id}/subtasks`, {
               method: 'POST',
@@ -659,18 +662,22 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
         deliverable: resolvedDeliverable,
         scopeIn: resolvedScopeIn,
         scopeOut: resolvedScopeOut,
+        planned: goHome ? true : undefined,
         phases: newPhases,
         milestones: newMilestones,
         dependencies: nextDeps,
         taskAssignees: nextTaskAssignees,
         memberRoles: nextMemberRoles,
         projectType: draft.projectType,
-        labelPrefix: '已套用草案',
+        labelPrefix: goHome ? '已完成快速開案' : '已套用草案',
       });
 
       setGeneratedWbsResult(null);
       setReverseOpen(false);
-      // Jump straight to Step 5 (時程與分工) so the PM sees the generated tasks, dates, and dependencies!
+      if (goHome) {
+        router.push(`/project/${pid}`);
+        return;
+      }
       if (!projectId) {
         router.replace(`/project/${pid}/plan?step=5`);
       }
@@ -1513,222 +1520,319 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           </div>
         )}
 
-        {/* STEP 1: 專案定義 + 反向拆解／Markdown 自動生成草案 */}
+        {/* STEP 1: 新手 3 步快速開案 / Markdown 匯入 / 完整手動規劃分流 */}
         {step === 1 && (
           <div>
             <div className="qhead">
               <div>
-                <h1 className="q">{STEPS[0].title}</h1>
-                <p className="qs">{STEPS[0].hint}</p>
+                <h1 className="q">先說明最後要交什麼，再拆出第一件事</h1>
+                <p className="qs">
+                  第一次帶專案不用先填完複雜表格；選一種最適合你現在狀態的開始方式即可。
+                </p>
               </div>
+            </div>
+
+            <div className="step1-mode-tabs" role="tablist" aria-label="建立專案方式">
               <button
                 type="button"
-                className="btn qhead-toggle-btn"
-                data-testid="toggle-reverse-wbs-btn"
-                onClick={() => setReverseOpen((prev) => !prev)}
-                style={{ minHeight: 38, fontSize: 13.5, padding: '4px 16px', whiteSpace: 'nowrap', flexShrink: 0 }}
+                role="tab"
+                aria-selected={step1Mode === 'reverse'}
+                data-testid="step1-tab-reverse"
+                className={`step1-mode-tab ${step1Mode === 'reverse' ? 'on' : ''}`}
+                onClick={() => {
+                  setStep1Mode('reverse');
+                  setReverseOpen(true);
+                }}
               >
-                {reverseOpen ? '收合助手' : '反向拆解 / Markdown 匯入'}
+                從成果倒推（新手推薦）
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={step1Mode === 'markdown'}
+                data-testid="step1-tab-markdown"
+                className={`step1-mode-tab ${step1Mode === 'markdown' ? 'on' : ''}`}
+                onClick={() => {
+                  setStep1Mode('markdown');
+                  setReverseOpen(true);
+                }}
+              >
+                貼上會議紀錄 Markdown
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={step1Mode === 'manual'}
+                data-testid="step1-tab-manual"
+                className={`step1-mode-tab ${step1Mode === 'manual' ? 'on' : ''}`}
+                onClick={() => {
+                  setStep1Mode('manual');
+                  setReverseOpen(false);
+                }}
+              >
+                自己填完整規劃（6 步）
               </button>
             </div>
 
-            {reverseOpen && (
+            {(step1Mode === 'reverse' || step1Mode === 'markdown') && (
               <div className="sheet rev-wbs-card" data-testid="reverse-wbs-panel">
-                <div className="rev-wbs-head">
-                  <div>
-                    <span className="rev-wbs-kicker">入門 PM 反向拆解助手</span>
-                    <h2>不知道怎麼拆任務？從「最後要交什麼」倒推</h2>
-                    <p>
-                      填幾個白話問題，或直接貼入／上傳專案 Markdown 筆記，系統會幫你產生可修改的階段、里程碑與任務草案。
-                    </p>
-                  </div>
-                </div>
+                {step1Mode === 'reverse' ? (
+                  <>
+                    <div className="rev-wbs-grid">
+                      <div>
+                        <label className="lbl" htmlFor="rev-del" style={{ marginTop: 0 }}>
+                          1. 最後要交出什麼成果？
+                        </label>
+                        <input
+                          id="rev-del"
+                          className="fi sm"
+                          data-testid="rev-deliverable-input"
+                          value={deliverable}
+                          onChange={(e) => setDeliverable(e.target.value)}
+                          placeholder="例如：找 5 位玩家完成桌遊試玩，交出回饋摘要"
+                        />
+                      </div>
+                      <div>
+                        <label className="lbl" htmlFor="rev-dl" style={{ marginTop: 0 }}>
+                          2. 哪天要用？（選填）
+                        </label>
+                        <input
+                          id="rev-dl"
+                          type="date"
+                          className="fi sm"
+                          data-testid="rev-deadline-input"
+                          value={noDeadline ? '' : deadline}
+                          disabled={noDeadline}
+                          onChange={(e) => setDeadline(e.target.value)}
+                        />
+                      </div>
+                    </div>
 
-                <div className="rev-wbs-grid">
-                  <div>
-                    <label className="lbl" htmlFor="rev-del" style={{ marginTop: 0 }}>
-                      1. 最後要交出什麼成果？
-                    </label>
-                    <input
-                      id="rev-del"
-                      className="fi sm"
-                      data-testid="rev-deliverable-input"
-                      value={deliverable}
-                      onChange={(e) => setDeliverable(e.target.value)}
-                      placeholder="例如：完成診所 60 人收案試跑與標準操作流程"
-                    />
-                  </div>
-                  <div>
-                    <label className="lbl" htmlFor="rev-dl" style={{ marginTop: 0 }}>
-                      2. 預計什麼時候要交？
-                    </label>
-                    <input
-                      id="rev-dl"
-                      type="date"
-                      className="fi sm"
-                      data-testid="rev-deadline-input"
-                      value={noDeadline ? '' : deadline}
-                      disabled={noDeadline}
-                      onChange={(e) => setDeadline(e.target.value)}
-                    />
-                  </div>
-                </div>
+                    <label className="lbl">3. 這是什麼類型的小專案？</label>
+                    <div className="rev-type-pills" role="group" aria-label="專案類型">
+                      {(
+                        [
+                          ['pilot', '流程導入 / 試跑 Pilot'],
+                          ['launch', '產品 / 網頁上線'],
+                          ['event', '試玩 / 活動 / 訓練'],
+                          ['ops', '行政 SOP / 採購核銷'],
+                          ['custom', '一般專案'],
+                        ] as Array<[ProjectTemplateType, string]>
+                      ).map(([val, label]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          className={`rev-type-btn ${projectType === val ? 'on' : ''}`}
+                          onClick={() => setProjectType(val)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
 
-                <label className="lbl">3. 這是什麼類型的小專案？</label>
-                <div className="rev-type-pills" role="group" aria-label="專案類型">
-                  {(
-                    [
-                      ['pilot', '流程導入 / 試跑 Pilot'],
-                      ['launch', '產品 / 網頁上線'],
-                      ['event', '跨部門活動 / 訓練'],
-                      ['ops', '行政 SOP / 採購核銷'],
-                      ['custom', '一般專案'],
-                    ] as Array<[ProjectTemplateType, string]>
-                  ).map(([val, label]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      className={`rev-type-btn ${projectType === val ? 'on' : ''}`}
-                      onClick={() => setProjectType(val)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
+                    <div className="rev-wbs-actions" style={{ marginTop: 18 }}>
+                      <button
+                        type="button"
+                        className="btn dark"
+                        data-testid="generate-wbs-draft-btn"
+                        disabled={generatingWbs || applyingWbs}
+                        onClick={() => void handleGenerateWbsDraft()}
+                      >
+                        {generatingWbs ? '正在幫你拆解...' : '先幫我拆成幾件事 →'}
+                      </button>
+                    </div>
 
-                <label className="lbl">
-                  4. 會牽涉到哪些人？（極簡分工：誰做事 / 誰配合 / 誰驗收）
-                </label>
-                <p className="rev-role-hint">
-                  小專案預設由 <strong>PM 自己</strong> 擔任里程碑驗收確認人；若有廠商、主管或跨部門窗口，可先加進來一起算入排程。
-                </p>
-                <div className="rev-stakeholder-form">
-                  <input
-                    className="fi sm"
-                    data-testid="rev-stakeholder-name"
-                    value={revStName}
-                    onChange={(e) => setRevStName(e.target.value)}
-                    placeholder="姓名或窗口（如 Miki）"
-                  />
-                  <select
-                    className="fi sm"
-                    data-testid="rev-stakeholder-role"
-                    value={revStRole}
-                    onChange={(e) => setRevStRole(e.target.value as MemberRoleType)}
-                  >
-                    <option value="doer">做事的人（執行）</option>
-                    <option value="partner">配合的人（窗口／廠商）</option>
-                    <option value="approver">驗收的人（PM／主管）</option>
-                  </select>
-                  <input
-                    className="fi sm"
-                    value={revStSpec}
-                    onChange={(e) => setRevStSpec(e.target.value)}
-                    placeholder="部門／專業（選填）"
-                  />
-                  <button
-                    type="button"
-                    className="btn"
-                    data-testid="rev-stakeholder-add"
-                    style={{ minHeight: 38, padding: '4px 16px', fontSize: 13.5, whiteSpace: 'nowrap' }}
-                    onClick={handleAddReverseStakeholder}
-                  >
-                    ＋ 加入
-                  </button>
-                </div>
-
-                {reverseStakeholders.length > 0 && (
-                  <div className="rev-stakeholder-chips">
-                    {reverseStakeholders.map((st) => (
-                      <span key={st.name} className="rev-st-chip">
-                        <strong>{st.name}</strong>
-                        <em>
-                          {st.roleType === 'doer'
-                            ? '做事'
-                            : st.roleType === 'partner'
-                              ? '配合'
-                              : '驗收'}
-                        </em>
-                        {st.specialty && <span>· {st.specialty}</span>}
+                    <details className="rev-stakeholder-fold">
+                      <summary>
+                        進階選填：先加入參與夥伴（區分誰做事 / 誰配合 / 誰驗收）
+                        {reverseStakeholders.length > 0 ? `（已加 ${reverseStakeholders.length} 位）` : ''}
+                      </summary>
+                      <p className="rev-role-hint">
+                        小專案預設由 <strong>PM 自己</strong> 擔任里程碑驗收確認人；若已經確定窗口或執行者，可先加入排進草案。
+                      </p>
+                      <div className="rev-stakeholder-form">
+                        <input
+                          className="fi sm"
+                          data-testid="rev-stakeholder-name"
+                          value={revStName}
+                          onChange={(e) => setRevStName(e.target.value)}
+                          placeholder="姓名或窗口（如 Miki）"
+                        />
+                        <select
+                          className="fi sm"
+                          data-testid="rev-stakeholder-role"
+                          value={revStRole}
+                          onChange={(e) => setRevStRole(e.target.value as MemberRoleType)}
+                        >
+                          <option value="doer">做事的人（執行）</option>
+                          <option value="partner">配合的人（窗口／廠商）</option>
+                          <option value="approver">驗收的人（PM／主管）</option>
+                        </select>
+                        <input
+                          className="fi sm"
+                          value={revStSpec}
+                          onChange={(e) => setRevStSpec(e.target.value)}
+                          placeholder="部門／專業（選填）"
+                        />
                         <button
                           type="button"
-                          aria-label={`移除 ${st.name}`}
-                          onClick={() =>
-                            setReverseStakeholders((prev) =>
-                              prev.filter((x) => x.name !== st.name)
-                            )
-                          }
+                          className="btn"
+                          data-testid="rev-stakeholder-add"
+                          style={{ minHeight: 38, padding: '4px 16px', fontSize: 13.5, whiteSpace: 'nowrap' }}
+                          onClick={handleAddReverseStakeholder}
                         >
-                          ×
+                          ＋ 加入
                         </button>
-                      </span>
-                    ))}
-                  </div>
-                )}
+                      </div>
 
-                <div className="rev-md-head">
-                  <label className="lbl" htmlFor="rev-md" style={{ margin: 0 }}>
-                    5. 貼入或上傳專案內容 Markdown（選填，支援 AI / 結構解析）
-                  </label>
-                  <label className="rev-md-upload">
-                    <input
-                      type="file"
-                      accept=".md,.markdown,.txt"
-                      onChange={(e) => void handleMarkdownFileUpload(e)}
-                      style={{ display: 'none' }}
+                      {reverseStakeholders.length > 0 && (
+                        <div className="rev-stakeholder-chips">
+                          {reverseStakeholders.map((st) => (
+                            <span key={st.name} className="rev-st-chip">
+                              <strong>{st.name}</strong>
+                              <em>
+                                {st.roleType === 'doer'
+                                  ? '做事'
+                                  : st.roleType === 'partner'
+                                    ? '配合'
+                                    : '驗收'}
+                              </em>
+                              {st.specialty && <span>· {st.specialty}</span>}
+                              <button
+                                type="button"
+                                aria-label={`移除 ${st.name}`}
+                                onClick={() =>
+                                  setReverseStakeholders((prev) =>
+                                    prev.filter((x) => x.name !== st.name)
+                                  )
+                                }
+                              >
+                                ×
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </details>
+                  </>
+                ) : (
+                  <>
+                    <div className="rev-md-head" style={{ marginTop: 0 }}>
+                      <label className="lbl" htmlFor="rev-md" style={{ margin: 0 }}>
+                        貼上會議紀錄、專案筆記或上傳 .md 檔案
+                      </label>
+                      <label className="rev-md-upload">
+                        <input
+                          type="file"
+                          accept=".md,.markdown,.txt"
+                          onChange={(e) => void handleMarkdownFileUpload(e)}
+                          style={{ display: 'none' }}
+                        />
+                        上傳 .md 檔案
+                      </label>
+                    </div>
+                    <textarea
+                      id="rev-md"
+                      className="fi rev-md-textarea"
+                      data-testid="rev-markdown-input"
+                      value={markdownInput}
+                      onChange={(e) => setMarkdownInput(e.target.value)}
+                      placeholder={`可貼上會議紀錄或簡單清單，例如：\n# 桌遊試玩與回饋整理\n## 階段一：邀約人選\n### 玩家名單確認 (1/10)\n- [ ] 找齊 5 位玩家並確認場次 @Miki\n- [ ] 準備試玩記錄表 (1/12)\n## 階段二：執行與回饋\n### 完成回饋摘要 (1/17)\n- [ ] 執行試玩並彙整回饋摘要`}
                     />
-                    上傳 .md 檔案
-                  </label>
-                </div>
-                <textarea
-                  id="rev-md"
-                  className="fi rev-md-textarea"
-                  data-testid="rev-markdown-input"
-                  value={markdownInput}
-                  onChange={(e) => setMarkdownInput(e.target.value)}
-                  placeholder={`可貼上會議紀錄或簡單清單，例如：\n# 在宅計畫試跑\n## 階段一：前置準備\n### 收案SOP完成 (1/10)\n- [ ] 建立收案表單 @Miki\n- [ ] 確認廠商帳號開啟 @維克`}
-                />
-
-                <div className="rev-wbs-actions">
-                  <button
-                    type="button"
-                    className="btn dark"
-                    data-testid="generate-wbs-draft-btn"
-                    disabled={generatingWbs || applyingWbs}
-                    onClick={() => void handleGenerateWbsDraft()}
-                  >
-                    {generatingWbs ? '正在產生拆解草案...' : '自動產生可修改的 WBS 草案'}
-                  </button>
-                </div>
+                    <div className="rev-wbs-actions">
+                      <button
+                        type="button"
+                        className="btn dark"
+                        data-testid="generate-wbs-draft-btn"
+                        disabled={generatingWbs || applyingWbs}
+                        onClick={() => void handleGenerateWbsDraft()}
+                      >
+                        {generatingWbs ? '正在解析 Markdown...' : '從 Markdown 產生可修改草案 →'}
+                      </button>
+                    </div>
+                  </>
+                )}
 
                 {generatedWbsResult && (
                   <div className="rev-preview-box" data-testid="generated-wbs-preview">
                     <div className="rev-preview-head">
-                      <div>
+                      <div style={{ flex: 1, minWidth: 220 }}>
                         <span className="rev-mode-pill">
                           {generatedWbsResult.mode === 'ai'
                             ? 'AI 智慧拆解'
                             : generatedWbsResult.mode === 'markdown'
                               ? 'Markdown 結構化解析'
-                              : '反向拆解模板草案'}
+                              : '反向拆解草案（可直接編輯名稱）'}
                         </span>
-                        <h3>{generatedWbsResult.draft.projectName}</h3>
+                        <input
+                          className="fi sm"
+                          aria-label="暫擬專案名稱"
+                          value={generatedWbsResult.draft.projectName}
+                          onChange={(e) => {
+                            const nextTitle = e.target.value;
+                            setName(nextTitle);
+                            setGeneratedWbsResult((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    draft: { ...prev.draft, projectName: nextTitle },
+                                  }
+                                : null
+                            );
+                          }}
+                          style={{ marginTop: 6, fontWeight: 700, fontSize: 16 }}
+                        />
                       </div>
-                      <button
-                        type="button"
-                        className="btn dark"
-                        data-testid="apply-wbs-draft-btn"
-                        disabled={applyingWbs}
-                        onClick={() => void handleApplyWbsDraft()}
-                      >
-                        {applyingWbs ? '寫入中...' : '套用草案並進入時程微調 →'}
-                      </button>
+                      <div className="rev-apply-actions">
+                        <button
+                          type="button"
+                          className="btn dark"
+                          data-testid="apply-wbs-go-home-btn"
+                          disabled={applyingWbs}
+                          onClick={() => void handleApplyWbsDraft({ goHome: true })}
+                        >
+                          {applyingWbs ? '建立中...' : '建立並立即開始交辦 →'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn"
+                          data-testid="apply-wbs-draft-btn"
+                          disabled={applyingWbs}
+                          onClick={() => void handleApplyWbsDraft({ goHome: false })}
+                        >
+                          進階微調時程（步驟 5）
+                        </button>
+                      </div>
                     </div>
+
+                    {(generatedWbsResult.draft.missingQuestions ?? []).length > 0 && (
+                      <div className="rev-missing-box" data-testid="wbs-missing-questions">
+                        <strong>先檢查還缺的條件（補上更不易漏事）：</strong>
+                        <ul>
+                          {generatedWbsResult.draft.missingQuestions!.map((qText, i) => (
+                            <li key={i}>{qText}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {(generatedWbsResult.draft.dateWarnings ?? []).length > 0 && (
+                      <div className="rev-date-warn-box" data-testid="wbs-date-warnings">
+                        <strong>已自動校正日期邏輯：</strong>
+                        <ul>
+                          {generatedWbsResult.draft.dateWarnings!.map((wText, i) => (
+                            <li key={i}>{wText}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
                     <ul className="rev-preview-notes">
                       {generatedWbsResult.draft.notes.map((n, idx) => (
                         <li key={idx}>{n}</li>
                       ))}
                     </ul>
+
                     <div className="rev-preview-tree">
                       {generatedWbsResult.draft.milestones.map((ms) => {
                         const msTasks = generatedWbsResult.draft.tasks.filter(
@@ -1744,7 +1848,29 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                             <ul>
                               {msTasks.map((tk) => (
                                 <li key={tk.key}>
-                                  <span>{tk.title}</span>
+                                  <input
+                                    className="fi sm rev-prev-tk-edit"
+                                    aria-label={`編輯建議任務 ${tk.title}`}
+                                    value={tk.title}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      setGeneratedWbsResult((prev) =>
+                                        prev
+                                          ? {
+                                              ...prev,
+                                              draft: {
+                                                ...prev.draft,
+                                                tasks: prev.draft.tasks.map((item) =>
+                                                  item.key === tk.key
+                                                    ? { ...item, title: val }
+                                                    : item
+                                                ),
+                                              },
+                                            }
+                                          : null
+                                      );
+                                    }}
+                                  />
                                   <span className="rev-prev-tk-meta">
                                     {tk.assigneeNames.length > 0
                                       ? `${tk.assigneeNames.join('、')} · `
@@ -1763,108 +1889,110 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
               </div>
             )}
 
-            <div className="sheet">
-              <label className="lbl" htmlFor="p-name" style={{ marginTop: 0 }}>
-                專案名稱 *
-              </label>
-              <input
-                className="fi"
-                id="p-name"
-                data-testid="plan-project-name"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="例如：創投遊戲開發"
-                autoComplete="off"
-              />
-
-              <label className="lbl" htmlFor="p-purpose">
-                專案目的
-              </label>
-              <textarea
-                className="fi"
-                id="p-purpose"
-                data-testid="plan-project-purpose"
-                value={purpose}
-                onChange={(e) => setPurpose(e.target.value)}
-                placeholder="這個專案要達成什麼？"
-              />
-
-              <div className="two">
-                <div>
-                  <label className="lbl" htmlFor="p-in">
-                    Scope：包含
-                  </label>
-                  <textarea
-                    className="fi"
-                    id="p-in"
-                    value={scopeIn}
-                    onChange={(e) => setScopeIn(e.target.value)}
-                    placeholder="這次會做的範圍"
-                  />
-                </div>
-                <div>
-                  <label className="lbl" htmlFor="p-out">
-                    Scope：不包含
-                  </label>
-                  <textarea
-                    className="fi"
-                    id="p-out"
-                    value={scopeOut}
-                    onChange={(e) => setScopeOut(e.target.value)}
-                    placeholder="這次不做的範圍"
-                  />
-                </div>
-              </div>
-
-              <label className="lbl" htmlFor="p-del">
-                最終交付成果
-              </label>
-              <input
-                className="fi"
-                id="p-del"
-                value={deliverable}
-                onChange={(e) => setDeliverable(e.target.value)}
-                placeholder="專案結束時要交出什麼"
-                autoComplete="off"
-              />
-
-              <label className="lbl" htmlFor="p-dl">
-                專案 Deadline（獨立標線，不受單筆任務日期影響）
-              </label>
-              <div className="dlrow">
+            {step1Mode === 'manual' && (
+              <div className="sheet">
+                <label className="lbl" htmlFor="p-name" style={{ marginTop: 0 }}>
+                  專案名稱 *
+                </label>
                 <input
                   className="fi"
-                  type="date"
-                  id="p-dl"
-                  data-testid="plan-project-deadline"
-                  value={noDeadline ? '' : deadline}
-                  disabled={noDeadline}
-                  onChange={(e) => setDeadline(e.target.value)}
-                  style={{ width: 200 }}
+                  id="p-name"
+                  data-testid="plan-project-name"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="例如：創投遊戲開發"
+                  autoComplete="off"
                 />
-                <input
-                  className="fi sm"
-                  data-testid="plan-deadline-label"
-                  value={deadlineLabel}
-                  disabled={noDeadline}
-                  onChange={(e) => setDeadlineLabel(e.target.value)}
-                  placeholder="標記名稱（例如 Pitch Day）"
-                  style={{ width: 180 }}
-                />
-                <label className="chk">
-                  <input
-                    type="checkbox"
-                    data-testid="plan-no-deadline"
-                    checked={noDeadline}
-                    onChange={(e) => {
-                      setNoDeadline(e.target.checked);
-                      if (e.target.checked) setDeadline('');
-                    }}
-                  />
-                  無固定期限
+
+                <label className="lbl" htmlFor="p-purpose">
+                  專案目的
                 </label>
+                <textarea
+                  className="fi"
+                  id="p-purpose"
+                  data-testid="plan-project-purpose"
+                  value={purpose}
+                  onChange={(e) => setPurpose(e.target.value)}
+                  placeholder="這個專案要達成什麼？"
+                />
+
+                <div className="two">
+                  <div>
+                    <label className="lbl" htmlFor="p-in">
+                      Scope：包含
+                    </label>
+                    <textarea
+                      className="fi"
+                      id="p-in"
+                      value={scopeIn}
+                      onChange={(e) => setScopeIn(e.target.value)}
+                      placeholder="這次會做的範圍"
+                    />
+                  </div>
+                  <div>
+                    <label className="lbl" htmlFor="p-out">
+                      Scope：不包含
+                    </label>
+                    <textarea
+                      className="fi"
+                      id="p-out"
+                      value={scopeOut}
+                      onChange={(e) => setScopeOut(e.target.value)}
+                      placeholder="這次不做的範圍"
+                    />
+                  </div>
+                </div>
+
+                <label className="lbl" htmlFor="p-del">
+                  最終交付成果
+                </label>
+                <input
+                  className="fi"
+                  id="p-del"
+                  value={deliverable}
+                  onChange={(e) => setDeliverable(e.target.value)}
+                  placeholder="專案結束時要交出什麼"
+                  autoComplete="off"
+                />
+
+                <label className="lbl" htmlFor="p-dl">
+                  專案 Deadline（獨立標線，不受單筆任務日期影響）
+                </label>
+                <div className="dlrow">
+                  <input
+                    className="fi"
+                    type="date"
+                    id="p-dl"
+                    data-testid="plan-project-deadline"
+                    value={noDeadline ? '' : deadline}
+                    disabled={noDeadline}
+                    onChange={(e) => setDeadline(e.target.value)}
+                    style={{ width: 200 }}
+                  />
+                  <input
+                    className="fi sm"
+                    data-testid="plan-deadline-label"
+                    value={deadlineLabel}
+                    disabled={noDeadline}
+                    onChange={(e) => setDeadlineLabel(e.target.value)}
+                    placeholder="標記名稱（例如 Pitch Day）"
+                    style={{ width: 180 }}
+                  />
+                  <label className="chk">
+                    <input
+                      type="checkbox"
+                      data-testid="plan-no-deadline"
+                      checked={noDeadline}
+                      onChange={(e) => {
+                        setNoDeadline(e.target.checked);
+                        if (e.target.checked) setDeadline('');
+                      }}
+                    />
+                    無固定期限
+                  </label>
+                </div>
               </div>
-            </div>
+            )}
           </div>
         )}
 
@@ -2809,61 +2937,89 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
         )}
       </main>
 
-      {/* Sticky bottom navigation bar with Save Draft button */}
-      <footer className="foot">
-        <div className="footin">
-          <button
-            className="btn"
-            type="button"
-            disabled={step === 1 || saving}
-            onClick={() => void goToStep(step - 1)}
-          >
-            上一步
-          </button>
-          <button
-            className="btn"
-            type="button"
-            data-testid="plan-save-draft-btn"
-            disabled={!name.trim() || saving}
-            onClick={() => void handleSaveDraft()}
-          >
-            儲存草稿
-          </button>
-          <span className="sp" />
-          <span className="skip">
-            {step === 1 && !name.trim()
-              ? '填寫專案名稱後即可繼續'
-              : step === 2 && !stepFilled(2)
-                ? '第 2 步可略過'
-                : step === 3 && !stepFilled(3)
-                  ? '第 3 步為完成規劃必填（可先存草稿）'
-                  : step === 4 && !stepFilled(4)
-                    ? '第 4 步為完成規劃必填（可先存草稿）'
-                    : ''}
-          </span>
-          {step < 6 ? (
+      {/* Sticky bottom navigation bar */}
+      {!(step === 1 && step1Mode !== 'manual') ? (
+        <footer className="foot">
+          <div className="footin">
+            {step > 1 && (
+              <button
+                className="btn"
+                type="button"
+                disabled={saving}
+                style={{ whiteSpace: 'nowrap' }}
+                onClick={() => void goToStep(step - 1)}
+              >
+                上一步
+              </button>
+            )}
             <button
-              className="btn dark"
+              className="btn"
               type="button"
-              data-testid="plan-next-btn"
-              disabled={(step === 1 && !name.trim()) || saving}
-              onClick={() => void goToStep(step + 1)}
+              data-testid="plan-save-draft-btn"
+              disabled={!name.trim() || saving}
+              style={{ whiteSpace: 'nowrap' }}
+              onClick={() => void handleSaveDraft()}
             >
-              下一步 →
+              存草稿
             </button>
-          ) : (
+            <span className="sp" />
+            <span className="skip">
+              {step === 1 && !name.trim()
+                ? '填寫專案名稱後即可繼續'
+                : step === 2 && !stepFilled(2)
+                  ? '第 2 步可略過'
+                  : step === 3 && !stepFilled(3)
+                    ? '第 3 步為完成規劃必填（可先存草稿）'
+                    : step === 4 && !stepFilled(4)
+                      ? '第 4 步為完成規劃必填（可先存草稿）'
+                      : ''}
+            </span>
+            {step < 6 ? (
+              <button
+                className="btn dark"
+                type="button"
+                data-testid="plan-next-btn"
+                disabled={(step === 1 && !name.trim()) || saving}
+                style={{ whiteSpace: 'nowrap' }}
+                onClick={() => void goToStep(step + 1)}
+              >
+                下一步 →
+              </button>
+            ) : (
+              <button
+                className="btn dark"
+                type="button"
+                data-testid="plan-finish-btn"
+                disabled={saving}
+                style={{ whiteSpace: 'nowrap' }}
+                onClick={() => void handleFinishPlan()}
+              >
+                {planned ? '儲存並返回主頁' : '完成規劃，進主頁'}
+              </button>
+            )}
+          </div>
+        </footer>
+      ) : (
+        <footer className="foot foot-compact">
+          <div className="footin">
+            <span className="skip" style={{ marginLeft: 0 }}>
+              拆完草案即可直接開始交辦，或切回「自己填完整規劃」慢慢設定
+            </span>
+            <span className="sp" />
             <button
-              className="btn dark"
               type="button"
-              data-testid="plan-finish-btn"
-              disabled={saving}
-              onClick={() => void handleFinishPlan()}
+              className="link"
+              style={{ whiteSpace: 'nowrap', fontSize: 13 }}
+              onClick={() => {
+                setStep1Mode('manual');
+                setReverseOpen(false);
+              }}
             >
-              {planned ? '儲存並返回專案主頁' : '完成規劃，進入專案主頁'}
+              改用完整 6 步規劃 →
             </button>
-          )}
-        </div>
-      </footer>
+          </div>
+        </footer>
+      )}
 
       {pendingCascade && (
         <CascadeRescheduleModal

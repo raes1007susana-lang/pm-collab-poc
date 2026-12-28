@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getAuthenticatedPmUser } from '@/lib/auth';
 import { verifySameOrigin } from '@/lib/csrf';
 import {
+  enforceMilestoneDateConsistency,
   generateReverseWbsDraft,
   type GeneratedWbsDraft,
   type GenerateWbsInput,
@@ -23,9 +24,10 @@ async function tryAiGenerateWbs(
   const systemPrompt = [
     '你是一位專門輔導入門 Junior PM 的資深專案教練。',
     '請根據使用者提供的最終交付成果、目標日期、專案類型、相關人員（誰做事/誰配合/誰驗收）以及 Markdown 筆記，以「反向拆解」產出務實、白話、可直接執行的 WBS 草案。',
+    '務必保留輸入目標中的具體數量、對象、交付物與檢核條件（例如 5 位玩家、8 位志工、口頭演練通過紀錄），不可產出空泛樣板名稱，且每個任務的截止日不可晚於所屬里程碑日期。',
     `今天日期是 ${today}。所有日期必須是 YYYY-MM-DD 格式，且邏輯合理。`,
     '只回傳純 JSON，不要任何 markdown 圍欄或額外說明文字，結構必須符合：',
-    '{ "projectName": string, "purpose": string, "deliverable": string, "scopeIn": string, "scopeOut": string, "projectType": "pilot"|"launch"|"event"|"ops"|"custom", "phases": [{"key": string, "name": string, "goal": string}], "milestones": [{"key": string, "phaseKey": string, "name": string, "date": "YYYY-MM-DD", "criteria": string}], "tasks": [{"key": string, "milestoneKey": string, "title": string, "startDate": "YYYY-MM-DD", "dueDate": "YYYY-MM-DD", "assigneeNames": string[], "predecessorKeys": string[], "subtasks": string[]}], "notes": string[] }',
+    '{ "projectName": string, "purpose": string, "deliverable": string, "scopeIn": string, "scopeOut": string, "projectType": "pilot"|"launch"|"event"|"ops"|"custom", "phases": [{"key": string, "name": string, "goal": string}], "milestones": [{"key": string, "phaseKey": string, "name": string, "date": "YYYY-MM-DD", "criteria": string}], "tasks": [{"key": string, "milestoneKey": string, "title": string, "startDate": "YYYY-MM-DD", "dueDate": "YYYY-MM-DD", "assigneeNames": string[], "predecessorKeys": string[], "subtasks": string[]}], "notes": string[], "missingQuestions": string[] }',
   ].join('\n');
 
   const userPrompt = JSON.stringify({
@@ -94,6 +96,8 @@ async function tryAiGenerateWbs(
       return null;
     }
 
+    const dateWarnings = enforceMilestoneDateConsistency(parsed.milestones, parsed.tasks);
+
     return {
       projectName: parsed.projectName || input.projectName || 'AI 拆解專案',
       purpose: parsed.purpose || '',
@@ -105,6 +109,8 @@ async function tryAiGenerateWbs(
       milestones: parsed.milestones,
       tasks: parsed.tasks,
       notes: Array.isArray(parsed.notes) ? parsed.notes : ['已由 AI 依反向拆解產出 WBS 草案，可自由編修。'],
+      missingQuestions: Array.isArray(parsed.missingQuestions) ? parsed.missingQuestions : [],
+      dateWarnings,
     };
   } catch {
     return null;

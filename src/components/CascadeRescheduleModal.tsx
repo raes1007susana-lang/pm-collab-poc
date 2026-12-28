@@ -314,7 +314,9 @@ export function CascadeRescheduleModal({
 
         {allActiveConflicts.length > 0 ? (
           <div className="cascade-conflict-alert" data-testid="cascade-conflict-alert">
-            <strong>⚠ 排程衝突提醒（超過目標日期）</strong>
+            <strong>
+              ⚠ 如果改到 {formatMD(rescueDueDate)}，會晚於原定目標日期：
+            </strong>
             <ul>
               {allActiveConflicts.map((c, idx) => (
                 <li key={idx}>
@@ -322,16 +324,24 @@ export function CascadeRescheduleModal({
                 </li>
               ))}
             </ul>
+            {computedImpact.impactedTasks.length === 0 && (
+              <p style={{ margin: '8px 0 0', fontSize: 13 }}>
+                目前沒有設定會被連帶延誤的後續任務，請先確認對應里程碑或專案交付日能否同步調整。
+              </p>
+            )}
           </div>
         ) : (
           isRescueMode && (
             <div className="rescue-safe-banner">
-              ✓ 調整到 {formatMD(rescueDueDate)} 仍在里程碑與專案期限安全範圍內
+              ✓ 調整到 {formatMD(rescueDueDate)} 仍在里程碑與專案期限內
+              {computedImpact.impactedTasks.length === 0
+                ? '，且沒有會被連帶延誤的後續任務。'
+                : '。'}
             </div>
           )
         )}
 
-        {computedImpact.impactedTasks.length > 0 ? (
+        {computedImpact.impactedTasks.length > 0 && (
           <>
             <div className="rescue-section-lbl">
               受影響的後續任務（{computedImpact.impactedTasks.length} 項）— 勾選要一起順延的項目：
@@ -394,13 +404,6 @@ export function CascadeRescheduleModal({
               })}
             </div>
           </>
-        ) : (
-          isRescueMode && (
-            <div className="rescue-empty-impact">
-              目前沒有其他後續任務被這項任務的前置依賴卡住，你可以放心將期限調到{' '}
-              <strong>{formatMD(rescueDueDate)}</strong>。
-            </div>
-          )
         )}
 
         {/* Junior PM 3 rescue options */}
@@ -446,7 +449,7 @@ export function CascadeRescheduleModal({
             data-testid="cascade-cancel-btn"
             onClick={onCancel}
           >
-            取消
+            {isRescueMode ? '保留原日期' : '取消'}
           </button>
           {computedImpact.impactedTasks.length > 0 && (
             <button
@@ -478,7 +481,7 @@ export function CascadeRescheduleModal({
               : selectedItems.length > 0
                 ? `確認並順延 ${selectedItems.length} 項任務`
                 : isRescueMode
-                  ? `更新期限為 ${formatMD(rescueDueDate)}`
+                  ? `確認改到 ${formatMD(rescueDueDate)}`
                   : '確認儲存前置任務'}
           </button>
         </div>

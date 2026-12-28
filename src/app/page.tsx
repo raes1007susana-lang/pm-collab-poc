@@ -22,6 +22,8 @@ interface ProjectListItem {
   planned: boolean;
   created_at: string;
   updated_at: string;
+  overdueCount?: number;
+  activeTaskCount?: number;
 }
 
 export default function MyProjectsPage() {
@@ -341,6 +343,8 @@ export default function MyProjectsPage() {
         ) : (
           projects.map((p) => {
             const href = p.planned ? `/project/${p.id}` : `/project/${p.id}/plan`;
+            const overdue = p.overdueCount ?? 0;
+            const activeCnt = p.activeTaskCount ?? 0;
             return (
               <Link
                 key={p.id}
@@ -349,15 +353,23 @@ export default function MyProjectsPage() {
                 data-testid={`project-item-${p.id}`}
                 style={{ textDecoration: 'none', color: 'inherit' }}
               >
-                <span className="n">{p.name || '未命名專案'}</span>
+                <span className="n">
+                  {p.name || '未命名專案'}
+                  {p.planned && overdue > 0 && (
+                    <span className="pi-overdue-tag">{overdue} 項逾期</span>
+                  )}
+                </span>
                 {!p.planned ? (
-                  <span className="s draft">規劃草稿</span>
+                  <span className="s draft">繼續規劃</span>
                 ) : p.deadline ? (
                   <span className="s">
-                    {p.deadline_label || 'Deadline'} {formatMD(p.deadline)}
+                    {p.deadline_label || '截止'} {formatMD(p.deadline)}
+                    {activeCnt > 0 ? ` · ${activeCnt} 項待辦` : ''}
                   </span>
                 ) : (
-                  <span className="s">無固定期限</span>
+                  <span className="s">
+                    {activeCnt > 0 ? `${activeCnt} 項待辦` : '無固定期限'}
+                  </span>
                 )}
                 <span className="go">
                   <IconRight />
@@ -373,31 +385,41 @@ export default function MyProjectsPage() {
         <div className="joined-sec" data-testid="joined-projects-section">
           <h2 className="joined-sec-title">我參與的協作專案（Google 帳號永久加入）</h2>
           <div className="pl">
-            {joinedProjects.map((p) => (
-              <Link
-                key={p.id}
-                href={`/project/${p.id}`}
-                className="pi"
-                data-testid={`joined-project-item-${p.id}`}
-                style={{ textDecoration: 'none', color: 'inherit' }}
-              >
-                <span className="n">
-                  {p.name || '未命名專案'}
-                  <span className="joined-role-badge">協作者</span>
-                </span>
-                {p.deadline ? (
-                  <span className="s">
-                    {p.deadline_label || 'Deadline'} {formatMD(p.deadline)}
+            {joinedProjects.map((p) => {
+              const overdue = p.overdueCount ?? 0;
+              const activeCnt = p.activeTaskCount ?? 0;
+              return (
+                <Link
+                  key={p.id}
+                  href={`/project/${p.id}`}
+                  className="pi"
+                  data-testid={`joined-project-item-${p.id}`}
+                  style={{ textDecoration: 'none', color: 'inherit' }}
+                >
+                  <span className="n">
+                    {p.name || '未命名專案'}
+                    <span className="joined-role-badge">協作者</span>
+                    {overdue > 0 && (
+                      <span className="pi-overdue-tag">{overdue} 項逾期</span>
+                    )}
                   </span>
-                ) : (
-                  <span className="s">無固定期限</span>
-                )}
-                <span className="go">
-                  <IconRight />
-                </span>
-                <span className="d">{p.purpose || '—'}</span>
-              </Link>
-            ))}
+                  {p.deadline ? (
+                    <span className="s">
+                      {p.deadline_label || '截止'} {formatMD(p.deadline)}
+                      {activeCnt > 0 ? ` · ${activeCnt} 項待辦` : ''}
+                    </span>
+                  ) : (
+                    <span className="s">
+                      {activeCnt > 0 ? `${activeCnt} 項待辦` : '無固定期限'}
+                    </span>
+                  )}
+                  <span className="go">
+                    <IconRight />
+                  </span>
+                  <span className="d">{p.purpose || '—'}</span>
+                </Link>
+              );
+            })}
           </div>
         </div>
       )}

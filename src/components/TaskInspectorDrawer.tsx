@@ -317,10 +317,54 @@ export function TaskInspectorDrawer({
 
         {/* Scrollable Body */}
         <div className="insp-body">
-          {/* 1. 進度狀態（清晰四態切換） */}
+          {/* 0. 這次要交什麼與目前還缺什麼（把里程碑驗收標準帶回工作現場） */}
+          <section className="insp-sec insp-brief-card" data-testid="inspector-acceptance-brief">
+            <div className="insp-brief-row">
+              <span className="insp-brief-lbl">這次要交什麼</span>
+              <div className="insp-brief-val">
+                {linkedMs?.cr ? (
+                  <p style={{ margin: 0 }}>{linkedMs.cr}</p>
+                ) : linkedMs ? (
+                  <p style={{ margin: 0 }}>完成「{task.title}」，以推進里程碑「{linkedMs.name}」</p>
+                ) : (
+                  <p style={{ margin: 0 }}>完成「{task.title}」並整理結果回報給負責確認的人。</p>
+                )}
+              </div>
+            </div>
+            <div className="insp-brief-row">
+              <span className="insp-brief-lbl">目前還缺什麼</span>
+              <div className="insp-brief-val">
+                {isDone ? (
+                  <span style={{ color: 'var(--ok)', fontWeight: 600 }}>已正式送出交付</span>
+                ) : subTotal > 0 && subDone < subTotal ? (
+                  <span>
+                    還有 <strong>{subTotal - subDone}</strong> 項檢核待確認（
+                    {subtasks
+                      .filter((s) => !s.completed)
+                      .slice(0, 2)
+                      .map((s) => s.title)
+                      .join('、')}
+                    {subTotal - subDone > 2 ? '…' : ''}）
+                  </span>
+                ) : subTotal > 0 ? (
+                  <span style={{ color: 'var(--ok)' }}>
+                    {subTotal} 項子任務已全部完成，可點擊下方「確認交付」。
+                  </span>
+                ) : isBlocked ? (
+                  <span style={{ color: 'var(--warn)' }}>
+                    目前卡關：{task.blocker || '等待窗口確認'}
+                  </span>
+                ) : (
+                  <span>完成工作後更新下方狀態或補上進度連結，最後再送出正式交付。</span>
+                )}
+              </div>
+            </div>
+          </section>
+
+          {/* 1. 進度狀態（清晰區分「回報狀態」與「送出交付」） */}
           <section className="insp-sec">
             <div className="insp-sec-head">
-              <h3>目前狀態</h3>
+              <h3>更新工作進度（團隊即時同步可見）</h3>
               {saveState === 'saving' && <span className="insp-save-hint">儲存中...</span>}
               {saveState === 'saved' && (
                 <span className="insp-save-hint ok">已儲存</span>
@@ -352,7 +396,7 @@ export function TaskInspectorDrawer({
                     }}
                   >
                     <i className={`st-dot ${st.value}`} aria-hidden="true" />
-                    <span>{st.label}</span>
+                    <span>{st.value === 'done' ? '送出交付' : st.label}</span>
                   </button>
                 );
               })}

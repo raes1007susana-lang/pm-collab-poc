@@ -4,6 +4,7 @@ import {
   getAuthenticatedPmUser,
 } from '@/lib/auth';
 import { verifySameOrigin } from '@/lib/csrf';
+import { todayIso } from '@/lib/dates';
 import { createSupabaseAdminClient } from '@/lib/supabase/admin';
 import { generateShareCode, normalizePlanJson } from '@/lib/types';
 
@@ -53,12 +54,47 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const joinedProjects = (joinedRes.data ?? [])
-    .filter((p) => {
-      const pj = normalizePlanJson(p.plan_json);
-      return Boolean(pj.googleMembers?.[pm.userId]?.memberId);
-    })
-    .map((p) => ({
+  const ownedRows = ownedRes.data ?? [];
+  const joinedFiltered = (joinedRes.data ?? []).filter((p) => {
+    const pj = normalizePlanJson(p.plan_json);
+    return Boolean(pj.googleMembers?.[pm.userId]?.memberId);
+  });
+
+  const allIds = [...ownedRows.map((p) => p.id), ...joinedFiltered.map((p) => p.id)];
+  const summaryMap = new Map<string, { overdueCount: number; activeTaskCount: number }>();
+  if (allIds.length > 0) {
+    const today = todayIso();
+    const { data: taskRows } = await admin
+      .from('tasks')
+      .select('project_id, progress_status, due_date')
+      .in('project_id', allIds);
+    for (const row of taskRows ?? []) {
+      const cur = summaryMap.get(row.project_id) ?? {
+        overdueCount: 0,
+        activeTaskCount: 0,
+      };
+      if (row.progress_status !== 'done') {
+        cur.activeTaskCount += 1;
+        if (row.due_date && row.due_date < today) {
+          cur.overdueCount += 1;
+        }
+      }
+      summaryMap.set(row.project_id, cur);
+    }
+  }
+
+  const projects = ownedRows.map((p) => {
+    const stats = summaryMap.get(p.id) ?? { overdueCount: 0, activeTaskCount: 0 };
+    return {
+      ...p,
+      overdueCount: stats.overdueCount,
+      activeTaskCount: stats.activeTaskCount,
+    };
+  });
+
+  const joinedProjects = joinedFiltered.map((p) => {
+    const stats = summaryMap.get(p.id) ?? { overdueCount: 0, activeTaskCount: 0 };
+    return {
       id: p.id,
       name: p.name,
       purpose: p.purpose,
@@ -68,13 +104,16 @@ export async function GET(request: NextRequest) {
       owner_user_id: p.owner_user_id,
       created_at: p.created_at,
       updated_at: p.updated_at,
-    }));
+      overdueCount: stats.overdueCount,
+      activeTaskCount: stats.activeTaskCount,
+    };
+  });
 
   return NextResponse.json(
     {
       ok: true,
       pm: { id: pm.userId, email: pm.email, displayName: pm.displayName },
-      projects: ownedRes.data ?? [],
+      projects,
       joinedProjects,
     },
     { status: 200, headers: { 'Cache-Control': 'no-store' } }

@@ -1,0 +1,1813 @@
+'use client';
+
+import { useRouter } from 'next/navigation';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
+import { addDays, diffDays, formatMD, formatMDW, todayIso } from '@/lib/dates';
+import { computeCascadeImpact, getSuccessors, getValidMilestones } from '@/lib/dependencies';
+import {
+  formatShortMemberName,
+  formatTaskAssignees,
+  getMemberInitial,
+  getTaskAssigneeIds,
+  type PlanMilestone,
+  type ProgressStatus,
+  type ProjectSnapshot,
+  type SubtaskRecord,
+  type TaskRecord,
+} from '@/lib/types';
+
+export interface SwitcherProjectItem {
+  id: string;
+  name: string;
+  deadline: string | null;
+  planned: boolean;
+}
+
+export interface SplitReceiptUndo {
+  message: string;
+  taskId: string;
+  prevStartDate: string | null;
+  prevDueDate: string | null;
+}
+
+export interface SplitProjectWorkspaceProps {
+  snapshot: ProjectSnapshot;
+  isPm: boolean;
+  saveState: 'idle' | 'saving' | 'saved' | 'error';
+  switcherProjects: SwitcherProjectItem[];
+  receiptUndo: SplitReceiptUndo | null;
+  onDismissReceipt: () => void;
+  onUndoReceipt: (undo: SplitReceiptUndo) => Promise<void> | void;
+  onInspectTask: (task: TaskRecord) => void;
+  onOpenDelayRescue: (task: TaskRecord) => void;
+  onTriggerDeliver: (task: TaskRecord) => void;
+  onToggleSubtask: (subtask: SubtaskRecord) => Promise<void> | void;
+  onQuickSaveDates: (
+    task: TaskRecord,
+    newStartDate: string | null,
+    newDueDate: string
+  ) => Promise<void> | void;
+  onCreateInlineTask: (payload: {
+    title: string;
+    dueDate: string | null;
+    assigneeMemberId: string | null;
+    milestoneId: string | null;
+  }) => Promise<boolean>;
+  onOpenMemberDrawer: () => void;
+  onOpenMilestoneOverview: () => void;
+}
+
+const STATUS_LABELS: Record<ProgressStatus, string> = {
+  todo: '待開始',
+  in_progress: '進行中',
+  blocked: '卡關中',
+  done: '已完成',
+};
+
+const GROUPS = ['本週與逾期', '下週', '之後', '已完成'] as const;
+const WEEKDAY_ZH = ['日', '一', '二', '三', '四', '五', '六'];
+
+function clamp(val: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, val));
+}
+
+function parseIsoUtc(iso: string): Date {
+  const [y, m, d] = iso.split('-').map(Number);
+  return new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+}
+
+export function SplitProjectWorkspace({
+  snapshot,
+  isPm,
+  saveState,
+  switcherProjects,
+  receiptUndo,
+  onDismissReceipt,
+  onUndoReceipt,
+  onInspectTask,
+  onOpenDelayRescue,
+  onTriggerDeliver,
+  onToggleSubtask,
+  onQuickSaveDates,
+  onCreateInlineTask,
+  onOpenMemberDrawer,
+  onOpenMilestoneOverview,
+}: SplitProjectWorkspaceProps) {
+  const router = useRouter();
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  const axisRef = useRef<HTMLDivElement | null>(null);
+  const seamRef = useRef<HTMLButtonElement | null>(null);
+  const findWrapRef = useRef<HTMLDivElement | null>(null);
+  const projectsBtnRef = useRef<HTMLButtonElement | null>(null);
+  const projectsMenuRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const today = todayIso();
+  const project = snapshot.project;
+  const milestones = project.plan_json?.milestones ?? [];
+  const validMilestones = useMemo(() => getValidMilestones(milestones), [milestones]);
+  const dependencies = project.plan_json?.dependencies ?? {};
+  const taskAssignees = project.plan_json?.taskAssignees ?? {};
+
+  const milestoneMap = useMemo(
+    () => new Map<string, PlanMilestone>(validMilestones.map((m) => [m.id, m])),
+    [validMilestones]
+  );
+  const assigneeMap = useMemo(
+    () => new Map<string, string>(snapshot.assignees.map((a) => [a.id, a.display_name])),
+    [snapshot.assignees]
+  );
+
+  // Split view UI state
+  const [split, setSplit] = useState<number>(0.46);
+  const [rememberSplit, setRememberSplit] = useState<number>(0.46);
+  const [ganttOpen, setGanttOpen] = useState<boolean>(true);
+  const [quietMode, setQuietMode] = useState<boolean>(false);
+  const [windowDays, setWindowDays] = useState<number>(16);
+  const [axisWidth, setAxisWidth] = useState<number>(520);
+  const [originOffset, setOriginOffset] = useState<number>(-4);
+  const [manualRange, setManualRange] = useState<boolean>(false);
+  const [resizing, setResizing] = useState<boolean>(false);
+
+  // Popovers & Filters
+  const [projectsOpen, setProjectsOpen] = useState<boolean>(false);
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [suggestOpen, setSuggestOpen] = useState<boolean>(false);
+  const [onlyMine, setOnlyMine] = useState<boolean>(
+    snapshot.actor.role === 'member' && Boolean(snapshot.actor.memberId)
+  );
+  const [foldedGroups, setFoldedGroups] = useState<Record<number, boolean>>({
+    2: true,
+    3: true,
+  });
+  const [reviewOpen, setReviewOpen] = useState<boolean>(false);
+
+  // Selected row + inline date preview
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [previewDueDate, setPreviewDueDate] = useState<string | null>(null);
+  const [dragFlight, setDragFlight] = useState<{ taskId: string; dateIso: string } | null>(null);
+
+  // Inline quick add task (retains active filters)
+  const [addOpen, setAddOpen] = useState<boolean>(false);
+  const [addTitle, setAddTitle] = useState<string>('');
+  const [addDueDate, setAddDueDate] = useState<string>(addDays(today, 3));
+  const [addAssigneeId, setAddAssigneeId] = useState<string>('');
+  const [addMilestoneId, setAddMilestoneId] = useState<string>('');
+  const [addingTask, setAddingTask] = useState<boolean>(false);
+
+  const actorMemberId = snapshot.actor.memberId;
+
+  const isTaskMine = useCallback(
+    (task: TaskRecord): boolean => {
+      if (!actorMemberId) return false;
+      return getTaskAssigneeIds(task, taskAssignees).includes(actorMemberId);
+    },
+    [actorMemberId, taskAssignees]
+  );
+
+  const formatOwnerLabel = useCallback(
+    (task: TaskRecord): { full: string; short: string; initial: string; unassigned: boolean } => {
+      const ids = getTaskAssigneeIds(task, taskAssignees);
+      if (ids.length === 0) {
+        return { full: '未分配', short: '未分配', initial: '', unassigned: true };
+      }
+      const names = ids.map((id) => {
+        if (actorMemberId && id === actorMemberId) return '我';
+        return formatShortMemberName(assigneeMap.get(id) ?? '成員');
+      });
+      const full = formatTaskAssignees(task, taskAssignees, assigneeMap);
+      const firstRaw = assigneeMap.get(ids[0]) ?? '成員';
+      return {
+        full,
+        short: names.join('、'),
+        initial: actorMemberId && ids[0] === actorMemberId ? '我' : getMemberInitial(firstRaw),
+        unassigned: false,
+      };
+    },
+    [actorMemberId, assigneeMap, taskAssignees]
+  );
+
+  const effectiveDates = useCallback(
+    (task: TaskRecord): { startIso: string; dueIso: string; hasDates: boolean } => {
+      const rawDue =
+        selectedTaskId === task.id && previewDueDate
+          ? previewDueDate
+          : task.due_date || task.start_date || today;
+      const rawStart = task.start_date || task.due_date || today;
+      const safeStart = rawStart <= rawDue ? rawStart : rawDue;
+      return {
+        startIso: safeStart,
+        dueIso: rawDue,
+        hasDates: Boolean(task.due_date || task.start_date),
+      };
+    },
+    [previewDueDate, selectedTaskId, today]
+  );
+
+  const statusLabelFor = useCallback(
+    (task: TaskRecord, dueIso: string): string => {
+      if (task.progress_status === 'done') return '已完成';
+      if (task.progress_status === 'blocked' || Boolean(task.blocker)) return '卡關中';
+      if (task.due_date && dueIso < today) return '逾期';
+      if (task.progress_status === 'in_progress') return '進行中';
+      return '待開始';
+    },
+    [today]
+  );
+
+  const sectionFor = useCallback(
+    (task: TaskRecord): number => {
+      if (task.progress_status === 'done') return 3;
+      if (!task.due_date) return 0;
+      const delta = diffDays(today, task.due_date);
+      if (delta <= 6) return 0;
+      if (delta <= 13) return 1;
+      return 2;
+    },
+    [today]
+  );
+
+  const matchesFilter = useCallback(
+    (task: TaskRecord): boolean => {
+      if (onlyMine && !isTaskMine(task)) return false;
+      const words = searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      if (words.length === 0) return true;
+
+      const { dueIso } = effectiveDates(task);
+      const dueMd = task.due_date ? formatMD(task.due_date) : '';
+      const owner = formatOwnerLabel(task);
+      const ms = task.milestone_id ? milestoneMap.get(task.milestone_id) : undefined;
+      const stText = statusLabelFor(task, dueIso);
+      const delta = task.due_date ? diffDays(today, task.due_date) : null;
+
+      const hay = [
+        task.title,
+        owner.full,
+        owner.short,
+        ms?.name || '',
+        stText,
+        dueMd,
+        isTaskMine(task) ? '我負責的' : '',
+        delta !== null && delta >= 0 && delta <= 6 ? '本週到期' : '',
+        task.progress_status === 'done' ? '已完成' : '待辦',
+        task.blocker || '',
+      ]
+        .join(' ')
+        .toLowerCase();
+
+      return words.every((w) => {
+        const mdMatch = w.match(/^(\d{1,2})\/(\d{1,2})$/);
+        if (mdMatch && task.due_date) {
+          return dueMd === `${Number(mdMatch[1])}/${Number(mdMatch[2])}`;
+        }
+        return hay.includes(w);
+      });
+    },
+    [
+      effectiveDates,
+      formatOwnerLabel,
+      isTaskMine,
+      milestoneMap,
+      onlyMine,
+      searchQuery,
+      statusLabelFor,
+      today,
+    ]
+  );
+
+  const visibleTasks = useMemo(
+    () => snapshot.tasks.filter(matchesFilter),
+    [matchesFilter, snapshot.tasks]
+  );
+
+  const activeSubsetCount = useMemo(
+    () => visibleTasks.filter((t) => t.progress_status !== 'done').length,
+    [visibleTasks]
+  );
+
+  // Priority #1 task for Focus Hero
+  const priorityTask = useMemo(() => {
+    const active = snapshot.tasks.filter((t) => t.progress_status !== 'done');
+    if (active.length === 0) return null;
+
+    const score = (t: TaskRecord): [number, number, string] => {
+      const mineRank = isTaskMine(t) ? 0 : 1;
+      const isOverdue = Boolean(t.due_date && t.due_date < today);
+      const isBlocked = t.progress_status === 'blocked' || Boolean(t.blocker);
+      const isDueToday = Boolean(t.due_date && t.due_date === today);
+      const urgency = isOverdue ? 0 : isBlocked ? 1 : isDueToday ? 2 : t.progress_status === 'in_progress' ? 3 : 4;
+      // For members, prefer mine first; for PM, prefer global urgency first
+      const firstKey = isPm ? urgency : mineRank * 10 + urgency;
+      return [firstKey, urgency, t.due_date || '9999-12-31'];
+    };
+
+    return active
+      .slice()
+      .sort((a, b) => {
+        const sa = score(a);
+        const sb = score(b);
+        if (sa[0] !== sb[0]) return sa[0] - sb[0];
+        if (sa[1] !== sb[1]) return sa[1] - sb[1];
+        return sa[2] < sb[2] ? -1 : sa[2] > sb[2] ? 1 : 0;
+      })[0];
+  }, [isPm, isTaskMine, snapshot.tasks, today]);
+
+  const prioritySubtasks = useMemo(
+    () =>
+      priorityTask
+        ? snapshot.subtasks.filter((s) => s.task_id === priorityTask.id)
+        : [],
+    [priorityTask, snapshot.subtasks]
+  );
+
+  const totalMiles = validMilestones.length;
+  const acceptedMiles = validMilestones.filter((m) => m.st === 'ok').length;
+  const projectCompleted =
+    totalMiles > 0
+      ? acceptedMiles === totalMiles
+      : snapshot.tasks.length > 0 && snapshot.tasks.every((t) => t.progress_status === 'done');
+
+  // Responsive bounds helper matching prototype math
+  const computeBounds = useCallback((): [number, number] => {
+    const w = sheetRef.current?.clientWidth || 800;
+    const low = w < 600 ? Math.min(0.46, Math.max(0.32, 144 / w)) : Math.max(0.245, 214 / w);
+    const high = w < 600 ? Math.max(0.55, Math.min(0.73, 1 - 138 / w)) : Math.min(0.79, 1 - 206 / w);
+    return [low, high];
+  }, []);
+
+  // ResizeObserver for responsive 10-day vs 16-day window & axis width
+  useEffect(() => {
+    const rootEl = rootRef.current;
+    if (!rootEl || typeof ResizeObserver === 'undefined') return;
+    let lastW = 0;
+    const observer = new ResizeObserver(() => {
+      const w = rootEl.getBoundingClientRect().width;
+      if (!w) return;
+      if (axisRef.current) {
+        setAxisWidth(axisRef.current.getBoundingClientRect().width || 520);
+      }
+      if (w !== lastW) {
+        lastW = w;
+        const count = w < 590 ? 10 : 16;
+        setWindowDays((prev) => {
+          if (prev !== count && !manualRange) {
+            setOriginOffset(count === 10 ? -3 : -4);
+          }
+          return count;
+        });
+        const [lo, hi] = computeBounds();
+        setSplit((prev) => clamp(prev, lo, hi));
+      }
+    });
+    observer.observe(rootEl);
+    return () => observer.disconnect();
+  }, [computeBounds, manualRange]);
+
+  // Dismiss popovers on outside click / Escape
+  useEffect(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (findWrapRef.current && !findWrapRef.current.contains(target)) {
+        setSuggestOpen(false);
+      }
+      if (
+        projectsBtnRef.current &&
+        !projectsBtnRef.current.contains(target) &&
+        projectsMenuRef.current &&
+        !projectsMenuRef.current.contains(target)
+      ) {
+        setProjectsOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setProjectsOpen(false);
+        setSuggestOpen(false);
+        if (document.activeElement !== searchInputRef.current) {
+          setSelectedTaskId(null);
+          setPreviewDueDate(null);
+        }
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, []);
+
+  // Auto-unfold everything while searching or onlyMine active
+  const effectiveFolded = useCallback(
+    (gi: number): boolean => {
+      if (searchQuery.trim()) return false;
+      if (onlyMine && gi !== 3) return false;
+      return Boolean(foldedGroups[gi]);
+    },
+    [foldedGroups, onlyMine, searchQuery]
+  );
+
+  // Pan Gantt window cleanly to show a target ISO date
+  const showDateInGantt = useCallback(
+    (targetIso: string) => {
+      const delta = diffDays(today, targetIso);
+      if (delta < originOffset || delta >= originOffset + windowDays) {
+        const nextOrigin = delta - Math.max(1, Math.floor(windowDays * 0.69));
+        setOriginOffset(clamp(nextOrigin, -60, 120));
+        setManualRange(true);
+      }
+    },
+    [originOffset, today, windowDays]
+  );
+
+  const toggleGanttOpen = useCallback(
+    (nextOpen: boolean) => {
+      if (nextOpen !== ganttOpen) {
+        if (!nextOpen) {
+          setRememberSplit(split);
+        } else {
+          setSplit(rememberSplit);
+        }
+      }
+      setGanttOpen(nextOpen);
+    },
+    [ganttOpen, rememberSplit, split]
+  );
+
+  // Seam drag resize
+  const handleSeamPointerDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0 || !e.isPrimary) return;
+    e.preventDefault();
+    const seam = e.currentTarget;
+    const sheet = sheetRef.current;
+    if (!sheet) return;
+
+    const rect = sheet.getBoundingClientRect();
+    const initialSplit = split;
+    const oldOpen = ganttOpen;
+    const startX = e.clientX;
+    const oldRemember = rememberSplit;
+    const [lo, hi] = computeBounds();
+    let dragged = false;
+    let lastX = startX;
+    let rafId = 0;
+
+    const update = () => {
+      rafId = 0;
+      const x = oldOpen
+        ? initialSplit + (lastX - startX) / rect.width
+        : 1 - (startX - lastX + 15) / rect.width;
+      const shouldClose =
+        (oldOpen && x > hi + 0.055) || (!oldOpen && startX - lastX < 10);
+
+      if (shouldClose) {
+        setGanttOpen(false);
+        setRememberSplit(oldOpen ? initialSplit : oldRemember);
+      } else {
+        setGanttOpen(true);
+        const clamped = clamp(x, lo, hi);
+        setSplit(clamped);
+      }
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      lastX = ev.clientX;
+      if (!dragged && Math.abs(lastX - startX) < 4) return;
+      dragged = true;
+      setResizing(true);
+      if (!rafId) rafId = window.requestAnimationFrame(update);
+    };
+
+    const onStop = (ok: boolean) => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      seam.onpointermove = null;
+      seam.onpointerup = null;
+      seam.onpointercancel = null;
+      seam.onlostpointercapture = null;
+      setResizing(false);
+
+      if (!ok) {
+        setGanttOpen(oldOpen);
+        setRememberSplit(oldRemember);
+        setSplit(initialSplit);
+      } else if (dragged) {
+        update();
+        if (ganttOpen) setRememberSplit(split);
+      } else {
+        toggleGanttOpen(!oldOpen);
+      }
+    };
+
+    seam.setPointerCapture(e.pointerId);
+    seam.onpointermove = onMove;
+    seam.onpointerup = () => onStop(true);
+    seam.onpointercancel = () => onStop(false);
+    seam.onlostpointercapture = () => onStop(false);
+  };
+
+  const handleSeamKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Enter', ' '].includes(e.key)) return;
+    e.preventDefault();
+    if (e.key === 'Enter' || e.key === ' ') {
+      toggleGanttOpen(!ganttOpen);
+      return;
+    }
+    if (e.key === 'End') {
+      toggleGanttOpen(false);
+      return;
+    }
+    const [lo, hi] = computeBounds();
+    if (!ganttOpen) {
+      if (e.key === 'ArrowRight') return;
+      setGanttOpen(true);
+      setSplit(hi);
+      setRememberSplit(hi);
+      return;
+    }
+    if (e.key === 'ArrowRight' && split >= hi - 0.001) {
+      toggleGanttOpen(false);
+      return;
+    }
+    const next =
+      e.key === 'Home' ? lo : clamp(split + (e.key === 'ArrowLeft' ? -0.05 : 0.05), lo, hi);
+    setSplit(next);
+    setRememberSplit(next);
+  };
+
+  // Drag right edge of Gantt spanbar to preview new due date
+  const handleStretchPointerDown = (
+    e: ReactPointerEvent<HTMLButtonElement>,
+    task: TaskRecord,
+    trackEl: HTMLDivElement
+  ) => {
+    if (!isPm || e.button !== 0 || !e.isPrimary) return;
+    e.stopPropagation();
+    const cap = e.currentTarget;
+    const unitPx = (trackEl.getBoundingClientRect().width || 300) / windowDays;
+    const { startIso, dueIso } = effectiveDates(task);
+    const initOffset = diffDays(today, dueIso);
+    const minOffset = Math.max(diffDays(today, startIso), originOffset);
+    const maxOffset = originOffset + windowDays - 1;
+    const startX = e.clientX;
+    let dragged = false;
+    let currentOffset = initOffset;
+
+    cap.setPointerCapture(e.pointerId);
+
+    const onMove = (ev: PointerEvent) => {
+      if (!dragged && Math.abs(ev.clientX - startX) < 3) return;
+      if (!dragged) {
+        dragged = true;
+        setSelectedTaskId(task.id);
+      }
+      currentOffset = clamp(
+        initOffset + Math.round((ev.clientX - startX) / unitPx),
+        minOffset,
+        maxOffset
+      );
+      const nextIso = addDays(today, currentOffset);
+      setPreviewDueDate(nextIso);
+      setDragFlight({ taskId: task.id, dateIso: nextIso });
+    };
+
+    const onStop = (ok: boolean) => {
+      cap.onpointermove = null;
+      cap.onpointerup = null;
+      cap.onpointercancel = null;
+      cap.onlostpointercapture = null;
+      setDragFlight(null);
+      if (dragged) {
+        const finalIso = addDays(today, ok ? currentOffset : initOffset);
+        setPreviewDueDate(finalIso);
+      } else {
+        setSelectedTaskId((prev) => (prev === task.id ? null : task.id));
+        setPreviewDueDate(null);
+      }
+    };
+
+    cap.onpointermove = onMove;
+    cap.onpointerup = () => onStop(true);
+    cap.onpointercancel = () => onStop(false);
+    cap.onlostpointercapture = () => onStop(false);
+  };
+
+  // Axis days & month edges
+  const axisDays = useMemo(() => {
+    const stride = axisWidth / windowDays >= 17 ? 1 : axisWidth / windowDays >= 12 ? 2 : 3;
+    const list: Array<{
+      offset: number;
+      iso: string;
+      dayNum: number;
+      topLabel: string;
+      isNow: boolean;
+      isWeekend: boolean;
+      visible: boolean;
+      isMonthFirst: boolean;
+    }> = [];
+    for (let i = 0; i < windowDays; i++) {
+      const offset = originOffset + i;
+      const iso = addDays(today, offset);
+      const d = parseIsoUtc(iso);
+      const wd = d.getUTCDay();
+      const dayNum = d.getUTCDate();
+      const monthNum = d.getUTCMonth() + 1;
+      const isMonthFirst = dayNum === 1;
+      const show =
+        offset === 0 ||
+        isMonthFirst ||
+        (offset % stride === 0 && !(stride === 3 && Math.abs(offset % 10) < 2));
+      const topLabel =
+        offset === 0
+          ? '今'
+          : isMonthFirst && axisWidth / windowDays >= 23
+            ? `${monthNum}月`
+            : WEEKDAY_ZH[wd];
+      list.push({
+        offset,
+        iso,
+        dayNum,
+        topLabel,
+        isNow: offset === 0,
+        isWeekend: wd === 0 || wd === 6,
+        visible: show,
+        isMonthFirst,
+      });
+    }
+    return list;
+  }, [axisWidth, originOffset, today, windowDays]);
+
+  const todayStripeOffset = -originOffset;
+  const showTodayStripe = originOffset <= 0 && originOffset + windowDays > 0;
+  const monthEdgeOffsets = axisDays.filter((d) => d.isMonthFirst).map((d) => d.offset - originOffset);
+
+  const applySearch = (term: string) => {
+    setSearchQuery(term);
+    setSuggestOpen(false);
+    if (term.trim()) {
+      const matched = snapshot.tasks.filter((t) => {
+        if (onlyMine && !isTaskMine(t)) return false;
+        const owner = formatOwnerLabel(t);
+        const ms = t.milestone_id ? milestoneMap.get(t.milestone_id) : undefined;
+        const dueMd = t.due_date ? formatMD(t.due_date) : '';
+        const stText = statusLabelFor(t, t.due_date || today);
+        const hay = [
+          t.title,
+          owner.full,
+          owner.short,
+          ms?.name || '',
+          stText,
+          dueMd,
+          isTaskMine(t) ? '我負責的' : '',
+          t.due_date && diffDays(today, t.due_date) >= 0 && diffDays(today, t.due_date) <= 6 ? '本週到期' : '',
+          t.progress_status === 'done' ? '已完成' : '待辦',
+        ]
+          .join(' ')
+          .toLowerCase();
+        return term
+          .trim()
+          .toLowerCase()
+          .split(/\s+/)
+          .every((w) => hay.includes(w));
+      });
+      if (matched.length > 0) {
+        const allOut = matched.every((t) => {
+          const { startIso, dueIso } = effectiveDates(t);
+          const sOff = diffDays(today, startIso);
+          const dOff = diffDays(today, dueIso);
+          return dOff < originOffset || sOff >= originOffset + windowDays;
+        });
+        if (allOut && matched[0].due_date) {
+          showDateInGantt(matched[0].due_date);
+        }
+      }
+    } else if (!manualRange) {
+      setOriginOffset(windowDays === 10 ? -3 : -4);
+    }
+  };
+
+  const handleOpenPriorityInSplit = (task: TaskRecord) => {
+    setSearchQuery('');
+    setSuggestOpen(false);
+    setFoldedGroups((prev) => ({ ...prev, [sectionFor(task)]: false }));
+    setGanttOpen(true);
+    if (task.due_date) showDateInGantt(task.due_date);
+    setSelectedTaskId(task.id);
+    setPreviewDueDate(null);
+    setReviewOpen(false);
+  };
+
+  const handleSubmitInlineAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const title = addTitle.trim();
+    if (!title || addingTask) return;
+    setAddingTask(true);
+    try {
+      const ok = await onCreateInlineTask({
+        title,
+        dueDate: addDueDate || null,
+        assigneeMemberId: addAssigneeId || null,
+        milestoneId: addMilestoneId || null,
+      });
+      if (ok) {
+        setAddTitle('');
+        setAddOpen(false);
+      }
+    } finally {
+      setAddingTask(false);
+    }
+  };
+
+  const [boundsLo, boundsHi] = computeBounds();
+  const splitPct = Math.round(clamp(split, boundsLo, boundsHi) * 100);
+  const periodStartIso = addDays(today, originOffset);
+  const periodEndIso = addDays(today, originOffset + windowDays - 1);
+
+  // Focus hero computed copy
+  const priorityOverdueDays =
+    priorityTask?.due_date && priorityTask.due_date < today
+      ? Math.abs(diffDays(today, priorityTask.due_date))
+      : 0;
+  const priorityBlocked =
+    Boolean(priorityTask) &&
+    (priorityTask!.progress_status === 'blocked' || Boolean(priorityTask!.blocker));
+  const priorityDueToday = Boolean(priorityTask?.due_date && priorityTask.due_date === today);
+  const prioritySubDone = prioritySubtasks.filter((s) => s.completed).length;
+
+  const projectOverdueDays =
+    !projectCompleted && project.deadline && project.deadline < today
+      ? Math.abs(diffDays(today, project.deadline))
+      : 0;
+
+  return (
+    <div className="pm-duet-outer">
+      <div
+        id="pm-duet"
+        ref={rootRef}
+        lang="zh-Hant"
+        className={`${ganttOpen ? '' : 'closed'} ${quietMode ? 'quiet-mode' : ''}`}
+      >
+        <div className="surface">
+          {/* ===== Top Bar (.bar-top) ===== */}
+          <div className="bar-top">
+            <button
+              ref={projectsBtnRef}
+              type="button"
+              className="crumb"
+              aria-expanded={projectsOpen}
+              aria-label="我的專案"
+              aria-controls="pm-which"
+              onClick={() => setProjectsOpen((p) => !p)}
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect width="18" height="18" x="3" y="3" rx="2" />
+                <path d="M9 3v18" />
+              </svg>
+              <span className="t">我的專案</span>
+            </button>
+
+            {projectsOpen && (
+              <div className="projects float" id="pm-which" ref={projectsMenuRef}>
+                {switcherProjects.map((sp) => {
+                  const chosen = sp.id === project.id;
+                  return (
+                    <button
+                      key={sp.id}
+                      type="button"
+                      className={chosen ? 'chosen' : ''}
+                      onClick={() => {
+                        setProjectsOpen(false);
+                        if (!chosen) {
+                          router.push(sp.planned ? `/project/${sp.id}` : `/project/${sp.id}/plan`);
+                        }
+                      }}
+                    >
+                      {chosen ? (
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M20 6 9 17l-5-5" />
+                        </svg>
+                      ) : (
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8" />
+                          <path d="M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+                        </svg>
+                      )}
+                      {sp.name || '未命名專案'}
+                      <span>
+                        {!sp.planned ? '草稿' : sp.deadline ? formatMD(sp.deadline) : ''}
+                      </span>
+                    </button>
+                  );
+                })}
+                <div className="projects-menu-sep" />
+                {isPm ? (
+                  <>
+                    <button type="button" onClick={() => router.push('/')}>
+                      回到專案總覽列表
+                    </button>
+                    <button type="button" onClick={() => router.push('/plan/new')}>
+                      ＋ 建立新專案
+                    </button>
+                  </>
+                ) : (
+                  <button type="button" onClick={() => router.push('/')}>
+                    前往 Google 登入／分享碼頁
+                  </button>
+                )}
+              </div>
+            )}
+
+            <svg className="sep" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="m9 18 6-6-6-6" />
+            </svg>
+            <span className="name" data-testid="project-title">
+              {project.name}
+            </span>
+
+            {/* Search + Lookup Popover */}
+            <div className="find" ref={findWrapRef}>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="m21 21-4.34-4.34" />
+                <circle cx="11" cy="11" r="8" />
+              </svg>
+              <input
+                ref={searchInputRef}
+                type="text"
+                autoComplete="off"
+                aria-label="搜尋任務、負責人或狀態"
+                data-testid="split-search-input"
+                placeholder="搜尋任務、負責人或狀態"
+                value={searchQuery}
+                onFocus={() => {
+                  if (!searchQuery.trim()) setSuggestOpen(true);
+                }}
+                onClick={() => {
+                  if (!searchQuery.trim()) setSuggestOpen(true);
+                }}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSearchQuery(val);
+                  if (!val.trim()) {
+                    setSuggestOpen(true);
+                    if (!manualRange) setOriginOffset(windowDays === 10 ? -3 : -4);
+                  } else {
+                    applySearch(val);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') setSuggestOpen(false);
+                  if (e.key === 'Escape') {
+                    setSearchQuery('');
+                    setSuggestOpen(false);
+                    searchInputRef.current?.blur();
+                  }
+                }}
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  className="clear icon"
+                  aria-label="清除搜尋"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setSuggestOpen(false);
+                  }}
+                >
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M18 6 6 18" />
+                    <path d="m6 6 12 12" />
+                  </svg>
+                </button>
+              )}
+
+              {suggestOpen && !searchQuery.trim() && (
+                <div className="lookup float">
+                  <div className="ex">快速尋找</div>
+                  {[
+                    ['我負責的', 'user'],
+                    ['逾期', 'clock'],
+                    ['卡關', 'alert'],
+                    ['本週到期', 'cal'],
+                    ['未分配', 'plus'],
+                  ].map(([term]) => (
+                    <button key={term} type="button" onClick={() => applySearch(term)}>
+                      {term}
+                    </button>
+                  ))}
+                  <div className="ex guidance">
+                    也可以輸入任務名稱、夥伴姓名或日期，例如 1/1。
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              className="helpkey"
+              aria-pressed={!quietMode}
+              onClick={() => setQuietMode((q) => !q)}
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M12 7v14" />
+                <path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z" />
+              </svg>
+              <span>{quietMode ? '顯示引導' : '收起引導'}</span>
+            </button>
+
+            {isPm && (
+              <div className="bar-top-pm-actions">
+                <button
+                  type="button"
+                  className="helpkey"
+                  data-testid="open-member-mgmt-btn"
+                  onClick={onOpenMemberDrawer}
+                >
+                  <span>成員與分享</span>
+                </button>
+                <button
+                  type="button"
+                  className="helpkey"
+                  onClick={() => router.push(`/project/${project.id}/plan`)}
+                >
+                  <span>編輯規劃</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* ===== Focus Hero (.focus) ===== */}
+          <section className="contentarea">
+            <div className="focus" data-testid="focus-hero">
+              <div>
+                <div className="focusline">
+                  <b
+                    className={`inline ${
+                      priorityOverdueDays > 0 || priorityBlocked ? 'urgent' : 'positive'
+                    }`}
+                  >
+                    {priorityOverdueDays > 0 ? (
+                      <>
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <circle cx="12" cy="12" r="10" />
+                          <line x1="12" x2="12" y1="8" y2="12" />
+                          <line x1="12" x2="12.01" y1="16" y2="16" />
+                        </svg>
+                        <span className="focuslabel">已逾期 {priorityOverdueDays} 天</span>
+                      </>
+                    ) : priorityBlocked ? (
+                      <>
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <circle cx="12" cy="12" r="10" />
+                          <line x1="12" x2="12" y1="8" y2="12" />
+                          <line x1="12" x2="12.01" y1="16" y2="16" />
+                        </svg>
+                        <span className="focuslabel">卡關待協助</span>
+                      </>
+                    ) : priorityDueToday ? (
+                      <span className="focuslabel">今天到期</span>
+                    ) : priorityTask ? (
+                      <span className="focuslabel">
+                        {priorityTask.due_date
+                          ? `下一到期 ${formatMD(priorityTask.due_date)}`
+                          : '進行中'}
+                      </span>
+                    ) : (
+                      <span className="focuslabel">目前無待辦任務</span>
+                    )}
+                  </b>
+                  <span> · 今天 {formatMDW(today)}</span>
+                  {project.deadline && (
+                    <span>
+                      {projectOverdueDays > 0
+                        ? ` · 專案已逾期 ${projectOverdueDays} 天（原 ${formatMD(project.deadline)}）`
+                        : ` · ${formatMD(project.deadline)} ${project.deadline_label || '專案截止'}`}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="focus-ms-btn"
+                    data-testid="open-milestone-overview-btn"
+                    onClick={onOpenMilestoneOverview}
+                  >
+                    已驗收 {acceptedMiles}/{totalMiles} 里程碑 ›
+                  </button>
+                  {saveState === 'saving' && <span className="focus-save">· 儲存中...</span>}
+                  {saveState === 'saved' && <span className="focus-save ok">· 已儲存</span>}
+                  {saveState === 'error' && <span className="focus-save err">· 儲存失敗</span>}
+                </div>
+
+                <div className="f-title" role="heading" aria-level={2}>
+                  {priorityTask
+                    ? priorityOverdueDays > 0
+                      ? `先確認「${priorityTask.title}」能不能交`
+                      : priorityBlocked
+                        ? `先處理卡關：「${priorityTask.title}」`
+                        : `先處理：${priorityTask.title}`
+                    : project.weekly_goal || '所有任務都已完成！'}
+                </div>
+
+                <div className="f-tip guidance">
+                  {priorityTask ? (
+                    prioritySubtasks.length > 0 ? (
+                      <>
+                        核對 {prioritySubtasks.length - prioritySubDone > 0 ? `${prioritySubtasks.length - prioritySubDone} 項待確認檢核` : '所有檢核已勾選'}
+                        {priorityTask.milestone_id && milestoneMap.get(priorityTask.milestone_id)?.cr
+                          ? `（驗收條件：${milestoneMap.get(priorityTask.milestone_id)!.cr}）`
+                          : '。來不及交，可以先試排新日期。'}
+                      </>
+                    ) : priorityTask.blocker ? (
+                      <>卡關說明：{priorityTask.blocker}</>
+                    ) : (
+                      <>
+                        負責人：{formatOwnerLabel(priorityTask).short}
+                        {priorityTask.milestone_id && milestoneMap.get(priorityTask.milestone_id)?.cr
+                          ? ` · 要交的成果：${milestoneMap.get(priorityTask.milestone_id)!.cr}`
+                          : ' · 點右側開啟任務詳情或直接在清單試排日期。'}
+                      </>
+                    )
+                  ) : (
+                    '可點擊上方「已驗收里程碑」進行最終驗收，或下方新增下一階段工作。'
+                  )}
+                </div>
+              </div>
+
+              {priorityTask ? (
+                prioritySubtasks.length > 0 ? (
+                  <button
+                    type="button"
+                    className="solid inspect"
+                    aria-expanded={reviewOpen}
+                    aria-controls="pm-check"
+                    onClick={() => setReviewOpen((r) => !r)}
+                  >
+                    <span>
+                      {reviewOpen
+                        ? `收起檢核 ${prioritySubDone}/${prioritySubtasks.length}`
+                        : `查看檢核 ${prioritySubDone}/${prioritySubtasks.length}`}
+                    </span>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M5 12h14" />
+                      <path d="m12 5 7 7-7 7" />
+                    </svg>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="solid inspect"
+                    onClick={() => onInspectTask(priorityTask)}
+                  >
+                    <span>查看詳情與回報</span>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M5 12h14" />
+                      <path d="m12 5 7 7-7 7" />
+                    </svg>
+                  </button>
+                )
+              ) : (
+                isPm && (
+                  <button
+                    type="button"
+                    className="solid inspect"
+                    onClick={() => setAddOpen(true)}
+                  >
+                    <span>＋ 新增一件工作</span>
+                  </button>
+                )
+              )}
+            </div>
+
+            {/* Inline Quick Checklist (.review) */}
+            {priorityTask && reviewOpen && (
+              <div className="review" id="pm-check">
+                {prioritySubtasks.map((st) => (
+                  <label key={st.id}>
+                    <input
+                      type="checkbox"
+                      checked={st.completed}
+                      onChange={() => void onToggleSubtask(st)}
+                    />
+                    <span>{st.title}</span>
+                  </label>
+                ))}
+                <div className="inline">
+                  <button
+                    type="button"
+                    className="solid submit"
+                    onClick={() => onTriggerDeliver(priorityTask)}
+                  >
+                    確認完成並交付
+                  </button>
+                  {isPm && (
+                    <button
+                      type="button"
+                      className="reschedule"
+                      onClick={() => handleOpenPriorityInSplit(priorityTask)}
+                    >
+                      試排新日期
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onInspectTask(priorityTask)}
+                  >
+                    開啟完整詳情（留言／卡關）
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* ===== Utility Bar (.utility) ===== */}
+            <div className="utility">
+              <div className="text-no" aria-live="polite">
+                待辦<small className="total">{activeSubsetCount}</small>
+              </div>
+              {actorMemberId && (
+                <label className="mine" data-testid="only-mine-toggle">
+                  <input
+                    type="checkbox"
+                    checked={onlyMine}
+                    onChange={(e) => setOnlyMine(e.target.checked)}
+                  />
+                  只看我的
+                </label>
+              )}
+              {isPm && (
+                <button
+                  type="button"
+                  className="inline-add-btn"
+                  data-testid="inline-add-task-toggle"
+                  onClick={() => setAddOpen((a) => !a)}
+                >
+                  {addOpen ? '收起新增' : '＋ 新增工作'}
+                </button>
+              )}
+
+              <div className="period">
+                <button
+                  type="button"
+                  className="icon back"
+                  aria-label="往前一週"
+                  onClick={() => {
+                    setManualRange(true);
+                    setOriginOffset((o) => clamp(o - 7, -60, 120));
+                  }}
+                >
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="m15 18-6-6 6-6" />
+                  </svg>
+                </button>
+                <span className="periodtext">
+                  {formatMD(periodStartIso)} – {formatMD(periodEndIso)}
+                </span>
+                <button
+                  type="button"
+                  className="icon forward"
+                  aria-label="往後一週"
+                  onClick={() => {
+                    setManualRange(true);
+                    setOriginOffset((o) => clamp(o + 7, -60, 120));
+                  }}
+                >
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="m9 18 6-6-6-6" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  className="tod"
+                  onClick={() => {
+                    setManualRange(false);
+                    setOriginOffset(windowDays === 10 ? -3 : -4);
+                  }}
+                >
+                  今天
+                </button>
+              </div>
+
+              <button
+                type="button"
+                className="toggle"
+                aria-expanded={ganttOpen}
+                data-testid="toggle-gantt-btn"
+                onClick={() => toggleGanttOpen(!ganttOpen)}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M6 5h12" />
+                  <path d="M4 12h10" />
+                  <path d="M12 19h8" />
+                </svg>
+                <span>{ganttOpen ? '收起甘特圖' : '展開甘特圖'}</span>
+              </button>
+            </div>
+
+            {/* Inline quick-add bar (preserves active filter/search) */}
+            {isPm && addOpen && (
+              <form
+                className="inline-add-bar"
+                data-testid="inline-add-task-form"
+                onSubmit={(e) => void handleSubmitInlineAdd(e)}
+              >
+                <input
+                  className="inline-add-input"
+                  data-testid="inline-add-task-title"
+                  value={addTitle}
+                  onChange={(e) => setAddTitle(e.target.value)}
+                  placeholder="輸入一件要交辦的工作名稱..."
+                  required
+                />
+                <input
+                  type="date"
+                  className="inline-add-date"
+                  aria-label="截止日"
+                  value={addDueDate}
+                  onChange={(e) => setAddDueDate(e.target.value)}
+                />
+                <select
+                  className="inline-add-sel"
+                  aria-label="負責人"
+                  value={addAssigneeId}
+                  onChange={(e) => setAddAssigneeId(e.target.value)}
+                >
+                  <option value="">未分配負責人</option>
+                  {snapshot.assignees.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {formatShortMemberName(a.display_name)}
+                    </option>
+                  ))}
+                </select>
+                {validMilestones.length > 0 && (
+                  <select
+                    className="inline-add-sel"
+                    aria-label="歸屬里程碑"
+                    value={addMilestoneId}
+                    onChange={(e) => setAddMilestoneId(e.target.value)}
+                  >
+                    <option value="">不綁定里程碑</option>
+                    {validMilestones.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="submit"
+                  className="solid"
+                  style={{ minHeight: 34, padding: '4px 14px' }}
+                  disabled={addingTask || !addTitle.trim()}
+                >
+                  {addingTask ? '新增中...' : '新增'}
+                </button>
+              </form>
+            )}
+
+            {/* Undo Receipt Bar (.receipt) */}
+            {receiptUndo && (
+              <div className="receipt" data-testid="split-receipt-bar">
+                <span aria-live="polite">{receiptUndo.message}</span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    type="button"
+                    onClick={() => void onUndoReceipt(receiptUndo)}
+                  >
+                    復原
+                  </button>
+                  <button type="button" onClick={onDismissReceipt}>
+                    關閉
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* ===== Split Sheet (.sheet) ===== */}
+            <div
+              className={`sheet ${resizing ? 'resizing' : ''}`}
+              ref={sheetRef}
+              style={
+                {
+                  '--cut': `${clamp(split, boundsLo, boundsHi) * 100}%`,
+                  '--nd': windowDays,
+                  '--tx': todayStripeOffset,
+                } as React.CSSProperties
+              }
+            >
+              {/* Header row */}
+              <div className="srow head">
+                <div className="left">
+                  <div className="cell">
+                    <span>任務名稱</span>
+                    <span className="owner">負責人</span>
+                    <span className="state">狀態</span>
+                    <span className="datecell">截止日</span>
+                  </div>
+                </div>
+                <div
+                  className="time axis"
+                  ref={axisRef}
+                  style={{ '--nd': windowDays } as React.CSSProperties}
+                >
+                  {axisDays.map((d) => (
+                    <span
+                      key={d.iso}
+                      aria-label={formatMD(d.iso)}
+                      className={`${d.isNow ? 'now ' : d.isWeekend ? 'weekend ' : ''}${
+                        d.visible ? '' : 'muteday'
+                      }`}
+                    >
+                      <span style={d.isMonthFirst ? { whiteSpace: 'nowrap' } : undefined}>
+                        {d.topLabel}
+                      </span>
+                      <b>{d.dayNum}</b>
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+              {/* Task & Gantt rows */}
+              <div className="rows">
+                {visibleTasks.length === 0 ? (
+                  <div className="empty">
+                    找不到符合的工作。
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOnlyMine(false);
+                        setSearchQuery('');
+                      }}
+                    >
+                      顯示全部任務
+                    </button>
+                  </div>
+                ) : (
+                  GROUPS.map((groupLabel, gi) => {
+                    const chunk = visibleTasks
+                      .filter((t) => sectionFor(t) === gi)
+                      .slice()
+                      .sort((a, b) => {
+                        const ad = a.due_date || '9999-12-31';
+                        const bd = b.due_date || '9999-12-31';
+                        if (ad !== bd) return ad < bd ? -1 : 1;
+                        return a.title.localeCompare(b.title, 'zh-Hant');
+                      });
+
+                    if (chunk.length === 0) return null;
+                    const isFolded = effectiveFolded(gi);
+
+                    return (
+                      <div key={groupLabel}>
+                        <div className="srow group">
+                          <div className="left">
+                            <button
+                              type="button"
+                              aria-expanded={!isFolded}
+                              onClick={() =>
+                                setFoldedGroups((prev) => ({ ...prev, [gi]: !isFolded }))
+                              }
+                            >
+                              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                <path d="m6 9 6 6 6-6" />
+                              </svg>
+                              {groupLabel} <span className="qty">{chunk.length}</span>
+                            </button>
+                          </div>
+                          <div
+                            className="time"
+                            style={{ '--unit': `calc(100% / ${windowDays})` } as React.CSSProperties}
+                          >
+                            {showTodayStripe && (
+                              <div
+                                className="stripe"
+                                style={{ '--tx': todayStripeOffset } as React.CSSProperties}
+                              />
+                            )}
+                            {monthEdgeOffsets.map((mOff) => (
+                              <div
+                                key={mOff}
+                                className="month-edge"
+                                style={{ '--jan': mOff } as React.CSSProperties}
+                              />
+                            ))}
+                          </div>
+                        </div>
+
+                        {!isFolded &&
+                          chunk.map((task) => {
+                            const { startIso, dueIso, hasDates } = effectiveDates(task);
+                            const isSelected = selectedTaskId === task.id;
+                            const isPendingPreview =
+                              isSelected &&
+                              Boolean(previewDueDate) &&
+                              previewDueDate !== (task.due_date || today);
+                            const isDone = task.progress_status === 'done';
+                            const isBlocked =
+                              (task.progress_status === 'blocked' || Boolean(task.blocker)) &&
+                              !isDone;
+                            const isLate = !isDone && Boolean(task.due_date) && dueIso < today;
+                            const isWorking = task.progress_status === 'in_progress';
+                            const owner = formatOwnerLabel(task);
+                            const stLabel = statusLabelFor(task, dueIso);
+
+                            const startOffset = diffDays(today, startIso);
+                            const dueOffset = diffDays(today, dueIso);
+                            const clippedLeft = startOffset < originOffset;
+                            const clippedRight = dueOffset >= originOffset + windowDays;
+                            const completelyBefore = dueOffset < originOffset;
+                            const completelyAfter = startOffset >= originOffset + windowDays;
+                            const visLeft = Math.max(originOffset, startOffset);
+                            const visRight = Math.min(dueOffset, originOffset + windowDays - 1);
+
+                            const barClass = `spanbar ${
+                              isPendingPreview
+                                ? 'pending'
+                                : isDone
+                                  ? 'done'
+                                  : isLate || isBlocked
+                                    ? 'past'
+                                    : isWorking
+                                      ? 'ongoing'
+                                      : startOffset > 6
+                                        ? 'later'
+                                        : ''
+                            }${clippedLeft ? ' clipped' : ''}${clippedRight ? ' endcut' : ''}`;
+
+                            // Inline editor risk calculation
+                            const previewDateVal = previewDueDate || task.due_date || today;
+                            const hasDateChange =
+                              Boolean(previewDueDate) &&
+                              previewDueDate !== (task.due_date || '');
+                            const linkedMs = task.milestone_id
+                              ? milestoneMap.get(task.milestone_id)
+                              : undefined;
+                            const msOverDays =
+                              linkedMs?.date && previewDateVal > linkedMs.date
+                                ? diffDays(linkedMs.date, previewDateVal)
+                                : 0;
+                            const deadlineOverDays =
+                              project.deadline && previewDateVal > project.deadline
+                                ? diffDays(project.deadline, previewDateVal)
+                                : 0;
+                            const previewOverdueDays =
+                              !isDone && previewDateVal < today
+                                ? Math.abs(diffDays(today, previewDateVal))
+                                : 0;
+                            const downstreamCount = getSuccessors(task.id, dependencies).length;
+                            const cascadeCheck = hasDateChange
+                              ? computeCascadeImpact({
+                                  changedTaskId: task.id,
+                                  newStartDate: startIso,
+                                  newDueDate: previewDateVal,
+                                  tasks: snapshot.tasks,
+                                  dependencies,
+                                  milestones: validMilestones,
+                                  projectDeadline: project.deadline,
+                                  projectDeadlineLabel: project.deadline_label || '專案截止日',
+                                  assigneeMap,
+                                  taskAssignees,
+                                })
+                              : null;
+
+                            return (
+                              <div key={task.id}>
+                                <div
+                                  data-id={task.id}
+                                  data-testid={`task-row-${task.id}`}
+                                  className={`srow taskrow${isLate || isBlocked ? ' late' : ''}${
+                                    isSelected ? ' selected' : ''
+                                  }`}
+                                >
+                                  <div className="left">
+                                    <button
+                                      type="button"
+                                      className="cell"
+                                      aria-expanded={isSelected}
+                                      onClick={() => {
+                                        if (isSelected) {
+                                          setSelectedTaskId(null);
+                                          setPreviewDueDate(null);
+                                        } else {
+                                          setSelectedTaskId(task.id);
+                                          setPreviewDueDate(null);
+                                        }
+                                      }}
+                                    >
+                                      <span
+                                        className={`taskname ${
+                                          isDone
+                                            ? 'done'
+                                            : isLate || isBlocked
+                                              ? 'hot'
+                                              : isWorking
+                                                ? 'doing'
+                                                : ''
+                                        }`}
+                                      >
+                                        {isDone ? (
+                                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                            <circle cx="12" cy="12" r="10" />
+                                            <path d="m9 12 2 2 4-4" />
+                                          </svg>
+                                        ) : isLate || isBlocked ? (
+                                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                            <circle cx="12" cy="12" r="10" />
+                                            <line x1="12" x2="12" y1="8" y2="12" />
+                                            <line x1="12" x2="12.01" y1="16" y2="16" />
+                                          </svg>
+                                        ) : isWorking ? (
+                                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                            <circle cx="12" cy="12" r="10" />
+                                            <circle cx="12" cy="12" r="1" />
+                                          </svg>
+                                        ) : (
+                                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                            <circle cx="12" cy="12" r="10" />
+                                          </svg>
+                                        )}
+                                        <span>{task.title}</span>
+                                      </span>
+
+                                      <span className="owner" title={owner.full}>
+                                        {!owner.unassigned && (
+                                          <span className="row-avatar">{owner.initial}</span>
+                                        )}
+                                        {owner.short}
+                                      </span>
+
+                                      <span
+                                        className={`state ${
+                                          isLate || isBlocked ? 'over' : isWorking ? 'work' : ''
+                                        }`}
+                                      >
+                                        {stLabel}
+                                      </span>
+
+                                      <span className={`datecell ${isLate ? 'late' : ''}`}>
+                                        <span className={`dd${isPendingPreview ? ' proposed' : ''}`}>
+                                          {task.due_date || isPendingPreview
+                                            ? formatMD(dueIso)
+                                            : '未排'}
+                                        </span>
+                                      </span>
+                                    </button>
+                                  </div>
+
+                                  <div
+                                    className="time track"
+                                    style={
+                                      {
+                                        '--unit': `calc(100% / ${windowDays})`,
+                                        '--s': visLeft - originOffset,
+                                        '--end': visRight - originOffset + 1,
+                                        '--len': Math.max(1, visRight - visLeft + 1),
+                                      } as React.CSSProperties
+                                    }
+                                  >
+                                    {showTodayStripe && (
+                                      <div
+                                        className="stripe"
+                                        style={{ '--tx': todayStripeOffset } as React.CSSProperties}
+                                      />
+                                    )}
+                                    {monthEdgeOffsets.map((mOff) => (
+                                      <div
+                                        key={mOff}
+                                        className="month-edge"
+                                        style={{ '--jan': mOff } as React.CSSProperties}
+                                      />
+                                    ))}
+
+                                    {!hasDates ? (
+                                      <button
+                                        type="button"
+                                        className="outside after"
+                                        onClick={() => onInspectTask(task)}
+                                      >
+                                        設定日期 ›
+                                      </button>
+                                    ) : completelyBefore || completelyAfter ? (
+                                      <button
+                                        type="button"
+                                        className={`outside ${completelyBefore ? 'before' : 'after'}`}
+                                        onClick={() => showDateInGantt(dueIso)}
+                                      >
+                                        {completelyBefore
+                                          ? `‹ ${formatMD(dueIso)}`
+                                          : `${formatMD(dueIso)} ›`}
+                                      </button>
+                                    ) : (
+                                      <>
+                                        <span className={barClass} />
+                                        {isPm && !isDone && !clippedRight && (
+                                          <button
+                                            type="button"
+                                            className={`stretch${isPendingPreview ? ' pending' : ''}`}
+                                            aria-label={`${task.title}，截止 ${formatMD(dueIso)}。拖曳調整截止日`}
+                                            onPointerDown={(ev) => {
+                                              const tr = ev.currentTarget.parentElement as HTMLDivElement;
+                                              handleStretchPointerDown(ev, task, tr);
+                                            }}
+                                            onKeyDown={(ev) => {
+                                              if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+                                                ev.preventDefault();
+                                                setSelectedTaskId(task.id);
+                                                const cur = previewDueDate || task.due_date || today;
+                                                setPreviewDueDate(
+                                                  addDays(cur, ev.key === 'ArrowRight' ? 1 : -1)
+                                                );
+                                              }
+                                            }}
+                                          />
+                                        )}
+                                        {dragFlight?.taskId === task.id && (
+                                          <span className="flight">
+                                            {formatMD(dragFlight.dateIso)}
+                                          </span>
+                                        )}
+                                        {clippedRight && !isDone && (
+                                          <button
+                                            type="button"
+                                            className="outside after"
+                                            style={{ zIndex: 1, background: 'var(--paper)' }}
+                                            onClick={() => showDateInGantt(dueIso)}
+                                          >
+                                            {formatMD(dueIso)} ›
+                                          </button>
+                                        )}
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {/* Inline Quick Reschedule & Inspection Bar (.editor) */}
+                                {isSelected && (
+                                  <div className="editor" data-testid={`inline-editor-${task.id}`}>
+                                    <div className="read" aria-live="polite">
+                                      <strong>
+                                        {hasDateChange
+                                          ? `${task.due_date ? formatMD(task.due_date) : '未定'} → ${formatMD(previewDateVal)}　${task.title}`
+                                          : `${owner.short}　·　${
+                                              task.start_date ? formatMD(task.start_date) : '未定'
+                                            } – ${
+                                              task.due_date ? formatMD(task.due_date) : '未定'
+                                            }　·　${stLabel}`}
+                                      </strong>
+                                      <div
+                                        className={`impact${
+                                          msOverDays > 0 || deadlineOverDays > 0 || previewOverdueDays > 0
+                                            ? ' danger'
+                                            : ''
+                                        }`}
+                                      >
+                                        {msOverDays > 0 ? (
+                                          <>
+                                            比里程碑「{linkedMs?.name}」晚 {msOverDays} 天。
+                                          </>
+                                        ) : linkedMs?.date ? (
+                                          <>
+                                            「{linkedMs.name}」預定 {formatMD(linkedMs.date)} 驗收。
+                                          </>
+                                        ) : null}
+                                        {deadlineOverDays > 0 && (
+                                          <>也會超過專案截止日 {deadlineOverDays} 天。</>
+                                        )}
+                                        {hasDateChange && (
+                                          <>
+                                            {cascadeCheck && cascadeCheck.impactedTasks.length > 0
+                                              ? `將連動影響 ${cascadeCheck.impactedTasks.length} 項後續任務。`
+                                              : downstreamCount === 0
+                                                ? '目前沒有會被連帶延誤的後續任務。'
+                                                : '未卡住後續相依任務。'}
+                                          </>
+                                        )}
+                                        {previewOverdueDays > 0 && (
+                                          <>已逾期 {previewOverdueDays} 天。</>
+                                        )}
+                                      </div>
+                                    </div>
+
+                                    <div className="edit-actions">
+                                      {isPm && !isDone && (
+                                        <input
+                                          type="date"
+                                          className="date-input"
+                                          aria-label="調整截止日"
+                                          value={previewDateVal}
+                                          onChange={(e) => {
+                                            if (!e.target.value) return;
+                                            setPreviewDueDate(e.target.value);
+                                            showDateInGantt(e.target.value);
+                                          }}
+                                        />
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => onInspectTask(task)}
+                                      >
+                                        詳情與檢核 ›
+                                      </button>
+                                      {isPm && isLate && (
+                                        <button
+                                          type="button"
+                                          onClick={() => onOpenDelayRescue(task)}
+                                        >
+                                          Delay 急救
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setSelectedTaskId(null);
+                                          setPreviewDueDate(null);
+                                        }}
+                                      >
+                                        {hasDateChange ? '取消' : '關閉'}
+                                      </button>
+                                      {isPm && hasDateChange && (
+                                        <button
+                                          type="button"
+                                          className="solid commit"
+                                          disabled={saveState === 'saving'}
+                                          onClick={() => {
+                                            const nextDue = previewDateVal;
+                                            setSelectedTaskId(null);
+                                            setPreviewDueDate(null);
+                                            void onQuickSaveDates(task, task.start_date, nextDue);
+                                          }}
+                                        >
+                                          確認改期
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Draggable Split Seam */}
+              <button
+                ref={seamRef}
+                type="button"
+                className="seam"
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="調整清單與甘特圖比例，拖曳或按左右方向鍵，按 Enter 收合"
+                aria-valuemin={Math.round(boundsLo * 100)}
+                aria-valuemax={Math.round(boundsHi * 100)}
+                aria-valuenow={ganttOpen ? splitPct : 100}
+                onPointerDown={handleSeamPointerDown}
+                onKeyDown={handleSeamKeyDown}
+                onClick={(e) => {
+                  if (e.detail === 0) toggleGanttOpen(!ganttOpen);
+                }}
+              >
+                <span className="grip">
+                  <svg className="dragmark" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <circle cx="9" cy="12" r="1" />
+                    <circle cx="9" cy="5" r="1" />
+                    <circle cx="9" cy="19" r="1" />
+                    <circle cx="15" cy="12" r="1" />
+                    <circle cx="15" cy="5" r="1" />
+                    <circle cx="15" cy="19" r="1" />
+                  </svg>
+                  <svg className="openmark" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="m11 17-5-5 5-5" />
+                    <path d="m18 17-5-5 5-5" />
+                  </svg>
+                  <em>甘特圖</em>
+                </span>
+                <span className="split-meter">
+                  {ganttOpen ? `${splitPct} / ${100 - splitPct}` : '只看清單'}
+                </span>
+              </button>
+            </div>
+
+            {/* Footer Legend (.foot) */}
+            <div className="foot">
+              <span className="key">逾期／卡關</span>
+              <span className="key">進行中</span>
+              <span className="key">待開始</span>
+              <span className="hint guidance">
+                {ganttOpen
+                  ? '拖曳中線調整比例，點擊任務可檢視詳情，拉動色條右端試排截止日。'
+                  : '把右側「甘特圖」往左拉，就能對照每一項任務的時間。'}
+              </span>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}
