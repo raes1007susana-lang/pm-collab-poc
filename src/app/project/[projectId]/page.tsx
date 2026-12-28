@@ -1685,6 +1685,7 @@ export default function ProjectHomePage() {
         onInspectTask={(task) => setOpenTaskId(task.id)}
         onOpenDelayRescue={(task) => setRescueTask(task)}
         onTriggerDeliver={(task) => setPendingDeliveryTaskId(task.id)}
+        onReopenTask={(task) => void submitTaskFieldPatch(task, 'progress_status', 'todo')}
         onToggleSubtask={(st) => void handleToggleSubtask(st)}
         onQuickSaveDates={(task, sDate, dDate) =>
           void handleQuickSaveDates(task, sDate, dDate)

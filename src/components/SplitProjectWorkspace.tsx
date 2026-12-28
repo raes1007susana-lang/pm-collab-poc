@@ -49,6 +49,7 @@ export interface SplitProjectWorkspaceProps {
   onInspectTask: (task: TaskRecord) => void;
   onOpenDelayRescue: (task: TaskRecord) => void;
   onTriggerDeliver: (task: TaskRecord) => void;
+  onReopenTask: (task: TaskRecord) => Promise<void> | void;
   onToggleSubtask: (subtask: SubtaskRecord) => Promise<void> | void;
   onQuickSaveDates: (
     task: TaskRecord,
@@ -64,13 +65,6 @@ export interface SplitProjectWorkspaceProps {
   onOpenMemberDrawer: () => void;
   onOpenMilestoneOverview: () => void;
 }
-
-const STATUS_LABELS: Record<ProgressStatus, string> = {
-  todo: '待開始',
-  in_progress: '進行中',
-  blocked: '卡關中',
-  done: '已完成',
-};
 
 const GROUPS = ['本週與逾期', '下週', '之後', '已完成'] as const;
 const WEEKDAY_ZH = ['日', '一', '二', '三', '四', '五', '六'];
@@ -95,6 +89,7 @@ export function SplitProjectWorkspace({
   onInspectTask,
   onOpenDelayRescue,
   onTriggerDeliver,
+  onReopenTask,
   onToggleSubtask,
   onQuickSaveDates,
   onCreateInlineTask,
@@ -126,10 +121,14 @@ export function SplitProjectWorkspace({
     () => new Map<string, string>(snapshot.assignees.map((a) => [a.id, a.display_name])),
     [snapshot.assignees]
   );
+  const nonPmCount = useMemo(
+    () => (snapshot.members ?? []).filter((m) => m.role === 'member').length,
+    [snapshot.members]
+  );
 
   // Split view UI state
-  const [split, setSplit] = useState<number>(0.46);
-  const [rememberSplit, setRememberSplit] = useState<number>(0.46);
+  const [split, setSplit] = useState<number>(0.48);
+  const [rememberSplit, setRememberSplit] = useState<number>(0.48);
   const [ganttOpen, setGanttOpen] = useState<boolean>(true);
   const [quietMode, setQuietMode] = useState<boolean>(false);
   const [windowDays, setWindowDays] = useState<number>(16);
@@ -305,7 +304,6 @@ export function SplitProjectWorkspace({
       const isBlocked = t.progress_status === 'blocked' || Boolean(t.blocker);
       const isDueToday = Boolean(t.due_date && t.due_date === today);
       const urgency = isOverdue ? 0 : isBlocked ? 1 : isDueToday ? 2 : t.progress_status === 'in_progress' ? 3 : 4;
-      // For members, prefer mine first; for PM, prefer global urgency first
       const firstKey = isPm ? urgency : mineRank * 10 + urgency;
       return [firstKey, urgency, t.due_date || '9999-12-31'];
     };
@@ -406,7 +404,6 @@ export function SplitProjectWorkspace({
     };
   }, []);
 
-  // Auto-unfold everything while searching or onlyMine active
   const effectiveFolded = useCallback(
     (gi: number): boolean => {
       if (searchQuery.trim()) return false;
@@ -416,7 +413,6 @@ export function SplitProjectWorkspace({
     [foldedGroups, onlyMine, searchQuery]
   );
 
-  // Pan Gantt window cleanly to show a target ISO date
   const showDateInGantt = useCallback(
     (targetIso: string) => {
       const delta = diffDays(today, targetIso);
@@ -443,7 +439,6 @@ export function SplitProjectWorkspace({
     [ganttOpen, rememberSplit, split]
   );
 
-  // Seam drag resize
   const handleSeamPointerDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
     if (e.button !== 0 || !e.isPrimary) return;
     e.preventDefault();
@@ -543,7 +538,6 @@ export function SplitProjectWorkspace({
     setRememberSplit(next);
   };
 
-  // Drag right edge of Gantt spanbar to preview new due date
   const handleStretchPointerDown = (
     e: ReactPointerEvent<HTMLButtonElement>,
     task: TaskRecord,
@@ -600,7 +594,6 @@ export function SplitProjectWorkspace({
     cap.onlostpointercapture = () => onStop(false);
   };
 
-  // Axis days & month edges
   const axisDays = useMemo(() => {
     const stride = axisWidth / windowDays >= 17 ? 1 : axisWidth / windowDays >= 12 ? 2 : 3;
     const list: Array<{
@@ -731,7 +724,6 @@ export function SplitProjectWorkspace({
   const periodStartIso = addDays(today, originOffset);
   const periodEndIso = addDays(today, originOffset + windowDays - 1);
 
-  // Focus hero computed copy
   const priorityOverdueDays =
     priorityTask?.due_date && priorityTask.due_date < today
       ? Math.abs(diffDays(today, priorityTask.due_date))
@@ -761,7 +753,7 @@ export function SplitProjectWorkspace({
             <button
               ref={projectsBtnRef}
               type="button"
-              className="crumb"
+              className="crumb duet-btn-outlined"
               aria-expanded={projectsOpen}
               aria-label="我的專案"
               aria-controls="pm-which"
@@ -771,7 +763,7 @@ export function SplitProjectWorkspace({
                 <rect width="18" height="18" x="3" y="3" rx="2" />
                 <path d="M9 3v18" />
               </svg>
-              <span className="t">我的專案</span>
+              <span className="t">我的專案 ▾</span>
             </button>
 
             {projectsOpen && (
@@ -828,9 +820,9 @@ export function SplitProjectWorkspace({
             <svg className="sep" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="m9 18 6-6-6-6" />
             </svg>
-            <span className="name" data-testid="project-title">
+            <h1 className="name" data-testid="project-title">
               {project.name}
-            </span>
+            </h1>
 
             {/* Search + Lookup Popover */}
             <div className="find" ref={findWrapRef}>
@@ -891,13 +883,7 @@ export function SplitProjectWorkspace({
               {suggestOpen && !searchQuery.trim() && (
                 <div className="lookup float">
                   <div className="ex">快速尋找</div>
-                  {[
-                    ['我負責的', 'user'],
-                    ['逾期', 'clock'],
-                    ['卡關', 'alert'],
-                    ['本週到期', 'cal'],
-                    ['未分配', 'plus'],
-                  ].map(([term]) => (
+                  {['我負責的', '逾期', '卡關', '本週到期', '未分配'].map((term) => (
                     <button key={term} type="button" onClick={() => applySearch(term)}>
                       {term}
                     </button>
@@ -911,7 +897,7 @@ export function SplitProjectWorkspace({
 
             <button
               type="button"
-              className="helpkey"
+              className="helpkey duet-btn-subtle"
               aria-pressed={!quietMode}
               onClick={() => setQuietMode((q) => !q)}
             >
@@ -926,15 +912,16 @@ export function SplitProjectWorkspace({
               <div className="bar-top-pm-actions">
                 <button
                   type="button"
-                  className="helpkey"
+                  className="helpkey duet-btn-outlined"
                   data-testid="open-member-mgmt-btn"
+                  title="開啟成員管理與分享碼面板"
                   onClick={onOpenMemberDrawer}
                 >
-                  <span>成員與分享</span>
+                  <span>成員與分享{nonPmCount > 0 ? ` (${nonPmCount})` : ''} ↗</span>
                 </button>
                 <button
                   type="button"
-                  className="helpkey"
+                  className="helpkey duet-btn-outlined"
                   onClick={() => router.push(`/project/${project.id}/plan`)}
                 >
                   <span>編輯規劃</span>
@@ -983,28 +970,29 @@ export function SplitProjectWorkspace({
                       <span className="focuslabel">目前無待辦任務</span>
                     )}
                   </b>
-                  <span> · 今天 {formatMDW(today)}</span>
+                  <span>今天 {formatMDW(today)}</span>
                   {project.deadline && (
                     <span>
                       {projectOverdueDays > 0
-                        ? ` · 專案已逾期 ${projectOverdueDays} 天（原 ${formatMD(project.deadline)}）`
-                        : ` · ${formatMD(project.deadline)} ${project.deadline_label || '專案截止'}`}
+                        ? `· 專案已逾期 ${projectOverdueDays} 天（原 ${formatMD(project.deadline)}）`
+                        : `· ${formatMD(project.deadline)} ${project.deadline_label || '專案截止'}`}
                     </span>
                   )}
                   <button
                     type="button"
                     className="focus-ms-btn"
                     data-testid="open-milestone-overview-btn"
+                    title="開啟右側里程碑總覽與驗收面板"
                     onClick={onOpenMilestoneOverview}
                   >
-                    已驗收 {acceptedMiles}/{totalMiles} 里程碑 ›
+                    里程碑驗收 {acceptedMiles}/{totalMiles} ↗
                   </button>
-                  {saveState === 'saving' && <span className="focus-save">· 儲存中...</span>}
-                  {saveState === 'saved' && <span className="focus-save ok">· 已儲存</span>}
-                  {saveState === 'error' && <span className="focus-save err">· 儲存失敗</span>}
+                  {saveState === 'saving' && <span className="focus-save">儲存中...</span>}
+                  {saveState === 'saved' && <span className="focus-save ok">已儲存</span>}
+                  {saveState === 'error' && <span className="focus-save err">儲存失敗</span>}
                 </div>
 
-                <div className="f-title" role="heading" aria-level={2}>
+                <h2 className="f-title">
                   {priorityTask
                     ? priorityOverdueDays > 0
                       ? `先確認「${priorityTask.title}」能不能交`
@@ -1012,7 +1000,7 @@ export function SplitProjectWorkspace({
                         ? `先處理卡關：「${priorityTask.title}」`
                         : `先處理：${priorityTask.title}`
                     : project.weekly_goal || '所有任務都已完成！'}
-                </div>
+                </h2>
 
                 <div className="f-tip guidance">
                   {priorityTask ? (
@@ -1021,56 +1009,63 @@ export function SplitProjectWorkspace({
                         核對 {prioritySubtasks.length - prioritySubDone > 0 ? `${prioritySubtasks.length - prioritySubDone} 項待確認檢核` : '所有檢核已勾選'}
                         {priorityTask.milestone_id && milestoneMap.get(priorityTask.milestone_id)?.cr
                           ? `（驗收條件：${milestoneMap.get(priorityTask.milestone_id)!.cr}）`
-                          : '。來不及交，可以先試排新日期。'}
+                          : '。點左側清單勾選框即可直接交付，或點擊任務列試排新日期。'}
                       </>
                     ) : priorityTask.blocker ? (
                       <>卡關說明：{priorityTask.blocker}</>
                     ) : (
                       <>
-                        負責人：{formatOwnerLabel(priorityTask).short}
+                        負責人：<strong>{formatOwnerLabel(priorityTask).short}</strong>
                         {priorityTask.milestone_id && milestoneMap.get(priorityTask.milestone_id)?.cr
-                          ? ` · 要交的成果：${milestoneMap.get(priorityTask.milestone_id)!.cr}`
-                          : ' · 點右側開啟任務詳情或直接在清單試排日期。'}
+                          ? ` · 這次要交：${milestoneMap.get(priorityTask.milestone_id)!.cr}`
+                          : ' · 點擊任一任務列的左側勾選框即可「確認交付」，點擊任務名稱可改期或看詳情。'}
                       </>
                     )
                   ) : (
-                    '可點擊上方「已驗收里程碑」進行最終驗收，或下方新增下一階段工作。'
+                    '可點擊上方「里程碑驗收」打開驗收面板，或下方新增下一階段工作。'
                   )}
                 </div>
               </div>
 
               {priorityTask ? (
-                prioritySubtasks.length > 0 ? (
+                <div className="focus-cta-stack">
+                  {prioritySubtasks.length > 0 ? (
+                    <button
+                      type="button"
+                      className="solid inspect"
+                      aria-expanded={reviewOpen}
+                      aria-controls="pm-check"
+                      onClick={() => setReviewOpen((r) => !r)}
+                    >
+                      <span>
+                        {reviewOpen
+                          ? `收起檢核 ${prioritySubDone}/${prioritySubtasks.length}`
+                          : `查看檢核 ${prioritySubDone}/${prioritySubtasks.length}`}
+                      </span>
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <path d="M5 12h14" />
+                        <path d="m12 5 7 7-7 7" />
+                      </svg>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="solid inspect"
+                      data-testid="focus-deliver-btn"
+                      onClick={() => onTriggerDeliver(priorityTask)}
+                    >
+                      <span>確認交付 ✓</span>
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className="solid inspect"
-                    aria-expanded={reviewOpen}
-                    aria-controls="pm-check"
-                    onClick={() => setReviewOpen((r) => !r)}
-                  >
-                    <span>
-                      {reviewOpen
-                        ? `收起檢核 ${prioritySubDone}/${prioritySubtasks.length}`
-                        : `查看檢核 ${prioritySubDone}/${prioritySubtasks.length}`}
-                    </span>
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <path d="M5 12h14" />
-                      <path d="m12 5 7 7-7 7" />
-                    </svg>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="solid inspect"
+                    className="duet-btn-outlined focus-drawer-btn"
+                    title="開啟右側任務詳情抽屜"
                     onClick={() => onInspectTask(priorityTask)}
                   >
-                    <span>查看詳情與回報</span>
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <path d="M5 12h14" />
-                      <path d="m12 5 7 7-7 7" />
-                    </svg>
+                    <span>任務詳情抽屜 ↗</span>
                   </button>
-                )
+                </div>
               ) : (
                 isPm && (
                   <button
@@ -1103,7 +1098,7 @@ export function SplitProjectWorkspace({
                     className="solid submit"
                     onClick={() => onTriggerDeliver(priorityTask)}
                   >
-                    確認完成並交付
+                    確認交付 ✓
                   </button>
                   {isPm && (
                     <button
@@ -1118,7 +1113,7 @@ export function SplitProjectWorkspace({
                     type="button"
                     onClick={() => onInspectTask(priorityTask)}
                   >
-                    開啟完整詳情（留言／卡關）
+                    開啟任務詳情抽屜（留言／卡關）↗
                   </button>
                 </div>
               </div>
@@ -1142,7 +1137,7 @@ export function SplitProjectWorkspace({
               {isPm && (
                 <button
                   type="button"
-                  className="inline-add-btn"
+                  className="inline-add-btn duet-btn-outlined"
                   data-testid="inline-add-task-toggle"
                   onClick={() => setAddOpen((a) => !a)}
                 >
@@ -1182,7 +1177,7 @@ export function SplitProjectWorkspace({
                 </button>
                 <button
                   type="button"
-                  className="tod"
+                  className="tod duet-btn-subtle"
                   onClick={() => {
                     setManualRange(false);
                     setOriginOffset(windowDays === 10 ? -3 : -4);
@@ -1208,7 +1203,7 @@ export function SplitProjectWorkspace({
               </button>
             </div>
 
-            {/* Inline quick-add bar (preserves active filter/search) */}
+            {/* Inline quick-add bar */}
             {isPm && addOpen && (
               <form
                 className="inline-add-bar"
@@ -1302,8 +1297,8 @@ export function SplitProjectWorkspace({
               {/* Header row */}
               <div className="srow head">
                 <div className="left">
-                  <div className="cell">
-                    <span>任務名稱</span>
+                  <div className="cell head-cell">
+                    <span>交付 / 任務名稱（點列可操作）</span>
                     <span className="owner">負責人</span>
                     <span className="state">狀態</span>
                     <span className="datecell">截止日</span>
@@ -1375,7 +1370,7 @@ export function SplitProjectWorkspace({
                               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                                 <path d="m6 9 6 6 6-6" />
                               </svg>
-                              {groupLabel} <span className="qty">{chunk.length}</span>
+                              {groupLabel} <span className="qty">{chunk.length} 項</span>
                             </button>
                           </div>
                           <div
@@ -1414,6 +1409,8 @@ export function SplitProjectWorkspace({
                             const isWorking = task.progress_status === 'in_progress';
                             const owner = formatOwnerLabel(task);
                             const stLabel = statusLabelFor(task, dueIso);
+                            const taskSubs = snapshot.subtasks.filter((s) => s.task_id === task.id);
+                            const subDoneCount = taskSubs.filter((s) => s.completed).length;
 
                             const startOffset = diffDays(today, startIso);
                             const dueOffset = diffDays(today, dueIso);
@@ -1438,7 +1435,6 @@ export function SplitProjectWorkspace({
                                         : ''
                             }${clippedLeft ? ' clipped' : ''}${clippedRight ? ' endcut' : ''}`;
 
-                            // Inline editor risk calculation
                             const previewDateVal = previewDueDate || task.due_date || today;
                             const hasDateChange =
                               Boolean(previewDueDate) &&
@@ -1483,7 +1479,36 @@ export function SplitProjectWorkspace({
                                     isSelected ? ' selected' : ''
                                   }`}
                                 >
-                                  <div className="left">
+                                  <div className="left left-split-cell">
+                                    {/* Direct 1-click Deliver checkbox */}
+                                    <button
+                                      type="button"
+                                      role="checkbox"
+                                      aria-checked={isDone}
+                                      data-testid={`task-checkbox-${task.id}`}
+                                      className={`row-deliver-chk ${isDone ? 'done' : ''}`}
+                                      title={isDone ? '點擊撤回完成狀態' : '點擊確認交付'}
+                                      aria-label={
+                                        isDone
+                                          ? `撤回已完成：${task.title}`
+                                          : `確認交付：${task.title}`
+                                      }
+                                      onClick={(ev) => {
+                                        ev.stopPropagation();
+                                        if (isDone) {
+                                          void onReopenTask(task);
+                                        } else {
+                                          onTriggerDeliver(task);
+                                        }
+                                      }}
+                                    >
+                                      {isDone && (
+                                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                          <path d="M20 6 9 17l-5-5" />
+                                        </svg>
+                                      )}
+                                    </button>
+
                                     <button
                                       type="button"
                                       className="cell"
@@ -1509,28 +1534,12 @@ export function SplitProjectWorkspace({
                                                 : ''
                                         }`}
                                       >
-                                        {isDone ? (
-                                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                            <circle cx="12" cy="12" r="10" />
-                                            <path d="m9 12 2 2 4-4" />
-                                          </svg>
-                                        ) : isLate || isBlocked ? (
-                                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                            <circle cx="12" cy="12" r="10" />
-                                            <line x1="12" x2="12" y1="8" y2="12" />
-                                            <line x1="12" x2="12.01" y1="16" y2="16" />
-                                          </svg>
-                                        ) : isWorking ? (
-                                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                            <circle cx="12" cy="12" r="10" />
-                                            <circle cx="12" cy="12" r="1" />
-                                          </svg>
-                                        ) : (
-                                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                                            <circle cx="12" cy="12" r="10" />
-                                          </svg>
-                                        )}
                                         <span>{task.title}</span>
+                                        {taskSubs.length > 0 && (
+                                          <em className="row-sub-cnt">
+                                            {subDoneCount}/{taskSubs.length}
+                                          </em>
+                                        )}
                                       </span>
 
                                       <span className="owner" title={owner.full}>
@@ -1589,7 +1598,7 @@ export function SplitProjectWorkspace({
                                         className="outside after"
                                         onClick={() => onInspectTask(task)}
                                       >
-                                        設定日期 ›
+                                        設定日期 ↗
                                       </button>
                                     ) : completelyBefore || completelyAfter ? (
                                       <button
@@ -1645,7 +1654,7 @@ export function SplitProjectWorkspace({
                                   </div>
                                 </div>
 
-                                {/* Inline Quick Reschedule & Inspection Bar (.editor) */}
+                                {/* Inline Quick Action & Reschedule Bar (.editor) */}
                                 {isSelected && (
                                   <div className="editor" data-testid={`inline-editor-${task.id}`}>
                                     <div className="read" aria-live="polite">
@@ -1656,7 +1665,11 @@ export function SplitProjectWorkspace({
                                               task.start_date ? formatMD(task.start_date) : '未定'
                                             } – ${
                                               task.due_date ? formatMD(task.due_date) : '未定'
-                                            }　·　${stLabel}`}
+                                            }　·　${stLabel}${
+                                              taskSubs.length > 0
+                                                ? `　·　子任務 ${subDoneCount}/${taskSubs.length}`
+                                                : ''
+                                            }`}
                                       </strong>
                                       <div
                                         className={`impact${
@@ -1671,7 +1684,8 @@ export function SplitProjectWorkspace({
                                           </>
                                         ) : linkedMs?.date ? (
                                           <>
-                                            「{linkedMs.name}」預定 {formatMD(linkedMs.date)} 驗收。
+                                            「{linkedMs.name}」預定 {formatMD(linkedMs.date)} 驗收
+                                            {linkedMs.cr ? `（標準：${linkedMs.cr}）` : ''}。
                                           </>
                                         ) : null}
                                         {deadlineOverDays > 0 && (
@@ -1693,6 +1707,25 @@ export function SplitProjectWorkspace({
                                     </div>
 
                                     <div className="edit-actions">
+                                      {!isDone ? (
+                                        <button
+                                          type="button"
+                                          className="editor-deliver-btn"
+                                          data-testid={`editor-deliver-${task.id}`}
+                                          onClick={() => onTriggerDeliver(task)}
+                                        >
+                                          確認交付 ✓
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          className="duet-btn-outlined"
+                                          onClick={() => void onReopenTask(task)}
+                                        >
+                                          撤回交付
+                                        </button>
+                                      )}
+
                                       {isPm && !isDone && (
                                         <input
                                           type="date"
@@ -1706,29 +1739,7 @@ export function SplitProjectWorkspace({
                                           }}
                                         />
                                       )}
-                                      <button
-                                        type="button"
-                                        onClick={() => onInspectTask(task)}
-                                      >
-                                        詳情與檢核 ›
-                                      </button>
-                                      {isPm && isLate && (
-                                        <button
-                                          type="button"
-                                          onClick={() => onOpenDelayRescue(task)}
-                                        >
-                                          Delay 急救
-                                        </button>
-                                      )}
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setSelectedTaskId(null);
-                                          setPreviewDueDate(null);
-                                        }}
-                                      >
-                                        {hasDateChange ? '取消' : '關閉'}
-                                      </button>
+
                                       {isPm && hasDateChange && (
                                         <button
                                           type="button"
@@ -1744,6 +1755,35 @@ export function SplitProjectWorkspace({
                                           確認改期
                                         </button>
                                       )}
+
+                                      <button
+                                        type="button"
+                                        className="duet-btn-outlined"
+                                        title="開啟右側任務詳情抽屜：管理子任務、留言與卡關回報"
+                                        onClick={() => onInspectTask(task)}
+                                      >
+                                        任務詳情抽屜 ↗
+                                      </button>
+
+                                      {isPm && isLate && (
+                                        <button
+                                          type="button"
+                                          className="duet-btn-outlined"
+                                          onClick={() => onOpenDelayRescue(task)}
+                                        >
+                                          Delay 急救
+                                        </button>
+                                      )}
+
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setSelectedTaskId(null);
+                                          setPreviewDueDate(null);
+                                        }}
+                                      >
+                                        {hasDateChange ? '取消' : '關閉'}
+                                      </button>
                                     </div>
                                   </div>
                                 )}
@@ -1801,7 +1841,7 @@ export function SplitProjectWorkspace({
               <span className="key">待開始</span>
               <span className="hint guidance">
                 {ganttOpen
-                  ? '拖曳中線調整比例，點擊任務可檢視詳情，拉動色條右端試排截止日。'
+                  ? '點左側勾選框直接「確認交付」；點任務列可改期或打開「任務詳情抽屜 ↗」；拖曳中線可調甘特圖比例。'
                   : '把右側「甘特圖」往左拉，就能對照每一項任務的時間。'}
               </span>
             </div>
