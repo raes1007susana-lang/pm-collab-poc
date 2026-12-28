@@ -25,6 +25,7 @@ import {
   getValidMilestones,
 } from '@/lib/dependencies';
 import {
+  formatShortMemberName,
   formatTaskAssignees,
   getTaskAssigneeIds,
   type AssigneeOption,
@@ -45,6 +46,8 @@ export interface GanttChartProps {
   filterMemberId?: string;
   isPm?: boolean;
   onEditSchedule?: () => void;
+  onInspectTask?: (task: TaskRecord) => void;
+  onOpenDelayRescue?: (task: TaskRecord) => void;
   compact?: boolean;
 }
 
@@ -291,10 +294,13 @@ export function GanttChart({
   filterMemberId = 'all',
   isPm = false,
   onEditSchedule,
+  onInspectTask,
+  onOpenDelayRescue,
   compact = false,
 }: GanttChartProps) {
   const [phClosed, setPhClosed] = useState<Record<string, boolean>>({});
   const [msClosed, setMsClosed] = useState<Record<string, boolean>>({});
+  const [onlyDelayFilter, setOnlyDelayFilter] = useState<boolean>(false);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [showDependencies, setShowDependencies] = useState<boolean>(true);
   const [zoomPxPerDay, setZoomPxPerDay] = useState<number | null>(null);
@@ -597,6 +603,28 @@ export function GanttChart({
     [rangeStart, rangeEnd, pxPerDay, today]
   );
 
+  const overdueTaskIdSet = useMemo(() => {
+    const s = new Set<string>();
+    for (const t of tasks) {
+      if (t.progress_status !== 'done' && t.due_date && t.due_date < today) {
+        s.add(t.id);
+      }
+    }
+    return s;
+  }, [tasks, today]);
+
+  const delayedOrBlockedCount = useMemo(
+    () =>
+      tasks.filter(
+        (t) =>
+          t.progress_status !== 'done' &&
+          (overdueTaskIdSet.has(t.id) ||
+            Boolean(t.blocker) ||
+            t.progress_status === 'blocked')
+      ).length,
+    [tasks, overdueTaskIdSet]
+  );
+
   // Build ordered flat rows (supporting phases, direct project milestones, and ungrouped tasks)
   const { rows, taskGeometry, totalBodyHeight } = useMemo(() => {
     const sortMs = (list: PlanMilestone[]) =>
@@ -622,6 +650,13 @@ export function GanttChart({
     const nextMilestone = orderedMiles.find((m) => m.st !== 'ok') || null;
     const curPhaseId = nextMilestone ? nextMilestone.ph : phases[0]?.id;
 
+    const matchesDelayFilter = (t: TaskRecord) =>
+      !onlyDelayFilter ||
+      (t.progress_status !== 'done' &&
+        (overdueTaskIdSet.has(t.id) ||
+          Boolean(t.blocker) ||
+          t.progress_status === 'blocked'));
+
     const flatRows: FlatRow[] = [];
 
     const pushMilestoneAndTasks = (
@@ -630,10 +665,12 @@ export function GanttChart({
       taskIndent: number
     ) => {
       const mTasks = tasks
-        .filter((t) => t.milestone_id === m.id && getTaskSpan(t))
+        .filter((t) => t.milestone_id === m.id && getTaskSpan(t) && matchesDelayFilter(t))
         .slice()
         .sort((a, b) => (getTaskSpan(a)!.s < getTaskSpan(b)!.s ? -1 : 1));
-      const isMsOpen = !msClosed[m.id];
+      if (onlyDelayFilter && mTasks.length === 0) return;
+
+      const isMsOpen = onlyDelayFilter ? true : !msClosed[m.id];
       flatRows.push({
         kind: 'milestone',
         key: `ms-${m.id}`,
@@ -662,7 +699,14 @@ export function GanttChart({
 
     // 1. Phases -> Milestones -> Tasks
     for (const ph of phases) {
-      const isPhOpen = !phClosed[ph.id];
+      const phMiles = sortMs(validMilestones.filter((m) => m.ph === ph.id));
+      if (onlyDelayFilter) {
+        const hasDelayedInPh = phMiles.some((m) =>
+          tasks.some((t) => t.milestone_id === m.id && getTaskSpan(t) && matchesDelayFilter(t))
+        );
+        if (!hasDelayedInPh) continue;
+      }
+      const isPhOpen = onlyDelayFilter ? true : !phClosed[ph.id];
       flatRows.push({
         kind: 'phase',
         key: `ph-${ph.id}`,
@@ -672,7 +716,6 @@ export function GanttChart({
         isCurrent: ph.id === curPhaseId,
       });
       if (isPhOpen) {
-        const phMiles = sortMs(validMilestones.filter((m) => m.ph === ph.id));
         for (const m of phMiles) {
           pushMilestoneAndTasks(m, 28, 52);
         }
@@ -680,7 +723,13 @@ export function GanttChart({
     }
 
     // 2. Direct project milestones (when Step 2 skipped or unphased milestones exist)
-    if (directMiles.length > 0) {
+    const visibleDirectMiles = onlyDelayFilter
+      ? directMiles.filter((m) =>
+          tasks.some((t) => t.milestone_id === m.id && getTaskSpan(t) && matchesDelayFilter(t))
+        )
+      : directMiles;
+
+    if (visibleDirectMiles.length > 0) {
       if (phases.length > 0) {
         flatRows.push({
           kind: 'group',
@@ -689,7 +738,7 @@ export function GanttChart({
           label: '專案里程碑',
         });
       }
-      for (const m of directMiles) {
+      for (const m of visibleDirectMiles) {
         pushMilestoneAndTasks(m, phases.length > 0 ? 20 : 12, phases.length > 0 ? 44 : 36);
       }
     }
@@ -697,13 +746,16 @@ export function GanttChart({
     // 3. Ungrouped scheduled tasks
     const ungroupedScheduledTasks = tasks
       .filter(
-        (t) => (!t.milestone_id || !milestoneIds.has(t.milestone_id)) && getTaskSpan(t)
+        (t) =>
+          (!t.milestone_id || !milestoneIds.has(t.milestone_id)) &&
+          getTaskSpan(t) &&
+          matchesDelayFilter(t)
       )
       .slice()
       .sort((a, b) => (getTaskSpan(a)!.s < getTaskSpan(b)!.s ? -1 : 1));
 
     if (ungroupedScheduledTasks.length > 0) {
-      if (phases.length > 0 || directMiles.length > 0) {
+      if (phases.length > 0 || visibleDirectMiles.length > 0) {
         flatRows.push({
           kind: 'group',
           key: 'grp-ungrouped',
@@ -720,7 +772,7 @@ export function GanttChart({
           height: TASK_HEIGHT,
           task: t,
           span: sp,
-          indentPx: phases.length > 0 || directMiles.length > 0 ? 32 : 16,
+          indentPx: phases.length > 0 || visibleDirectMiles.length > 0 ? 32 : 16,
         });
       }
     }
@@ -760,6 +812,8 @@ export function GanttChart({
     tasks,
     phClosed,
     msClosed,
+    onlyDelayFilter,
+    overdueTaskIdSet,
     dayToX,
     pxPerDay,
   ]);
@@ -851,6 +905,25 @@ export function GanttChart({
     );
   }
 
+  const acceptedMilestones = useMemo(
+    () => validMilestones.filter((m) => m.st === 'ok'),
+    [validMilestones]
+  );
+  const allAcceptedCollapsed =
+    acceptedMilestones.length > 0 &&
+    acceptedMilestones.every((m) => Boolean(msClosed[m.id]));
+
+  const toggleCollapseAccepted = () => {
+    setMsClosed((prev) => {
+      const next = { ...prev };
+      const target = !allAcceptedCollapsed;
+      for (const m of acceptedMilestones) {
+        next[m.id] = target;
+      }
+      return next;
+    });
+  };
+
   const todayInRange = today >= rangeStart && today <= rangeEnd;
   const todayX = dayCenterX(today);
   const deadlineInRange = Boolean(
@@ -866,7 +939,7 @@ export function GanttChart({
   return (
     <div data-testid="gantt-section">
       <div className="gbox">
-        {/* Primary action toolbar: 週尺度、縮放、今天、全期、依賴線（視窗窄時自然換行） */}
+        {/* Primary action toolbar */}
         <div className="gtoolbar" role="toolbar" aria-label="甘特圖操作列">
           <div className="gctrls">
             <span className="gscale-pill" data-testid="gantt-zoom-mode" data-zoom-mode={zoomMode}>
@@ -901,8 +974,9 @@ export function GanttChart({
               className="gbtn text"
               data-testid="gantt-goto-today"
               onClick={handleGoToToday}
+              title={`聚焦今日（${formatMD(today)}）附近`}
             >
-              今天
+              今日 {formatMD(today)}
             </button>
             <button
               type="button"
@@ -912,6 +986,26 @@ export function GanttChart({
             >
               全期
             </button>
+            {delayedOrBlockedCount > 0 && (
+              <button
+                type="button"
+                className={`gbtn text gbtn-delay ${onlyDelayFilter ? 'active' : ''}`}
+                data-testid="gantt-filter-overdue"
+                aria-pressed={onlyDelayFilter}
+                onClick={() => setOnlyDelayFilter((prev) => !prev)}
+              >
+                僅看延誤／卡關 ({delayedOrBlockedCount})
+              </button>
+            )}
+            {acceptedMilestones.length > 0 && (
+              <button
+                type="button"
+                className="gbtn text"
+                onClick={toggleCollapseAccepted}
+              >
+                {allAcceptedCollapsed ? '展開已驗收' : '收合已驗收'}
+              </button>
+            )}
             <button
               type="button"
               role="switch"
@@ -928,9 +1022,12 @@ export function GanttChart({
           </div>
         </div>
 
-        {/* Secondary status legend positioned quietly along top edge of chart */}
+        {/* Secondary status legend */}
         <div className="glegend-bar" aria-label="狀態圖例">
           <div className="glegend">
+            <span className="gleg-item">
+              <i className="gleg-bar delay" />已逾期 / Delay
+            </span>
             <span className="gleg-item">
               <i className="gleg-bar done">✓</i>已完成
             </span>
@@ -949,36 +1046,6 @@ export function GanttChart({
           </div>
         </div>
 
-        {/* Selected task dependency summary banner */}
-        {showDependencies && selectedTask && dependencyOverlay && (
-          <div className="gdep-bar" data-testid="gantt-dependency-banner">
-            <span>
-              已選取「<strong>{selectedTask.title}</strong>」：
-              {dependencyOverlay.directPreds.length > 0
-                ? `前置 ${dependencyOverlay.directPreds
-                    .map((id) => taskMap.get(id)?.title || '')
-                    .filter(Boolean)
-                    .join('、')}`
-                : '無前置任務'}
-              {' ｜ '}
-              {dependencyOverlay.directSuccs.length > 0
-                ? `後續 ${dependencyOverlay.directSuccs
-                    .map((id) => taskMap.get(id)?.title || '')
-                    .filter(Boolean)
-                    .join('、')}`
-                : '無後續任務'}
-            </span>
-            <button
-              type="button"
-              className="link"
-              style={{ padding: 0, fontSize: 13 }}
-              onClick={() => setSelectedTaskId(null)}
-            >
-              清除選取
-            </button>
-          </div>
-        )}
-
         {/* Horizontally scrollable area with sticky fixed left column */}
         <div
           ref={scrollRef}
@@ -995,7 +1062,7 @@ export function GanttChart({
               minHeight: totalBodyHeight,
             }}
           >
-            {/* Vertical grid lines, weekend shading, Today & independent Project Deadline lines */}
+            {/* Vertical grid lines, past-time shading, weekend shading, Today & Project Deadline lines */}
             <div
               className="gov-v2"
               style={{
@@ -1004,6 +1071,21 @@ export function GanttChart({
                 height: totalBodyHeight,
               }}
             >
+              {/* Subtle past-time zone wash before Today so overdue tasks stand out immediately */}
+              {todayInRange && todayX > 0 && (
+                <i
+                  aria-hidden="true"
+                  style={{
+                    position: 'absolute',
+                    left: 0,
+                    width: todayX,
+                    top: HEADER_HEIGHT,
+                    bottom: 0,
+                    background: 'rgba(241, 245, 249, 0.58)',
+                  }}
+                />
+              )}
+
               {/* Weekend subtle bands in day mode */}
               {weekendBands.map((wb, idx) => (
                 <i
@@ -1019,7 +1101,7 @@ export function GanttChart({
                 />
               ))}
 
-              {/* Gridlines aligned with ticks — softened so task bars, Today & Delivery Deadline stand out */}
+              {/* Gridlines aligned with ticks */}
               {ticks.map((tk) => (
                 <i
                   key={`grid-${tk.key}`}
@@ -1035,7 +1117,7 @@ export function GanttChart({
                 />
               ))}
 
-              {/* Today vertical marker: 細綠線 + #73BA9B 底配深綠字 */}
+              {/* Today vertical marker with explicit date */}
               {todayInRange && (
                 <>
                   <i
@@ -1045,8 +1127,8 @@ export function GanttChart({
                       left: todayX,
                       top: HEADER_HEIGHT,
                       bottom: 0,
-                      width: 1.5,
-                      background: '#58A482',
+                      width: 2,
+                      background: '#0F766E',
                       zIndex: 2,
                     }}
                   />
@@ -1055,20 +1137,20 @@ export function GanttChart({
                     title={`今日 ${today}`}
                     style={{
                       position: 'absolute',
-                      left: Math.max(20, Math.min(timelineWidth - 24, todayX)),
+                      left: Math.max(36, Math.min(timelineWidth - 38, todayX)),
                       top: HEADER_HEIGHT - 2,
                       transform: 'translate(-50%, -100%)',
                       fontSize: 11,
-                      color: '#13402F',
-                      background: '#73BA9B',
+                      color: '#FFFFFF',
+                      background: '#0F766E',
                       borderRadius: 4,
-                      padding: '1px 6px',
+                      padding: '1px 7px',
                       fontWeight: 700,
                       whiteSpace: 'nowrap',
                       zIndex: 5,
                     }}
                   >
-                    今日
+                    今日 {formatMD(today)}
                   </span>
                 </>
               )}
@@ -1215,17 +1297,17 @@ export function GanttChart({
                           ? '#2A6F97'
                           : role === 'muted'
                             ? '#CBD5E1'
-                            : '#5C8AA6';
+                            : '#8AA7BC';
                     const strokeWidth =
                       role === 'direct'
                         ? 2.2
                         : role === 'chain'
                           ? 1.7
                           : role === 'muted'
-                            ? 1.1
-                            : 1.5;
+                            ? 1.0
+                            : 1.3;
                     const strokeOpacity =
-                      role === 'muted' ? 0.35 : role === 'default' ? 0.78 : 1;
+                      role === 'muted' ? 0.22 : role === 'default' ? 0.42 : 1;
                     const markerEnd =
                       role === 'direct'
                         ? 'url(#gdep-arrow-direct)'
@@ -1513,6 +1595,10 @@ export function GanttChart({
               const inProgress = t.progress_status === 'in_progress';
               const isBlocked =
                 (Boolean(t.blocker) || t.progress_status === 'blocked') && !done;
+              const isOverdue = overdueTaskIdSet.has(t.id);
+              const overdueDays =
+                isOverdue && t.due_date ? Math.abs(diffDays(today, t.due_date)) : 0;
+
               const barWidth = Math.max(
                 (diffDays(sp.s, sp.e) + 1) * pxPerDay,
                 done ? 18 : 12
@@ -1531,11 +1617,21 @@ export function GanttChart({
                 getPredecessors(t.id, dependencies).length > 0 ||
                 getSuccessors(t.id, dependencies).length > 0;
 
-              const ownerName = formatTaskAssignees(t, taskAssignees, assigneeMap);
-              const note = `${ownerName}${isBlocked ? '・卡關' : ''}`;
+              const shortOwnerNames = taskAssigneeIds
+                .map((id) => assigneeMap.get(id))
+                .filter((n): n is string => Boolean(n))
+                .map((n) => formatShortMemberName(n));
+              const ownerShort =
+                shortOwnerNames.length > 0 ? shortOwnerNames.join('、') : '未分配';
+              const fullOwnerName = formatTaskAssignees(
+                t,
+                taskAssignees,
+                assigneeMap
+              );
 
               // Status bar styling:
               // 已完成 = 深藍 #01497C 加 ✓
+              // 已逾期 = 珊瑚紅警示條 (#FEE2E2 / #DC2626)
               // 進行中 = 中藍 #2A6F97
               // 待開始 = 淺色外框
               const barStyle: React.CSSProperties = done
@@ -1544,23 +1640,31 @@ export function GanttChart({
                     border: '1.5px solid #01497C',
                     color: '#FFFFFF',
                   }
-                : inProgress || isBlocked
+                : isOverdue
                   ? {
-                      background: '#2A6F97',
-                      border: '1.5px solid #2A6F97',
-                      boxShadow: isBlocked ? 'inset 4px 0 0 #B06A4C' : undefined,
+                      background: '#FEE2E2',
+                      border: '1.5px solid #DC2626',
+                      boxShadow: 'inset 4px 0 0 #B91C1C',
                     }
-                  : {
-                      background: '#F4F9FC',
-                      border: '1.5px solid #61A5C2',
-                    };
+                  : inProgress || isBlocked
+                    ? {
+                        background: '#2A6F97',
+                        border: '1.5px solid #2A6F97',
+                        boxShadow: isBlocked ? 'inset 4px 0 0 #B06A4C' : undefined,
+                      }
+                    : {
+                        background: '#F4F9FC',
+                        border: '1.5px solid #61A5C2',
+                      };
 
-              const placeLabelLeft = endX > timelineWidth - 96 && leftX > 90;
+              const placeLabelLeft = endX > timelineWidth - 110 && leftX > 110;
 
               return (
                 <div
                   key={row.key}
-                  className={`grw-v2 tk ${isSelected ? 'selected' : ''}`}
+                  className={`grw-v2 tk ${isSelected ? 'selected' : ''} ${
+                    isOverdue ? 'overdue' : ''
+                  }`}
                   data-testid={`gantt-task-${t.id}`}
                   style={{
                     height: row.height,
@@ -1578,13 +1682,22 @@ export function GanttChart({
                       fontSize: compact ? 13 : 14,
                       color: isSelected
                         ? '#01497C'
-                        : done
-                          ? 'var(--ink2)'
-                          : 'var(--ink)',
-                      fontWeight: isSelected ? 700 : 400,
+                        : isOverdue
+                          ? '#991B1B'
+                          : done
+                            ? 'var(--ink2)'
+                            : 'var(--ink)',
+                      fontWeight: isSelected || isOverdue ? 700 : 400,
                     }}
-                    title={`點擊檢視「${t.title}」的前置與後續任務`}
+                    title={`點擊檢視「${t.title}」詳情與前後置依賴`}
                   >
+                    {isOverdue && (
+                      <span
+                        className="gdelay-dot"
+                        title={`已逾期 ${overdueDays} 天`}
+                        aria-hidden="true"
+                      />
+                    )}
                     <span className="nm">{t.title}</span>
                     {hasDeps && (
                       <span className="gdep-dot" title="有前置或後續依賴" />
@@ -1599,11 +1712,12 @@ export function GanttChart({
                       data-gantt-clickable="true"
                       data-testid={`gantt-task-bar-${t.id}`}
                       data-status={t.progress_status}
+                      data-overdue={isOverdue ? 'true' : 'false'}
                       className={`gbar ${isSelected ? 'selected' : ''}`}
                       onClick={() => handleSelectTask(t.id)}
-                      title={`${t.title}｜${ownerName}｜${formatMD(sp.s)}–${formatMD(
+                      title={`${t.title}｜${fullOwnerName}｜${formatMD(sp.s)}–${formatMD(
                         sp.e
-                      )}（點擊查看依賴線）`}
+                      )}${isOverdue ? `（已逾期 ${overdueDays} 天）` : ''}`}
                       style={{
                         left: leftX,
                         width: barWidth,
@@ -1622,11 +1736,17 @@ export function GanttChart({
                         ...(placeLabelLeft
                           ? { right: timelineWidth - leftX + 6 }
                           : { left: endX + 6 }),
-                        color: isBlocked ? 'var(--warn)' : 'var(--ink2)',
-                        fontWeight: isBlocked ? 500 : 400,
+                        color: isOverdue
+                          ? '#B91C1C'
+                          : isBlocked
+                            ? 'var(--warn)'
+                            : 'var(--ink2)',
+                        fontWeight: isOverdue || isBlocked ? 600 : 400,
                       }}
                     >
-                      {note}
+                      {isOverdue ? `逾期 ${overdueDays} 天 · ` : ''}
+                      {ownerShort}
+                      {isBlocked ? '・卡關' : ''}
                     </span>
                   </div>
                 </div>
@@ -1635,9 +1755,92 @@ export function GanttChart({
           </div>
         </div>
 
+        {/* Sticky Bottom Selected-Task Quick Action Bar (no need to scroll back to top!) */}
+        {selectedTask && dependencyOverlay && (() => {
+          const selDone = selectedTask.progress_status === 'done';
+          const selOverdue =
+            !selDone &&
+            Boolean(selectedTask.due_date) &&
+            selectedTask.due_date! < today;
+          const selOverDays =
+            selOverdue && selectedTask.due_date
+              ? Math.abs(diffDays(today, selectedTask.due_date))
+              : 0;
+          const selOwners = getTaskAssigneeIds(selectedTask, taskAssignees)
+            .map((id) => assigneeMap.get(id))
+            .filter((n): n is string => Boolean(n))
+            .map((n) => formatShortMemberName(n));
+
+          return (
+            <div
+              className={`gdep-bar gdep-bar-sticky ${selOverdue ? 'is-overdue' : ''}`}
+              data-testid="gantt-dependency-banner"
+            >
+              <div className="gdep-bar-info">
+                <div className="gdep-bar-title">
+                  <strong>{selectedTask.title}</strong>
+                  {selOverdue && (
+                    <span className="due-badge overdue">逾期 {selOverDays} 天</span>
+                  )}
+                  <span className="gdep-bar-meta">
+                    {selOwners.length > 0 ? selOwners.join('、') : '未分配'}
+                    {selectedTask.due_date ? ` · 期限 ${formatMD(selectedTask.due_date)}` : ''}
+                  </span>
+                </div>
+                <div className="gdep-bar-deps">
+                  {dependencyOverlay.directPreds.length > 0
+                    ? `前置 ${dependencyOverlay.directPreds
+                        .map((id) => taskMap.get(id)?.title || '')
+                        .filter(Boolean)
+                        .join('、')}`
+                    : '無前置任務'}
+                  {' ｜ '}
+                  {dependencyOverlay.directSuccs.length > 0
+                    ? `後續 ${dependencyOverlay.directSuccs
+                        .map((id) => taskMap.get(id)?.title || '')
+                        .filter(Boolean)
+                        .join('、')}`
+                    : '無後續任務'}
+                </div>
+              </div>
+              <div className="gdep-bar-actions">
+                {selOverdue && isPm && onOpenDelayRescue && (
+                  <button
+                    type="button"
+                    className="btn rescue-trigger-btn"
+                    style={{ minHeight: 30, padding: '2px 12px', fontSize: 12.5 }}
+                    onClick={() => onOpenDelayRescue(selectedTask)}
+                  >
+                    Delay 急救 ›
+                  </button>
+                )}
+                {onInspectTask && (
+                  <button
+                    type="button"
+                    className="btn dark"
+                    data-testid="gantt-open-inspector-btn"
+                    style={{ minHeight: 30, padding: '2px 14px', fontSize: 12.5 }}
+                    onClick={() => onInspectTask(selectedTask)}
+                  >
+                    開啟任務詳情 ›
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="link"
+                  style={{ padding: '0 4px', fontSize: 12.5 }}
+                  onClick={() => setSelectedTaskId(null)}
+                >
+                  清除選取
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
         <div className="gfoot-hint">
           <span>
-            游標停在時間軸上可滾輪縮放、按住拖曳左右移動；點擊任務條可檢視前置與後續依賴線。
+            游標停在時間軸上可滾輪縮放、按住拖曳左右移動；點擊任何任務條可於下方查看關聯與開啟詳情。
           </span>
         </div>
       </div>

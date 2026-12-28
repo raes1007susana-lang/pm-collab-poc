@@ -1,6 +1,7 @@
 'use client';
 
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useState } from 'react';
 import { IconRight } from '@/components/Icons';
 import { formatMD } from '@/lib/dates';
@@ -24,14 +25,22 @@ interface ProjectListItem {
 }
 
 export default function MyProjectsPage() {
+  const router = useRouter();
   const [loading, setLoading] = useState(true);
   const [pmUser, setPmUser] = useState<PmUserInfo | null>(null);
   const [projects, setProjects] = useState<ProjectListItem[]>([]);
+  const [joinedProjects, setJoinedProjects] = useState<ProjectListItem[]>([]);
   const [authError, setAuthError] = useState('');
   const [signingIn, setSigningIn] = useState(false);
 
+  const [showEmailLogin, setShowEmailLogin] = useState(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+
+  // Share Code quick join (both logged-out and logged-in)
+  const [shareCodeInput, setShareCodeInput] = useState('');
+  const [joinError, setJoinError] = useState('');
+  const [joining, setJoining] = useState(false);
 
   const loadState = useCallback(async () => {
     setLoading(true);
@@ -48,11 +57,14 @@ export default function MyProjectsPage() {
         if (projRes.ok) {
           const projData = (await projRes.json()) as {
             projects: ProjectListItem[];
+            joinedProjects?: ProjectListItem[];
           };
-          setProjects(projData.projects);
+          setProjects(projData.projects ?? []);
+          setJoinedProjects(projData.joinedProjects ?? []);
         }
       } else {
         setProjects([]);
+        setJoinedProjects([]);
       }
     } finally {
       setLoading(false);
@@ -107,10 +119,49 @@ export default function MyProjectsPage() {
     }
   }
 
+  async function handleQuickJoinByCode(e: React.FormEvent) {
+    e.preventDefault();
+    const cleaned = shareCodeInput.trim().toUpperCase();
+    if (!cleaned) {
+      setJoinError('請先輸入專案分享碼。');
+      return;
+    }
+
+    if (!pmUser) {
+      router.push(`/join?code=${encodeURIComponent(cleaned)}`);
+      return;
+    }
+
+    setJoining(true);
+    setJoinError('');
+    try {
+      const res = await fetch('/api/projects/join', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ shareCode: cleaned }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        projectId?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok || !data.projectId) {
+        setJoinError(data.error || '無法加入此分享碼，請確認是否正確。');
+        return;
+      }
+      router.push(`/project/${data.projectId}`);
+    } catch {
+      setJoinError('網路錯誤，請稍後重試。');
+    } finally {
+      setJoining(false);
+    }
+  }
+
   async function handleLogout() {
     await fetch('/api/auth/logout', { method: 'POST' });
     setPmUser(null);
     setProjects([]);
+    setJoinedProjects([]);
   }
 
   if (loading) {
@@ -124,12 +175,13 @@ export default function MyProjectsPage() {
   if (!pmUser) {
     return (
       <div className="loginbox">
-        <div className="sheet">
-          <h1 style={{ fontSize: 24, fontWeight: 700, marginBottom: 6 }}>
-            專案協作工具
+        <div className="sheet login-sheet-v2">
+          <span className="login-kicker">入門 PM 專案協作工具</span>
+          <h1 style={{ fontSize: 25, fontWeight: 700, marginBottom: 8 }}>
+            用最簡單的方式帶完一個專案
           </h1>
-          <p style={{ fontSize: 14, color: 'var(--ink3)', marginBottom: 20 }}>
-            PM 登入後進入「我的專案」；組員無需登入，直接點擊 PM 提供的專屬連結即可進入專案主頁。
+          <p style={{ fontSize: 14, color: 'var(--ink3)', marginBottom: 20, lineHeight: 1.6 }}>
+            使用 Google 帳號登入，即可建立並管理你自己的專案；若你是受邀協作者，登入後輸入分享碼即可永久加入，不必每次重領連結。
           </p>
 
           {authError && (
@@ -138,54 +190,104 @@ export default function MyProjectsPage() {
             </p>
           )}
 
-          <form onSubmit={handleEmailLogin}>
-            <label className="lbl" htmlFor="login-email" style={{ marginTop: 0 }}>
-              Email
-            </label>
-            <input
-              id="login-email"
-              className="fi"
-              type="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="PM 帳號 Email"
-              autoComplete="username"
-              required
-            />
+          {/* Primary Google Sign-In */}
+          <button
+            className="btn dark google-btn"
+            type="button"
+            data-testid="google-login-primary-btn"
+            onClick={() => void handleGoogleLogin()}
+            style={{ width: '100%' }}
+          >
+            <span className="google-g" aria-hidden="true">G</span>
+            <span>使用 Google 帳號登入</span>
+          </button>
 
-            <label className="lbl" htmlFor="login-password">
-              密碼
+          {/* Share Code quick entry */}
+          <form onSubmit={handleQuickJoinByCode} className="login-join-box">
+            <label className="lbl" htmlFor="login-share-code" style={{ marginTop: 0 }}>
+              已經有團隊分享碼？直接加入別人開的專案
             </label>
-            <input
-              id="login-password"
-              className="fi"
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="密碼"
-              autoComplete="current-password"
-              required
-            />
-
-            <div style={{ display: 'flex', gap: 10, marginTop: 22, flexWrap: 'wrap' }}>
+            <div className="login-join-row">
+              <input
+                id="login-share-code"
+                className="fi sm"
+                data-testid="login-share-code-input"
+                value={shareCodeInput}
+                onChange={(e) => setShareCodeInput(e.target.value.toUpperCase())}
+                placeholder="輸入分享碼（如 PM-7K3M-9W）"
+                autoComplete="off"
+              />
               <button
-                className="btn dark"
                 type="submit"
-                disabled={signingIn}
-                style={{ flex: 1 }}
-              >
-                {signingIn ? '登入中...' : '登入我的專案'}
-              </button>
-              <button
                 className="btn"
-                type="button"
-                onClick={() => void handleGoogleLogin()}
-                title="若尚未啟用 Google OAuth，請使用 Email 登入"
+                style={{ minHeight: 38, padding: '4px 16px', whiteSpace: 'nowrap' }}
               >
-                Google 登入
+                登入並加入 ›
               </button>
             </div>
+            {joinError && (
+              <p style={{ fontSize: 12.5, color: 'var(--warn)', marginTop: 6 }}>
+                {joinError}
+              </p>
+            )}
           </form>
+
+          {/* Secondary collapsible Email/Password login */}
+          <div className="login-alt-wrap">
+            <button
+              type="button"
+              className="link"
+              onClick={() => setShowEmailLogin((prev) => !prev)}
+              style={{ fontSize: 13 }}
+            >
+              {showEmailLogin ? '收合 Email 密碼登入 ▴' : '改用 Email／測試帳號登入 ▾'}
+            </button>
+
+            {showEmailLogin && (
+              <form onSubmit={handleEmailLogin} style={{ marginTop: 10 }}>
+                <label className="lbl" htmlFor="login-email" style={{ marginTop: 0 }}>
+                  Email
+                </label>
+                <input
+                  id="login-email"
+                  className="fi sm"
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="PM 帳號 Email"
+                  autoComplete="username"
+                  required
+                />
+
+                <label className="lbl" htmlFor="login-password">
+                  密碼
+                </label>
+                <input
+                  id="login-password"
+                  className="fi sm"
+                  type="password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="密碼"
+                  autoComplete="current-password"
+                  required
+                />
+
+                <button
+                  className="btn"
+                  type="submit"
+                  disabled={signingIn}
+                  style={{ width: '100%', marginTop: 14 }}
+                >
+                  {signingIn ? '登入中...' : 'Email 登入'}
+                </button>
+              </form>
+            )}
+          </div>
+
+          <p className="hint" style={{ marginTop: 14 }}>
+            不想使用 Google 帳號的外部合作方，仍可直接開啟 PM 提供的「免登入限時專屬連結」。
+          </p>
         </div>
       </div>
     );
@@ -205,10 +307,36 @@ export default function MyProjectsPage() {
         </Link>
       </div>
 
+      {/* Logged-in quick share code join bar */}
+      <form onSubmit={handleQuickJoinByCode} className="home-join-bar">
+        <span className="home-join-lbl">收到別人的分享碼？</span>
+        <input
+          className="fi sm"
+          data-testid="home-join-code-input"
+          value={shareCodeInput}
+          onChange={(e) => setShareCodeInput(e.target.value.toUpperCase())}
+          placeholder="輸入分享碼（如 PM-7K3M-9W）永久加入協作"
+          style={{ maxWidth: 280 }}
+          autoComplete="off"
+        />
+        <button
+          type="submit"
+          className="btn"
+          data-testid="home-join-submit-btn"
+          disabled={joining}
+          style={{ minHeight: 38, padding: '4px 16px', fontSize: 13.5 }}
+        >
+          {joining ? '加入中...' : '加入專案'}
+        </button>
+        {joinError && (
+          <span style={{ fontSize: 13, color: 'var(--warn)' }}>{joinError}</span>
+        )}
+      </form>
+
       <div className="pl">
         {projects.length === 0 ? (
           <div className="empty">
-            <p>目前還沒有專案，點右上角「＋ 建立新專案」開始規劃第一個專案。</p>
+            <p>目前還沒有自己建立的專案，點右上角「＋ 建立新專案」即可用反向拆解或 Markdown 快速開始。</p>
           </div>
         ) : (
           projects.map((p) => {
@@ -240,6 +368,39 @@ export default function MyProjectsPage() {
           })
         )}
       </div>
+
+      {joinedProjects.length > 0 && (
+        <div className="joined-sec" data-testid="joined-projects-section">
+          <h2 className="joined-sec-title">我參與的協作專案（Google 帳號永久加入）</h2>
+          <div className="pl">
+            {joinedProjects.map((p) => (
+              <Link
+                key={p.id}
+                href={`/project/${p.id}`}
+                className="pi"
+                data-testid={`joined-project-item-${p.id}`}
+                style={{ textDecoration: 'none', color: 'inherit' }}
+              >
+                <span className="n">
+                  {p.name || '未命名專案'}
+                  <span className="joined-role-badge">協作者</span>
+                </span>
+                {p.deadline ? (
+                  <span className="s">
+                    {p.deadline_label || 'Deadline'} {formatMD(p.deadline)}
+                  </span>
+                ) : (
+                  <span className="s">無固定期限</span>
+                )}
+                <span className="go">
+                  <IconRight />
+                </span>
+                <span className="d">{p.purpose || '—'}</span>
+              </Link>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="lstfoot">
         <span>

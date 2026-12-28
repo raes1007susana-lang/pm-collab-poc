@@ -27,18 +27,24 @@ import {
   formatTaskAssignees,
   getTaskAssigneeIds,
   type AssigneeOption,
+  type MemberRoleType,
   type PlanMilestone,
   type PlanPhase,
   type ProjectRecord,
   type ProjectSnapshot,
   type TaskRecord,
 } from '@/lib/types';
+import type {
+  GeneratedWbsDraft,
+  ProjectTemplateType,
+  ReverseStakeholderInput,
+} from '@/lib/wbs-generator';
 
 const STEPS: Array<{ label: string; title: string; hint: string }> = [
   {
     label: '專案定義',
     title: '你想完成什麼專案？',
-    hint: '填寫專案名稱、目的與期限，只有專案名稱是必填，其他都可以之後補上。',
+    hint: '可直接使用下方「反向拆解／匯入 Markdown」一鍵產生草案，或手動填寫專案定義。',
   },
   {
     label: '階段規劃',
@@ -116,11 +122,27 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
   const [noDeadline, setNoDeadline] = useState(false);
   const [deadlineLabel, setDeadlineLabel] = useState('Deadline');
 
-  // Plan structure (Steps 2–3, plus dependencies & multi-assignees in Step 5)
+  // Reverse WBS & Markdown Importer state (Step 1)
+  const [reverseOpen, setReverseOpen] = useState<boolean>(!projectId);
+  const [projectType, setProjectType] = useState<ProjectTemplateType>('pilot');
+  const [reverseStakeholders, setReverseStakeholders] = useState<ReverseStakeholderInput[]>([]);
+  const [revStName, setRevStName] = useState('');
+  const [revStRole, setRevStRole] = useState<MemberRoleType>('doer');
+  const [revStSpec, setRevStSpec] = useState('');
+  const [markdownInput, setMarkdownInput] = useState('');
+  const [generatingWbs, setGeneratingWbs] = useState(false);
+  const [applyingWbs, setApplyingWbs] = useState(false);
+  const [generatedWbsResult, setGeneratedWbsResult] = useState<{
+    mode: 'ai' | 'markdown' | 'template';
+    draft: GeneratedWbsDraft;
+  } | null>(null);
+
+  // Plan structure (Steps 2–3, plus dependencies, multi-assignees & memberRoles)
   const [phases, setPhases] = useState<PlanPhase[]>([]);
   const [milestones, setMilestones] = useState<PlanMilestone[]>([]);
   const [dependencies, setDependencies] = useState<Record<string, string[]>>({});
   const [taskAssignees, setTaskAssignees] = useState<Record<string, string[]>>({});
+  const [memberRoles, setMemberRoles] = useState<Record<string, MemberRoleType>>({});
   const [openPredPickerId, setOpenPredPickerId] = useState<string | null>(null);
   const [extraOpen, setExtraOpen] = useState<Record<string, boolean>>({});
   const [treeClosed, setTreeClosed] = useState<Record<string, boolean>>({});
@@ -161,6 +183,16 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     setMilestones(p.plan_json?.milestones ?? []);
     setDependencies(p.plan_json?.dependencies ?? {});
     setTaskAssignees(p.plan_json?.taskAssignees ?? {});
+    setMemberRoles(p.plan_json?.memberRoles ?? {});
+    if (
+      p.plan_json?.projectType === 'pilot' ||
+      p.plan_json?.projectType === 'launch' ||
+      p.plan_json?.projectType === 'event' ||
+      p.plan_json?.projectType === 'ops' ||
+      p.plan_json?.projectType === 'custom'
+    ) {
+      setProjectType(p.plan_json.projectType);
+    }
     setTasks(snap.tasks ?? []);
     setAssignees(snap.assignees ?? []);
   }, []);
@@ -304,16 +336,23 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
   };
 
   async function saveProjectMeta(overrides?: {
+    name?: string;
+    purpose?: string;
+    scopeIn?: string;
+    scopeOut?: string;
+    deliverable?: string;
     phases?: PlanPhase[];
     milestones?: PlanMilestone[];
     dependencies?: Record<string, string[]>;
     taskAssignees?: Record<string, string[]>;
+    memberRoles?: Record<string, MemberRoleType>;
+    projectType?: ProjectTemplateType;
     planned?: boolean;
     noDeadline?: boolean;
     deadline?: string;
     labelPrefix?: string;
   }): Promise<string | null> {
-    const trimmedName = name.trim();
+    const trimmedName = (overrides?.name ?? name).trim();
     if (!trimmedName) {
       setErrorMsg('請先填寫專案名稱。');
       return null;
@@ -325,31 +364,37 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     const effMiles = overrides?.milestones ?? milestones;
     const effDeps = overrides?.dependencies ?? dependencies;
     const effTaskAssignees = overrides?.taskAssignees ?? taskAssignees;
+    const effMemberRoles = overrides?.memberRoles ?? memberRoles;
+    const effProjectType = overrides?.projectType ?? projectType;
     const effPlanned = overrides?.planned ?? planned;
 
     setSaving(true);
     setErrorMsg('');
 
     try {
+      const planJsonPayload = {
+        phases: effPhases,
+        milestones: effMiles,
+        dependencies: effDeps,
+        taskAssignees: effTaskAssignees,
+        memberRoles: effMemberRoles,
+        projectType: effProjectType,
+      };
+
       if (!activeProjectId) {
         const res = await fetch('/api/projects', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             name: trimmedName,
-            purpose,
-            scopeIn,
-            scopeOut,
-            deliverable,
+            purpose: overrides?.purpose ?? purpose,
+            scopeIn: overrides?.scopeIn ?? scopeIn,
+            scopeOut: overrides?.scopeOut ?? scopeOut,
+            deliverable: overrides?.deliverable ?? deliverable,
             deadline: effDl,
             deadlineLabel: deadlineLabel.trim() || 'Deadline',
             planned: effPlanned,
-            planJson: {
-              phases: effPhases,
-              milestones: effMiles,
-              dependencies: effDeps,
-              taskAssignees: effTaskAssignees,
-            },
+            planJson: planJsonPayload,
           }),
         });
         const data = (await res.json().catch(() => ({}))) as {
@@ -371,19 +416,14 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: trimmedName,
-          purpose,
-          scopeIn,
-          scopeOut,
-          deliverable,
+          purpose: overrides?.purpose ?? purpose,
+          scopeIn: overrides?.scopeIn ?? scopeIn,
+          scopeOut: overrides?.scopeOut ?? scopeOut,
+          deliverable: overrides?.deliverable ?? deliverable,
           deadline: effDl,
           deadlineLabel: deadlineLabel.trim() || 'Deadline',
           planned: effPlanned,
-          planJson: {
-            phases: effPhases,
-            milestones: effMiles,
-            dependencies: effDeps,
-            taskAssignees: effTaskAssignees,
-          },
+          planJson: planJsonPayload,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
@@ -401,6 +441,243 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
       return null;
     } finally {
       setSaving(false);
+    }
+  }
+
+  function handleAddReverseStakeholder() {
+    const cleanName = revStName.trim();
+    if (!cleanName) return;
+    setReverseStakeholders((prev) => [
+      ...prev.filter((x) => x.name !== cleanName),
+      { name: cleanName, roleType: revStRole, specialty: revStSpec.trim() },
+    ]);
+    setRevStName('');
+    setRevStSpec('');
+  }
+
+  async function handleMarkdownFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    setMarkdownInput(text.slice(0, 12000));
+    e.target.value = '';
+  }
+
+  async function handleGenerateWbsDraft() {
+    setGeneratingWbs(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch('/api/plan/generate-wbs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          projectName: name.trim(),
+          deliverable: deliverable.trim(),
+          deadline: noDeadline ? null : deadline.trim() || null,
+          projectType,
+          stakeholders: reverseStakeholders,
+          markdownContent: markdownInput,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        mode?: 'ai' | 'markdown' | 'template';
+        draft?: GeneratedWbsDraft;
+        error?: string;
+      };
+      if (!res.ok || !data.ok || !data.draft) {
+        setErrorMsg(data.error || '產生草案失敗，請檢查輸入內容。');
+        return;
+      }
+      setGeneratedWbsResult({ mode: data.mode || 'template', draft: data.draft });
+    } catch {
+      setErrorMsg('網路錯誤，無法產生 WBS 草案。');
+    } finally {
+      setGeneratingWbs(false);
+    }
+  }
+
+  async function handleApplyWbsDraft() {
+    if (!generatedWbsResult) return;
+    const draft = generatedWbsResult.draft;
+    setApplyingWbs(true);
+    setErrorMsg('');
+
+    try {
+      const resolvedName = (name.trim() || draft.projectName || '新專案').slice(0, 120);
+      const resolvedPurpose = purpose.trim() || draft.purpose;
+      const resolvedDeliverable = deliverable.trim() || draft.deliverable;
+      const resolvedScopeIn = scopeIn.trim() || draft.scopeIn;
+      const resolvedScopeOut = scopeOut.trim() || draft.scopeOut;
+
+      setName(resolvedName);
+      setPurpose(resolvedPurpose);
+      setDeliverable(resolvedDeliverable);
+      setScopeIn(resolvedScopeIn);
+      setScopeOut(resolvedScopeOut);
+
+      // 1. Build phases & milestones with stable local IDs
+      const phaseKeyToId = new Map<string, string>();
+      const newPhases: PlanPhase[] = draft.phases.map((p) => {
+        const id = makeLocalId('ph');
+        phaseKeyToId.set(p.key, id);
+        return { id, name: p.name, goal: p.goal || '', s: '', e: '' };
+      });
+
+      const msKeyToId = new Map<string, string>();
+      const newMilestones: PlanMilestone[] = draft.milestones.map((m) => {
+        const id = makeLocalId('ms');
+        msKeyToId.set(m.key, id);
+        return {
+          id,
+          ph: phaseKeyToId.get(m.phaseKey) || '',
+          name: m.name,
+          date: m.date || '',
+          st: 'plan',
+          expect: '',
+          cr: m.criteria || '',
+          records: [],
+        };
+      });
+
+      const pid = await saveProjectMeta({
+        name: resolvedName,
+        purpose: resolvedPurpose,
+        deliverable: resolvedDeliverable,
+        scopeIn: resolvedScopeIn,
+        scopeOut: resolvedScopeOut,
+        phases: newPhases,
+        milestones: newMilestones,
+        projectType: draft.projectType,
+        labelPrefix: '已建立草案',
+      });
+      if (!pid) return;
+
+      // 2. Ensure stakeholders exist as project members & record their 3-type roles
+      const currentAssignees = [...assignees];
+      const nextMemberRoles: Record<string, MemberRoleType> = { ...memberRoles };
+      const nameToMemberId = new Map<string, string>();
+      for (const a of currentAssignees) {
+        nameToMemberId.set(a.display_name, a.id);
+      }
+
+      for (const st of reverseStakeholders) {
+        const existingId = nameToMemberId.get(st.name);
+        if (existingId) {
+          nextMemberRoles[existingId] = st.roleType;
+          continue;
+        }
+        const mRes = await fetch(`/api/projects/${pid}/members`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            displayName: st.name,
+            specialty: st.specialty || '',
+          }),
+        });
+        const mData = (await mRes.json().catch(() => ({}))) as {
+          member?: AssigneeOption;
+        };
+        if (mRes.ok && mData.member) {
+          currentAssignees.push(mData.member);
+          nameToMemberId.set(mData.member.display_name, mData.member.id);
+          nextMemberRoles[mData.member.id] = st.roleType;
+        }
+      }
+
+      // 3. Create tasks & subtasks in DB, mapping keys to real UUIDs
+      const createdTasks: TaskRecord[] = [...tasks];
+      const taskKeyToId = new Map<string, string>();
+      const nextTaskAssignees: Record<string, string[]> = { ...taskAssignees };
+
+      for (const tk of draft.tasks) {
+        const msId = msKeyToId.get(tk.milestoneKey) ?? null;
+        const matchedMemberIds = tk.assigneeNames
+          .map((nm) => nameToMemberId.get(nm))
+          .filter((id): id is string => Boolean(id));
+        const primaryAssigneeId = matchedMemberIds[0] ?? null;
+
+        const tRes = await fetch(`/api/projects/${pid}/tasks`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: tk.title,
+            milestoneId: msId,
+            assigneeMemberId: primaryAssigneeId,
+            startDate: tk.startDate || null,
+            dueDate: tk.dueDate || null,
+            initialSubtaskTitle: tk.subtasks[0] || '',
+          }),
+        });
+        const tData = (await tRes.json().catch(() => ({}))) as {
+          task?: TaskRecord;
+        };
+        if (tRes.ok && tData.task) {
+          createdTasks.push(tData.task);
+          taskKeyToId.set(tk.key, tData.task.id);
+          if (matchedMemberIds.length > 0) {
+            nextTaskAssignees[tData.task.id] = matchedMemberIds;
+          }
+          // Create remaining subtasks (index >= 1)
+          for (const subTitle of tk.subtasks.slice(1)) {
+            await fetch(`/api/projects/${pid}/tasks/${tData.task.id}/subtasks`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                title: subTitle,
+                clientRequestId: makeLocalId('sub'),
+              }),
+            });
+          }
+        }
+      }
+
+      // 4. Wire dependencies using real task IDs
+      const nextDeps: Record<string, string[]> = { ...dependencies };
+      for (const tk of draft.tasks) {
+        const realId = taskKeyToId.get(tk.key);
+        if (!realId) continue;
+        const realPreds = tk.predecessorKeys
+          .map((pk) => taskKeyToId.get(pk))
+          .filter((id): id is string => Boolean(id) && id !== realId);
+        if (realPreds.length > 0) {
+          nextDeps[realId] = realPreds;
+        }
+      }
+
+      setPhases(newPhases);
+      setMilestones(newMilestones);
+      setAssignees(currentAssignees);
+      setTasks(createdTasks);
+      setTaskAssignees(nextTaskAssignees);
+      setDependencies(nextDeps);
+      setMemberRoles(nextMemberRoles);
+
+      await saveProjectMeta({
+        name: resolvedName,
+        purpose: resolvedPurpose,
+        deliverable: resolvedDeliverable,
+        scopeIn: resolvedScopeIn,
+        scopeOut: resolvedScopeOut,
+        phases: newPhases,
+        milestones: newMilestones,
+        dependencies: nextDeps,
+        taskAssignees: nextTaskAssignees,
+        memberRoles: nextMemberRoles,
+        projectType: draft.projectType,
+        labelPrefix: '已套用草案',
+      });
+
+      setGeneratedWbsResult(null);
+      setReverseOpen(false);
+      // Jump straight to Step 5 (時程與分工) so the PM sees the generated tasks, dates, and dependencies!
+      if (!projectId) {
+        router.replace(`/project/${pid}/plan?step=5`);
+      }
+      setStep(5);
+      window.scrollTo({ top: 0 });
+    } finally {
+      setApplyingWbs(false);
     }
   }
 
@@ -1236,7 +1513,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           </div>
         )}
 
-        {/* STEP 1: 專案定義 */}
+        {/* STEP 1: 專案定義 + 反向拆解／Markdown 自動生成草案 */}
         {step === 1 && (
           <div>
             <div className="qhead">
@@ -1244,7 +1521,248 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                 <h1 className="q">{STEPS[0].title}</h1>
                 <p className="qs">{STEPS[0].hint}</p>
               </div>
+              <button
+                type="button"
+                className="btn qhead-toggle-btn"
+                data-testid="toggle-reverse-wbs-btn"
+                onClick={() => setReverseOpen((prev) => !prev)}
+                style={{ minHeight: 38, fontSize: 13.5, padding: '4px 16px', whiteSpace: 'nowrap', flexShrink: 0 }}
+              >
+                {reverseOpen ? '收合助手' : '反向拆解 / Markdown 匯入'}
+              </button>
             </div>
+
+            {reverseOpen && (
+              <div className="sheet rev-wbs-card" data-testid="reverse-wbs-panel">
+                <div className="rev-wbs-head">
+                  <div>
+                    <span className="rev-wbs-kicker">入門 PM 反向拆解助手</span>
+                    <h2>不知道怎麼拆任務？從「最後要交什麼」倒推</h2>
+                    <p>
+                      填幾個白話問題，或直接貼入／上傳專案 Markdown 筆記，系統會幫你產生可修改的階段、里程碑與任務草案。
+                    </p>
+                  </div>
+                </div>
+
+                <div className="rev-wbs-grid">
+                  <div>
+                    <label className="lbl" htmlFor="rev-del" style={{ marginTop: 0 }}>
+                      1. 最後要交出什麼成果？
+                    </label>
+                    <input
+                      id="rev-del"
+                      className="fi sm"
+                      data-testid="rev-deliverable-input"
+                      value={deliverable}
+                      onChange={(e) => setDeliverable(e.target.value)}
+                      placeholder="例如：完成診所 60 人收案試跑與標準操作流程"
+                    />
+                  </div>
+                  <div>
+                    <label className="lbl" htmlFor="rev-dl" style={{ marginTop: 0 }}>
+                      2. 預計什麼時候要交？
+                    </label>
+                    <input
+                      id="rev-dl"
+                      type="date"
+                      className="fi sm"
+                      data-testid="rev-deadline-input"
+                      value={noDeadline ? '' : deadline}
+                      disabled={noDeadline}
+                      onChange={(e) => setDeadline(e.target.value)}
+                    />
+                  </div>
+                </div>
+
+                <label className="lbl">3. 這是什麼類型的小專案？</label>
+                <div className="rev-type-pills" role="group" aria-label="專案類型">
+                  {(
+                    [
+                      ['pilot', '流程導入 / 試跑 Pilot'],
+                      ['launch', '產品 / 網頁上線'],
+                      ['event', '跨部門活動 / 訓練'],
+                      ['ops', '行政 SOP / 採購核銷'],
+                      ['custom', '一般專案'],
+                    ] as Array<[ProjectTemplateType, string]>
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className={`rev-type-btn ${projectType === val ? 'on' : ''}`}
+                      onClick={() => setProjectType(val)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <label className="lbl">
+                  4. 會牽涉到哪些人？（極簡分工：誰做事 / 誰配合 / 誰驗收）
+                </label>
+                <p className="rev-role-hint">
+                  小專案預設由 <strong>PM 自己</strong> 擔任里程碑驗收確認人；若有廠商、主管或跨部門窗口，可先加進來一起算入排程。
+                </p>
+                <div className="rev-stakeholder-form">
+                  <input
+                    className="fi sm"
+                    data-testid="rev-stakeholder-name"
+                    value={revStName}
+                    onChange={(e) => setRevStName(e.target.value)}
+                    placeholder="姓名或窗口（如 Miki）"
+                  />
+                  <select
+                    className="fi sm"
+                    data-testid="rev-stakeholder-role"
+                    value={revStRole}
+                    onChange={(e) => setRevStRole(e.target.value as MemberRoleType)}
+                  >
+                    <option value="doer">做事的人（執行）</option>
+                    <option value="partner">配合的人（窗口／廠商）</option>
+                    <option value="approver">驗收的人（PM／主管）</option>
+                  </select>
+                  <input
+                    className="fi sm"
+                    value={revStSpec}
+                    onChange={(e) => setRevStSpec(e.target.value)}
+                    placeholder="部門／專業（選填）"
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    data-testid="rev-stakeholder-add"
+                    style={{ minHeight: 38, padding: '4px 16px', fontSize: 13.5, whiteSpace: 'nowrap' }}
+                    onClick={handleAddReverseStakeholder}
+                  >
+                    ＋ 加入
+                  </button>
+                </div>
+
+                {reverseStakeholders.length > 0 && (
+                  <div className="rev-stakeholder-chips">
+                    {reverseStakeholders.map((st) => (
+                      <span key={st.name} className="rev-st-chip">
+                        <strong>{st.name}</strong>
+                        <em>
+                          {st.roleType === 'doer'
+                            ? '做事'
+                            : st.roleType === 'partner'
+                              ? '配合'
+                              : '驗收'}
+                        </em>
+                        {st.specialty && <span>· {st.specialty}</span>}
+                        <button
+                          type="button"
+                          aria-label={`移除 ${st.name}`}
+                          onClick={() =>
+                            setReverseStakeholders((prev) =>
+                              prev.filter((x) => x.name !== st.name)
+                            )
+                          }
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className="rev-md-head">
+                  <label className="lbl" htmlFor="rev-md" style={{ margin: 0 }}>
+                    5. 貼入或上傳專案內容 Markdown（選填，支援 AI / 結構解析）
+                  </label>
+                  <label className="rev-md-upload">
+                    <input
+                      type="file"
+                      accept=".md,.markdown,.txt"
+                      onChange={(e) => void handleMarkdownFileUpload(e)}
+                      style={{ display: 'none' }}
+                    />
+                    上傳 .md 檔案
+                  </label>
+                </div>
+                <textarea
+                  id="rev-md"
+                  className="fi rev-md-textarea"
+                  data-testid="rev-markdown-input"
+                  value={markdownInput}
+                  onChange={(e) => setMarkdownInput(e.target.value)}
+                  placeholder={`可貼上會議紀錄或簡單清單，例如：\n# 在宅計畫試跑\n## 階段一：前置準備\n### 收案SOP完成 (1/10)\n- [ ] 建立收案表單 @Miki\n- [ ] 確認廠商帳號開啟 @維克`}
+                />
+
+                <div className="rev-wbs-actions">
+                  <button
+                    type="button"
+                    className="btn dark"
+                    data-testid="generate-wbs-draft-btn"
+                    disabled={generatingWbs || applyingWbs}
+                    onClick={() => void handleGenerateWbsDraft()}
+                  >
+                    {generatingWbs ? '正在產生拆解草案...' : '自動產生可修改的 WBS 草案'}
+                  </button>
+                </div>
+
+                {generatedWbsResult && (
+                  <div className="rev-preview-box" data-testid="generated-wbs-preview">
+                    <div className="rev-preview-head">
+                      <div>
+                        <span className="rev-mode-pill">
+                          {generatedWbsResult.mode === 'ai'
+                            ? 'AI 智慧拆解'
+                            : generatedWbsResult.mode === 'markdown'
+                              ? 'Markdown 結構化解析'
+                              : '反向拆解模板草案'}
+                        </span>
+                        <h3>{generatedWbsResult.draft.projectName}</h3>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn dark"
+                        data-testid="apply-wbs-draft-btn"
+                        disabled={applyingWbs}
+                        onClick={() => void handleApplyWbsDraft()}
+                      >
+                        {applyingWbs ? '寫入中...' : '套用草案並進入時程微調 →'}
+                      </button>
+                    </div>
+                    <ul className="rev-preview-notes">
+                      {generatedWbsResult.draft.notes.map((n, idx) => (
+                        <li key={idx}>{n}</li>
+                      ))}
+                    </ul>
+                    <div className="rev-preview-tree">
+                      {generatedWbsResult.draft.milestones.map((ms) => {
+                        const msTasks = generatedWbsResult.draft.tasks.filter(
+                          (t) => t.milestoneKey === ms.key
+                        );
+                        return (
+                          <div key={ms.key} className="rev-prev-ms">
+                            <div className="rev-prev-ms-head">
+                              <i className="dia" aria-hidden="true" />
+                              <strong>{ms.name}</strong>
+                              <span>目標 {formatMD(ms.date)}</span>
+                            </div>
+                            <ul>
+                              {msTasks.map((tk) => (
+                                <li key={tk.key}>
+                                  <span>{tk.title}</span>
+                                  <span className="rev-prev-tk-meta">
+                                    {tk.assigneeNames.length > 0
+                                      ? `${tk.assigneeNames.join('、')} · `
+                                      : ''}
+                                    {formatMD(tk.startDate)}–{formatMD(tk.dueDate)}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="sheet">
               <label className="lbl" htmlFor="p-name" style={{ marginTop: 0 }}>
                 專案名稱 *

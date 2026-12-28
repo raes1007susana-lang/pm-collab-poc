@@ -2,6 +2,7 @@ import type { NextRequest } from 'next/server';
 import { createSupabaseAdminClient } from '@/lib/supabase/admin';
 import { createSupabaseAuthServerClient } from '@/lib/supabase/server';
 import { sha256Hex } from '@/lib/tokens';
+import { normalizePlanJson } from '@/lib/types';
 
 export const MEMBER_SESSION_COOKIE_NAME = 'poc_member_session';
 
@@ -197,7 +198,7 @@ export async function authorizeProjectAccess(
     const admin = createSupabaseAdminClient();
     const { data: project } = await admin
       .from('projects')
-      .select('id, owner_user_id')
+      .select('id, owner_user_id, plan_json')
       .eq('id', projectId)
       .maybeSingle();
 
@@ -212,6 +213,35 @@ export async function authorizeProjectAccess(
           projectId,
         },
       };
+    }
+
+    if (project) {
+      const planJson = normalizePlanJson(project.plan_json);
+      const gEntry = planJson.googleMembers?.[pm.userId];
+      if (gEntry?.memberId) {
+        const { data: mem } = await admin
+          .from('members')
+          .select('id, display_name')
+          .eq('id', gEntry.memberId)
+          .eq('project_id', projectId)
+          .eq('role', 'member')
+          .maybeSingle();
+
+        if (mem) {
+          return {
+            ok: true,
+            actor: {
+              role: 'member',
+              sessionId: `google:${pm.userId}`,
+              invitationId: 'share-code',
+              memberId: mem.id,
+              displayName: mem.display_name || pm.displayName,
+              projectId,
+              expiresAt: '2099-12-31T23:59:59.000Z',
+            },
+          };
+        }
+      }
     }
   }
 

@@ -25,11 +25,24 @@ export interface PlanMilestone {
   records: PlanMilestoneRecord[];
 }
 
+export type MemberRoleType = 'doer' | 'partner' | 'approver';
+
+export interface GoogleMemberEntry {
+  memberId: string;
+  email: string;
+  displayName: string;
+  joinedAt: string;
+}
+
 export interface ProjectPlanJson {
   phases: PlanPhase[];
   milestones: PlanMilestone[];
   dependencies?: Record<string, string[]>; // taskId -> predecessor taskIds
   taskAssignees?: Record<string, string[]>; // taskId -> memberIds (multi-assignee; falls back to task.assignee_member_id)
+  memberRoles?: Record<string, MemberRoleType>; // memberId -> simple collaboration role (誰做事/誰配合/誰驗收)
+  projectType?: string;
+  shareCode?: string; // Permanent Google-auth join share code (e.g. PM-7K3M-9W)
+  googleMembers?: Record<string, GoogleMemberEntry>; // auth.users.id -> permanent member binding
 }
 
 export interface ProjectRecord {
@@ -208,7 +221,84 @@ export function normalizePlanJson(raw: unknown): ProjectPlanJson {
     }
   }
 
-  return { phases, milestones, dependencies, taskAssignees };
+  const memberRoles: Record<string, MemberRoleType> = {};
+  if (
+    obj.memberRoles &&
+    typeof obj.memberRoles === 'object' &&
+    !Array.isArray(obj.memberRoles)
+  ) {
+    for (const [mid, roleVal] of Object.entries(
+      obj.memberRoles as Record<string, unknown>
+    )) {
+      if (
+        typeof mid === 'string' &&
+        mid.trim() &&
+        (roleVal === 'doer' || roleVal === 'partner' || roleVal === 'approver')
+      ) {
+        memberRoles[mid] = roleVal;
+      }
+    }
+  }
+
+  const projectType =
+    typeof obj.projectType === 'string' && obj.projectType.trim()
+      ? obj.projectType.trim().slice(0, 40)
+      : undefined;
+
+  const shareCode =
+    typeof obj.shareCode === 'string' && obj.shareCode.trim()
+      ? obj.shareCode.trim().toUpperCase().slice(0, 24)
+      : undefined;
+
+  const googleMembers: Record<string, GoogleMemberEntry> = {};
+  if (
+    obj.googleMembers &&
+    typeof obj.googleMembers === 'object' &&
+    !Array.isArray(obj.googleMembers)
+  ) {
+    for (const [uid, entry] of Object.entries(
+      obj.googleMembers as Record<string, unknown>
+    )) {
+      if (!uid || !entry || typeof entry !== 'object') continue;
+      const e = entry as Record<string, unknown>;
+      if (typeof e.memberId === 'string' && e.memberId.trim()) {
+        googleMembers[uid] = {
+          memberId: e.memberId.trim(),
+          email: typeof e.email === 'string' ? e.email.trim() : '',
+          displayName: typeof e.displayName === 'string' ? e.displayName.trim() : '',
+          joinedAt: typeof e.joinedAt === 'string' ? e.joinedAt : '',
+        };
+      }
+    }
+  }
+
+  return {
+    phases,
+    milestones,
+    dependencies,
+    taskAssignees,
+    ...(Object.keys(memberRoles).length > 0 ? { memberRoles } : {}),
+    ...(projectType ? { projectType } : {}),
+    ...(shareCode ? { shareCode } : {}),
+    ...(Object.keys(googleMembers).length > 0 ? { googleMembers } : {}),
+  };
+}
+
+const SHARE_CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+
+/**
+ * Generates an easy-to-read permanent project share code (e.g. PM-7K3M-9W).
+ */
+export function generateShareCode(): string {
+  let part1 = '';
+  let part2 = '';
+  for (let i = 0; i < 4; i++) {
+    part1 += SHARE_CODE_ALPHABET[Math.floor(Math.random() * SHARE_CODE_ALPHABET.length)];
+  }
+  for (let i = 0; i < 2; i++) {
+    part2 += SHARE_CODE_ALPHABET[Math.floor(Math.random() * SHARE_CODE_ALPHABET.length)];
+  }
+  return `PM-${part1}-${part2}`;
 }
 
 /**

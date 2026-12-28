@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { authorizeProjectAccess, requirePmOwner, UUID_REGEX } from '@/lib/auth';
 import { verifySameOrigin } from '@/lib/csrf';
 import { createSupabaseAdminClient } from '@/lib/supabase/admin';
-import { normalizePlanJson } from '@/lib/types';
+import { generateShareCode, normalizePlanJson } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
 
@@ -83,7 +83,19 @@ export async function GET(
   let members: unknown[] | undefined;
   let invitations: unknown[] | undefined;
 
+  const planJson = normalizePlanJson(projRes.data.plan_json);
+
   if (auth.actor.role === 'pm') {
+    // Ensure legacy/existing projects get a permanent share code automatically
+    if (!planJson.shareCode) {
+      planJson.shareCode = generateShareCode();
+      await admin
+        .from('projects')
+        .update({ plan_json: planJson })
+        .eq('id', projectId)
+        .eq('owner_user_id', auth.actor.userId);
+    }
+
     const [memRes, invRes] = await Promise.all([
       admin
         .from('members')
@@ -113,9 +125,22 @@ export async function GET(
     invitations = invRes.data ?? [];
   }
 
+  // Strip shareCode & googleMembers emails from non-PM actors
+  const visiblePlanJson =
+    auth.actor.role === 'pm'
+      ? planJson
+      : {
+          phases: planJson.phases,
+          milestones: planJson.milestones,
+          dependencies: planJson.dependencies,
+          taskAssignees: planJson.taskAssignees,
+          memberRoles: planJson.memberRoles,
+          projectType: planJson.projectType,
+        };
+
   const normalizedProject = {
     ...projRes.data,
-    plan_json: normalizePlanJson(projRes.data.plan_json),
+    plan_json: visiblePlanJson,
   };
 
   return NextResponse.json(
@@ -149,7 +174,7 @@ export async function GET(
 
 /**
  * PM-only: Update project definition, independent Project Deadline (or set null for 無固定期限),
- * weekly goal, planned state, and phases/milestones structure.
+ * weekly goal, planned state, phases/milestones structure, share code rotation, or Google member removal.
  * NEVER modifies individual task dates.
  */
 export async function PATCH(
@@ -180,6 +205,7 @@ export async function PATCH(
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
   }
 
+  const admin = createSupabaseAdminClient();
   const updates: Record<string, unknown> = {};
 
   if ('name' in body) {
@@ -225,15 +251,56 @@ export async function PATCH(
   if ('planned' in body && typeof body.planned === 'boolean') {
     updates.planned = body.planned;
   }
-  if ('planJson' in body) {
-    updates.plan_json = normalizePlanJson(body.planJson);
+
+  const needExistingPlan =
+    'planJson' in body ||
+    body.regenerateShareCode === true ||
+    typeof body.removeGoogleUserId === 'string';
+
+  if (needExistingPlan) {
+    const { data: existingProj } = await admin
+      .from('projects')
+      .select('plan_json')
+      .eq('id', projectId)
+      .eq('owner_user_id', auth.pm.userId)
+      .maybeSingle();
+
+    const existingPlan = normalizePlanJson(existingProj?.plan_json);
+    const nextPlan =
+      'planJson' in body
+        ? {
+            ...normalizePlanJson(body.planJson),
+            // Always preserve server-managed shareCode & googleMembers unless explicitly changed
+            shareCode: existingPlan.shareCode || generateShareCode(),
+            ...(existingPlan.googleMembers
+              ? { googleMembers: existingPlan.googleMembers }
+              : {}),
+          }
+        : { ...existingPlan };
+
+    if (body.regenerateShareCode === true) {
+      nextPlan.shareCode = generateShareCode();
+    }
+
+    if (
+      typeof body.removeGoogleUserId === 'string' &&
+      body.removeGoogleUserId.trim()
+    ) {
+      const uidToRemove = body.removeGoogleUserId.trim();
+      if (nextPlan.googleMembers && nextPlan.googleMembers[uidToRemove]) {
+        const updatedMembers = { ...nextPlan.googleMembers };
+        delete updatedMembers[uidToRemove];
+        nextPlan.googleMembers = updatedMembers;
+      }
+    }
+
+    updates.plan_json = nextPlan;
   }
 
   if (Object.keys(updates).length === 0) {
     return NextResponse.json({ error: 'No valid fields to update' }, { status: 400 });
   }
 
-  const admin = createSupabaseAdminClient();
   const { data: project, error } = await admin
     .from('projects')
     .update(updates)

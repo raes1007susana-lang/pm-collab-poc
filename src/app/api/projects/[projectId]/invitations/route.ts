@@ -36,9 +36,13 @@ export async function POST(
     );
   }
 
-  let body: { memberId?: unknown };
+  let body: { memberId?: unknown; ttlDays?: unknown; expiresAtDate?: unknown };
   try {
-    body = (await request.json()) as { memberId?: unknown };
+    body = (await request.json()) as {
+      memberId?: unknown;
+      ttlDays?: unknown;
+      expiresAtDate?: unknown;
+    };
   } catch {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
   }
@@ -71,9 +75,29 @@ export async function POST(
     );
   }
 
+  let expiresAtDateObj: Date;
+  if (
+    typeof body.expiresAtDate === 'string' &&
+    /^\d{4}-\d{2}-\d{2}$/.test(body.expiresAtDate.trim())
+  ) {
+    const parsed = new Date(`${body.expiresAtDate.trim()}T23:59:59.000Z`);
+    if (!Number.isNaN(parsed.getTime()) && parsed.getTime() > Date.now() + 60 * 60 * 1000) {
+      expiresAtDateObj = parsed;
+    } else {
+      expiresAtDateObj = new Date(Date.now() + 180 * 24 * 60 * 60 * 1000);
+    }
+  } else {
+    const requestedDays =
+      typeof body.ttlDays === 'number' && Number.isFinite(body.ttlDays)
+        ? Math.trunc(body.ttlDays)
+        : 180;
+    const clampedDays = Math.min(1825, Math.max(1, requestedDays));
+    expiresAtDateObj = new Date(Date.now() + clampedDays * 24 * 60 * 60 * 1000);
+  }
+
   const rawToken = generateHighEntropyToken();
   const tokenHash = sha256Hex(rawToken);
-  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  const expiresAt = expiresAtDateObj.toISOString();
 
   const { data: invitation, error: invErr } = await admin
     .from('invitations')

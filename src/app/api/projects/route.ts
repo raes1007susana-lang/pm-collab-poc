@@ -5,7 +5,7 @@ import {
 } from '@/lib/auth';
 import { verifySameOrigin } from '@/lib/csrf';
 import { createSupabaseAdminClient } from '@/lib/supabase/admin';
-import { normalizePlanJson } from '@/lib/types';
+import { generateShareCode, normalizePlanJson } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
 
@@ -28,26 +28,54 @@ export async function GET(request: NextRequest) {
   }
 
   const admin = createSupabaseAdminClient();
-  const { data: projects, error } = await admin
-    .from('projects')
-    .select(
-      'id, name, purpose, deadline, deadline_label, planned, owner_user_id, created_at, updated_at'
-    )
-    .eq('owner_user_id', pm.userId)
-    .order('created_at', { ascending: false });
+  const [ownedRes, joinedRes] = await Promise.all([
+    admin
+      .from('projects')
+      .select(
+        'id, name, purpose, deadline, deadline_label, planned, owner_user_id, created_at, updated_at'
+      )
+      .eq('owner_user_id', pm.userId)
+      .order('created_at', { ascending: false }),
+    admin
+      .from('projects')
+      .select(
+        'id, name, purpose, deadline, deadline_label, planned, owner_user_id, plan_json, created_at, updated_at'
+      )
+      .neq('owner_user_id', pm.userId)
+      .contains('plan_json', { googleMembers: { [pm.userId]: {} } })
+      .order('updated_at', { ascending: false }),
+  ]);
 
-  if (error) {
+  if (ownedRes.error) {
     return NextResponse.json(
-      { error: error.message },
+      { error: ownedRes.error.message },
       { status: 500, headers: { 'Cache-Control': 'no-store' } }
     );
   }
+
+  const joinedProjects = (joinedRes.data ?? [])
+    .filter((p) => {
+      const pj = normalizePlanJson(p.plan_json);
+      return Boolean(pj.googleMembers?.[pm.userId]?.memberId);
+    })
+    .map((p) => ({
+      id: p.id,
+      name: p.name,
+      purpose: p.purpose,
+      deadline: p.deadline,
+      deadline_label: p.deadline_label,
+      planned: p.planned,
+      owner_user_id: p.owner_user_id,
+      created_at: p.created_at,
+      updated_at: p.updated_at,
+    }));
 
   return NextResponse.json(
     {
       ok: true,
       pm: { id: pm.userId, email: pm.email, displayName: pm.displayName },
-      projects: projects ?? [],
+      projects: ownedRes.data ?? [],
+      joinedProjects,
     },
     { status: 200, headers: { 'Cache-Control': 'no-store' } }
   );
@@ -127,6 +155,10 @@ export async function POST(request: NextRequest) {
   }
 
   const projectId: string = created.project.id;
+  const normalizedPlan = normalizePlanJson(body.planJson);
+  if (!normalizedPlan.shareCode) {
+    normalizedPlan.shareCode = generateShareCode();
+  }
 
   const updateFields = {
     purpose: typeof body.purpose === 'string' ? body.purpose.trim().slice(0, 1000) : '',
@@ -140,7 +172,7 @@ export async function POST(request: NextRequest) {
         ? body.deadlineLabel.trim().slice(0, 40)
         : 'Deadline',
     planned: typeof body.planned === 'boolean' ? body.planned : false,
-    plan_json: normalizePlanJson(body.planJson),
+    plan_json: normalizedPlan,
   };
 
   const { data: updatedProject, error: updErr } = await admin
