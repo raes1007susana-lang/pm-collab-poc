@@ -3,6 +3,8 @@
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { CuteLoadingScreen } from '@/components/CuteLoadingScreen';
+import { EmptyStateCard } from '@/components/EmptyStateCard';
 import { IconRight } from '@/components/Icons';
 import { formatMD } from '@/lib/dates';
 import { createSupabaseBrowserClient } from '@/lib/supabase/browser';
@@ -253,9 +255,10 @@ export default function MyProjectsPage() {
 
   if (loading) {
     return (
-      <div className="lst">
-        <p style={{ color: 'var(--ink3)' }}>載入中...</p>
-      </div>
+      <CuteLoadingScreen
+        title="正在開啟你的專案工作台..."
+        subtitle="幫你把今日待辦、卡關與進度卡片排好"
+      />
     );
   }
 
@@ -412,52 +415,121 @@ export default function MyProjectsPage() {
         </div>
       </div>
 
-      {/* Master UI Onboarding Setup Guide */}
-      {showSetupGuide && (
-        <section className="setup-guide-card" data-testid="home-onboarding-guide">
-          <div className="setup-guide-head">
-            <div>
-              <span className="setup-kicker">ONBOARDING · 入門帶專案指南</span>
-              <h2>第一次帶專案？照這 3 步就能順順交辦出去</h2>
+      {/* Master UI Setup Guide Block */}
+      {showSetupGuide && (() => {
+        const hasProject = projects.length > 0;
+        const hasActiveOrDone = projects.some((p) => (p.activeTaskCount ?? 0) + (p.doneCount ?? 0) > 0);
+        const guideDoneCount = (hasProject ? 1 : 0) + (hasActiveOrDone ? 1 : 0);
+        return (
+          <section className="setup-guide-card mu-setup-guide" data-testid="home-onboarding-guide" aria-labelledby="setup-guide-title">
+            <header className="mu-setup-head">
+              <div>
+                <span className="setup-kicker">專案就緒清單</span>
+                <h2 id="setup-guide-title">第一次帶專案？照這 3 步就能順順交辦出去</h2>
+                <p className="mu-setup-sub">
+                  可依任何順序完成，系統會自動幫你打勾。
+                </p>
+              </div>
+              {(projects.length > 0 || joinedProjects.length > 0) && (
+                <button
+                  type="button"
+                  className="ib"
+                  aria-label="收起新手引導"
+                  onClick={() => setGuideOpen(false)}
+                >
+                  ✕
+                </button>
+              )}
+            </header>
+
+            <div className="mu-setup-prog-wrap">
+              <span className="mu-setup-prog-count" id="setup-guide-count">
+                已完成 {guideDoneCount} / 3 項
+              </span>
+              <div className="mu-prog-segmented" role="progressbar" aria-valuenow={guideDoneCount} aria-valuemin={0} aria-valuemax={3} aria-labelledby="setup-guide-count">
+                <span className={guideDoneCount >= 1 ? 'filled' : ''} />
+                <span className={guideDoneCount >= 2 ? 'filled' : ''} />
+                <span className={guideDoneCount >= 3 ? 'filled' : ''} />
+              </div>
             </div>
-            {(projects.length > 0 || joinedProjects.length > 0) && (
-              <button
-                type="button"
-                className="link"
-                onClick={() => setGuideOpen(false)}
-              >
-                收起
-              </button>
-            )}
-          </div>
-          <ol className="setup-steps-grid">
-            <li className={`setup-step-card${projects.length > 0 ? ' done' : ''}`}>
-              <span className="setup-num">{projects.length > 0 ? '✓' : '01'}</span>
-              <div>
-                <strong>定出最終成果與期限</strong>
-                <p>先用一句話寫出要交出什麼，或貼入會議 Markdown，系統協助反向拆出階段與里程碑。</p>
-                <Link href="/plan/new" className="setup-step-link">
-                  前往建立新專案 ›
-                </Link>
-              </div>
-            </li>
-            <li className="setup-step-card">
-              <span className="setup-num">02</span>
-              <div>
-                <strong>說清楚「交什麼」與「怎樣算做好」</strong>
-                <p>指定交付格式（連結／文字／檔案）與完成條件，指派前先看接案人會收到的內容。</p>
-              </div>
-            </li>
-            <li className="setup-step-card">
-              <span className="setup-num">03</span>
-              <div>
-                <strong>用分享碼或專屬連結邀請協作</strong>
-                <p>夥伴登入一次輸入分享碼即可永久加入；卡關求助、送出第 1 版與驗收全流程留痕。</p>
-              </div>
-            </li>
-          </ol>
-        </section>
-      )}
+
+            <ol className="mu-setup-list" aria-labelledby="setup-guide-title">
+              <li className={`mu-setup-row${hasProject ? ' done' : ''}`}>
+                <span className={`mu-icon-frame${hasProject ? ' success' : ''}`} aria-hidden="true">
+                  {hasProject ? '✓' : '01'}
+                </span>
+                <div className="mu-setup-body">
+                  <p className="mu-setup-title">定出最終成果與期限</p>
+                  <p className="mu-setup-desc">
+                    {hasProject
+                      ? `已建立 ${projects.length} 個專案，階段與里程碑隨時可調整。`
+                      : '用一句話寫出想交出什麼，或貼入會議 Markdown，系統協助反向拆出階段與任務。'}
+                  </p>
+                </div>
+                <span className="mu-setup-end">
+                  {hasProject ? (
+                    <span className="mu-setup-done-lbl">已完成</span>
+                  ) : (
+                    <Link href="/plan/new" className="btn dark" style={{ minHeight: 34, padding: '4px 12px', fontSize: 13, textDecoration: 'none' }}>
+                      建立專案
+                    </Link>
+                  )}
+                </span>
+              </li>
+
+              <li className={`mu-setup-row${hasActiveOrDone ? ' done' : ''}`}>
+                <span className={`mu-icon-frame${hasActiveOrDone ? ' success' : ''}`} aria-hidden="true">
+                  {hasActiveOrDone ? '✓' : '02'}
+                </span>
+                <div className="mu-setup-body">
+                  <p className="mu-setup-title">說清楚「交什麼」與「怎樣算做好」</p>
+                  <p className="mu-setup-desc">
+                    指定交付格式（連結／文字／檔案）與完成條件，指派前就能預覽夥伴會看到的畫面。
+                  </p>
+                </div>
+                <span className="mu-setup-end">
+                  {hasActiveOrDone ? (
+                    <span className="mu-setup-done-lbl">已完成</span>
+                  ) : hasProject ? (
+                    <Link
+                      href={projects[0].planned ? `/project/${projects[0].id}` : `/project/${projects[0].id}/plan`}
+                      className="btn dark"
+                      style={{ minHeight: 34, padding: '4px 12px', fontSize: 13, textDecoration: 'none' }}
+                    >
+                      去派發工作
+                    </Link>
+                  ) : (
+                    <span className="mu-setup-pending-lbl">待第一步後</span>
+                  )}
+                </span>
+              </li>
+
+              <li className="mu-setup-row">
+                <span className="mu-icon-frame" aria-hidden="true">03</span>
+                <div className="mu-setup-body">
+                  <p className="mu-setup-title">用分享碼或專屬連結邀請協作</p>
+                  <p className="mu-setup-desc">
+                    夥伴用 Google 帳號輸入分享碼即可永久加入；卡關求助、交付第 1 版與驗收全流程留痕。
+                  </p>
+                </div>
+                <span className="mu-setup-end">
+                  {hasProject ? (
+                    <Link
+                      href={`/project/${projects[0].id}`}
+                      className="btn"
+                      style={{ minHeight: 34, padding: '4px 12px', fontSize: 13, textDecoration: 'none' }}
+                    >
+                      管理成員
+                    </Link>
+                  ) : (
+                    <span className="mu-setup-pending-lbl">待建立專案</span>
+                  )}
+                </span>
+              </li>
+            </ol>
+          </section>
+        );
+      })()}
 
       {/* Logged-in quick share code join bar */}
       <form onSubmit={handleQuickJoinByCode} className="home-join-bar">
@@ -653,19 +725,29 @@ export default function MyProjectsPage() {
       )}
 
       {projects.length === 0 ? (
-        <div className="pl">
-          <div className="empty">
-            <p>目前還沒有自己建立的專案，點右上角「＋ 建立新專案」即可從零開始或匯入筆記。</p>
-          </div>
-        </div>
+        <EmptyStateCard
+          icon="folder"
+          title="還沒有建立任何專案"
+          description="只要寫下一句想交付的成果，或貼上會議紀錄 Markdown，我們就會幫你把階段、里程碑與任務先排出來。"
+          actions={
+            <Link
+              href="/plan/new"
+              className="btn dark"
+              style={{ textDecoration: 'none' }}
+            >
+              ＋ 建立第一個專案
+            </Link>
+          }
+        />
       ) : filteredProjects.length === 0 ? (
-        <div className="pl">
-          <div className="empty">
-            <p>找不到符合目前搜尋或篩選條件的自建專案。</p>
+        <EmptyStateCard
+          icon="search"
+          title="找不到符合條件的專案"
+          description="試著換個關鍵字，或點下方按鈕清除目前搜尋與篩選條件。"
+          actions={
             <button
               type="button"
               className="btn"
-              style={{ marginTop: 10 }}
               onClick={() => {
                 setHomeSearch('');
                 setHomeFilter('all');
@@ -673,8 +755,8 @@ export default function MyProjectsPage() {
             >
               顯示全部專案
             </button>
-          </div>
-        </div>
+          }
+        />
       ) : homeViewMode === 'cards' ? (
         <div className="rs-auto-grid" data-testid="home-projects-cards-grid">
           {filteredProjects.map((p) => {

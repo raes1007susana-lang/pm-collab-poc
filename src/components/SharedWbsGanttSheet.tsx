@@ -860,7 +860,7 @@ export function SharedWbsGanttSheet({
                             className="swg-phase-edit"
                             onClick={() => onEditPhaseStructure(grp.id)}
                           >
-                            拆解 ↗
+                            拆解階段
                           </button>
                         )}
                       </div>

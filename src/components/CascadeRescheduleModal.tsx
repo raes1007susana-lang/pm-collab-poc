@@ -114,6 +114,8 @@ export function CascadeRescheduleModal({
   }, [initialImpact, rescueContext, rescueDueDate]);
 
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
+  const [strategy, setStrategy] = useState<'sync' | 'parallel' | 'split'>('sync');
+  const [showMsgPreview, setShowMsgPreview] = useState(false);
   const [copiedMsg, setCopiedMsg] = useState(false);
 
   // Sync checked list whenever impactedTasks changes
@@ -139,9 +141,10 @@ export function CascadeRescheduleModal({
 
   if (!computedImpact) return null;
 
-  const selectedItems = computedImpact.impactedTasks.filter(
-    (item) => selectedIds[item.taskId]
-  );
+  const selectedItems =
+    strategy === 'parallel'
+      ? []
+      : computedImpact.impactedTasks.filter((item) => selectedIds[item.taskId]);
 
   // Gather conflicts among trigger + currently checked items
   const allActiveConflicts: Array<{ taskTitle: string; text: string }> = [];
@@ -162,6 +165,19 @@ export function CascadeRescheduleModal({
 
   const toggleItem = (taskId: string) => {
     setSelectedIds((prev) => ({ ...prev, [taskId]: !prev[taskId] }));
+  };
+
+  const handleSelectStrategy = (next: 'sync' | 'parallel' | 'split') => {
+    setStrategy(next);
+    if (next === 'sync' && computedImpact) {
+      const allOn: Record<string, boolean> = {};
+      for (const item of computedImpact.impactedTasks) allOn[item.taskId] = true;
+      setSelectedIds(allOn);
+    } else if (next === 'parallel' && computedImpact) {
+      const allOff: Record<string, boolean> = {};
+      for (const item of computedImpact.impactedTasks) allOff[item.taskId] = false;
+      setSelectedIds(allOff);
+    }
   };
 
   const overdueDays =
@@ -189,7 +205,11 @@ export function CascadeRescheduleModal({
     if (ownerText && ownerText !== '未分配') {
       lines.push(`負責人：${ownerText}`);
     }
-    if (selectedItems.length > 0) {
+    if (strategy === 'parallel') {
+      lines.push('處理方式：只順延本項工作，請後續窗口先啟動前置準備，目標保住整體期限。');
+    } else if (strategy === 'split') {
+      lines.push('處理方式：將先交付核心必交部分以對齊里程碑，非急迫細項延後補齊。');
+    } else if (selectedItems.length > 0) {
       lines.push(
         `連帶調整後續任務（${selectedItems.length} 項）：${selectedItems
           .map((i) => `${i.title} → ${formatMD(i.newDueDate)}`)
@@ -200,7 +220,7 @@ export function CascadeRescheduleModal({
       lines.push(
         `⚠ 風險提醒：${allActiveConflicts
           .map((c) => `${c.taskTitle}${c.text}`)
-          .join('；')}，建議盡快對齊是否平行趕工或縮減單次交付範圍。`
+          .join('；')}，建議對齊是否平行趕工或縮減單次交付範圍。`
       );
     } else {
       lines.push('✓ 目前評估仍在專案主要期限內，將持續追蹤進度。');
@@ -247,9 +267,9 @@ export function CascadeRescheduleModal({
               {isRescueMode ? (
                 <>
                   {overdueDays > 0
-                    ? `這項任務目前已逾期 ${overdueDays} 天。`
+                    ? `目前已逾期 ${overdueDays} 天。`
                     : ''}
-                  先選一個務實的新完成日，系統會即時試算後續哪些任務被卡到、是否撞到專案目標日。
+                  先選新完成日，再挑選處理方式，按下確認就會立刻更新任務期限。
                 </>
               ) : (
                 <>
@@ -262,7 +282,7 @@ export function CascadeRescheduleModal({
                       ? formatMD(computedImpact.triggerNewDueDate)
                       : '未定'}
                   </strong>
-                  ，以下後續任務的開始時間會被卡到。請勾選要一起順延的項目：
+                  ，請挑選處理方式並確認要一起順延的項目：
                 </>
               )}
             </p>
@@ -278,11 +298,11 @@ export function CascadeRescheduleModal({
           </button>
         </div>
 
-        {/* Rescue date simulator */}
+        {/* Step 1 in Modal: Target completion date */}
         {isRescueMode && (
           <div className="rescue-sim-box" data-testid="delay-rescue-simulator">
             <div className="rescue-sim-row">
-              <span className="rescue-sim-lbl">預計改到哪一天完成？</span>
+              <span className="rescue-sim-lbl">1. 改到哪一天完成？</span>
               <div className="rescue-quick-days">
                 {[2, 4, 7].map((d) => {
                   const target = addDays(today, d);
@@ -315,36 +335,100 @@ export function CascadeRescheduleModal({
         {allActiveConflicts.length > 0 ? (
           <div className="cascade-conflict-alert" data-testid="cascade-conflict-alert">
             <strong>
-              ⚠ 如果改到 {formatMD(rescueDueDate)}，會晚於原定目標日期：
+              ⚠ 若改到 {formatMD(computedImpact.triggerNewDueDate || rescueDueDate)}，將超過原訂目標：
             </strong>
             <ul>
               {allActiveConflicts.map((c, idx) => (
                 <li key={idx}>
-                  「{c.taskTitle}」順延後將{c.text}
+                  「{c.taskTitle}」{c.text}
                 </li>
               ))}
             </ul>
-            {computedImpact.impactedTasks.length === 0 && (
-              <p style={{ margin: '8px 0 0', fontSize: 13 }}>
-                目前沒有設定會被連帶延誤的後續任務，請先確認對應里程碑或專案交付日能否同步調整。
-              </p>
-            )}
           </div>
         ) : (
           isRescueMode && (
             <div className="rescue-safe-banner">
-              ✓ 調整到 {formatMD(rescueDueDate)} 仍在里程碑與專案期限內
+              ✓ 改到 {formatMD(rescueDueDate)} 仍在里程碑與專案期限內
               {computedImpact.impactedTasks.length === 0
-                ? '，且沒有會被連帶延誤的後續任務。'
+                ? '，沒有會被連帶延誤的後續任務。'
                 : '。'}
             </div>
           )
         )}
 
-        {computedImpact.impactedTasks.length > 0 && (
+        {/* Step 2 in Modal: Master UI Interactive Choice Cards */}
+        <div className="rescue-choice-sec" role="radiogroup" aria-label="選擇延誤處理策略">
+          <div className="rescue-section-lbl">
+            {isRescueMode ? '2. 選擇要採用的處理方式：' : '選擇要採用的處理方式：'}
+          </div>
+          <div className="mu-choice-grid">
+            <label className="mu-choice-card">
+              <input
+                type="radio"
+                name="rescue-strategy"
+                checked={strategy === 'sync'}
+                onChange={() => handleSelectStrategy('sync')}
+              />
+              <span className="mu-choice-indicator" aria-hidden="true" />
+              <span className="mu-choice-body">
+                <span className="mu-choice-head">
+                  <strong className="mu-choice-title">同步順延（最穩妥）</strong>
+                  <span className="mu-choice-badge">
+                    {computedImpact.impactedTasks.length > 0
+                      ? `順延 ${computedImpact.impactedTasks.length} 項後續`
+                      : '直接更新期限'}
+                  </span>
+                </span>
+                <span className="mu-choice-desc">
+                  同步調整本項與受影響後續日期，避免假性趕工。
+                </span>
+              </span>
+            </label>
+
+            <label className="mu-choice-card">
+              <input
+                type="radio"
+                name="rescue-strategy"
+                checked={strategy === 'parallel'}
+                onChange={() => handleSelectStrategy('parallel')}
+              />
+              <span className="mu-choice-indicator" aria-hidden="true" />
+              <span className="mu-choice-body">
+                <span className="mu-choice-head">
+                  <strong className="mu-choice-title">只改本項・後續平行推進</strong>
+                  <span className="mu-choice-badge">保住總期限</span>
+                </span>
+                <span className="mu-choice-desc">
+                  不往後推下游期限，改請下一位窗口先啟動準備。
+                </span>
+              </span>
+            </label>
+
+            <label className="mu-choice-card">
+              <input
+                type="radio"
+                name="rescue-strategy"
+                checked={strategy === 'split'}
+                onChange={() => handleSelectStrategy('split')}
+              />
+              <span className="mu-choice-indicator" aria-hidden="true" />
+              <span className="mu-choice-body">
+                <span className="mu-choice-head">
+                  <strong className="mu-choice-title">先交核心・拆小非急迫細項</strong>
+                  <span className="mu-choice-badge">分期交付</span>
+                </span>
+                <span className="mu-choice-desc">
+                  先交里程碑核心項目，其餘細項拆出延後（自動帶入話術）。
+                </span>
+              </span>
+            </label>
+          </div>
+        </div>
+
+        {computedImpact.impactedTasks.length > 0 && strategy !== 'parallel' && (
           <>
             <div className="rescue-section-lbl">
-              受影響的後續任務（{computedImpact.impactedTasks.length} 項）— 勾選要一起順延的項目：
+              勾選要一起順延的後續任務（{selectedItems.length}/{computedImpact.impactedTasks.length}）：
             </div>
             <div className="cascade-list">
               {computedImpact.impactedTasks.map((item) => {
@@ -406,39 +490,33 @@ export function CascadeRescheduleModal({
           </>
         )}
 
-        {/* Junior PM 3 rescue options */}
-        <div className="rescue-tips-box">
-          <div className="rescue-tips-title">不知道怎麼調最合適？3 個常見處理思路：</div>
-          <div className="rescue-tips-grid">
-            <div className="rescue-tip-card">
-              <b>1. 同步順延（最安全）</b>
-              <p>勾選上方受影響任務一起往後移，讓團隊拿到真實可達成的日期。</p>
+        {/* Compact One-Click Copy Sync Message Bar (collapsible preview) */}
+        <div className="rescue-msg-bar">
+          <div className="rescue-msg-summary">
+            <div className="rescue-msg-summary-txt">
+              <strong>同步通知話術</strong>
+              <span>已依所選日期與處理方式自動寫好，可一鍵複製貼給主管或窗口</span>
             </div>
-            <div className="rescue-tip-card">
-              <b>2. 平行趕工（保住 Deadline）</b>
-              <p>如果後續任務能先做準備，點「只更新本任務」，請下位負責人先啟動前置工作。</p>
-            </div>
-            <div className="rescue-tip-card">
-              <b>3. 拆小交付範圍</b>
-              <p>只把核心必交的部分留在這期，非急迫的子任務拆出延後，先達成里程碑。</p>
+            <div className="rescue-msg-summary-actions">
+              <button
+                type="button"
+                className="btn"
+                style={{ minHeight: 32, padding: '2px 10px', fontSize: 12.5 }}
+                onClick={() => setShowMsgPreview((v) => !v)}
+              >
+                {showMsgPreview ? '收合預覽 ▴' : '預覽內容 ▾'}
+              </button>
+              <button
+                type="button"
+                className={`btn um-copy-btn${copiedMsg ? ' copied' : ''}`}
+                style={{ minHeight: 32, padding: '2px 12px', fontSize: 12.5 }}
+                onClick={() => void handleCopySync()}
+              >
+                {copiedMsg ? '✓ 已複製話術' : '一鍵複製訊息'}
+              </button>
             </div>
           </div>
-        </div>
-
-        {/* One-click copy status message */}
-        <div className="rescue-msg-box">
-          <div className="rescue-msg-head">
-            <span>一鍵複製同步訊息（貼給主管或配合窗口）</span>
-            <button
-              type="button"
-              className="btn"
-              style={{ minHeight: 30, padding: '2px 12px', fontSize: 12.5 }}
-              onClick={() => void handleCopySync()}
-            >
-              {copiedMsg ? '✓ 已複製話術' : '複製訊息'}
-            </button>
-          </div>
-          <pre className="rescue-msg-pre">{syncDraftMessage}</pre>
+          {showMsgPreview && <pre className="rescue-msg-pre">{syncDraftMessage}</pre>}
         </div>
 
         <div className="modal-foot">
@@ -469,20 +547,28 @@ export function CascadeRescheduleModal({
             className="btn dark"
             disabled={saving}
             data-testid="cascade-confirm-btn"
-            onClick={() =>
-              onConfirm(
-                selectedItems,
-                isRescueMode ? rescueDueDate : undefined
-              )
-            }
+            onClick={() => {
+              if (strategy === 'parallel') {
+                onOnlyTrigger(isRescueMode ? rescueDueDate : undefined);
+              } else {
+                onConfirm(
+                  selectedItems,
+                  isRescueMode ? rescueDueDate : undefined
+                );
+              }
+            }}
           >
             {saving
               ? '儲存中...'
-              : selectedItems.length > 0
-                ? `確認並順延 ${selectedItems.length} 項任務`
-                : isRescueMode
-                  ? `確認改到 ${formatMD(rescueDueDate)}`
-                  : '確認儲存前置任務'}
+              : strategy === 'parallel'
+                ? isRescueMode
+                  ? `只改本項到 ${formatMD(rescueDueDate)}`
+                  : '只更新前置任務'
+                : selectedItems.length > 0
+                  ? `確認並順延 ${selectedItems.length} 項任務`
+                  : isRescueMode
+                    ? `確認改到 ${formatMD(rescueDueDate)}`
+                    : '確認儲存前置任務'}
           </button>
         </div>
       </section>

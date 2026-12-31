@@ -5,6 +5,7 @@ import { useParams, useRouter } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AssigneeWorkView } from '@/components/AssigneeWorkView';
 import { CascadeRescheduleModal } from '@/components/CascadeRescheduleModal';
+import { CuteLoadingScreen } from '@/components/CuteLoadingScreen';
 import {
   IconChev,
   IconLeft,
@@ -537,14 +538,14 @@ export default function ProjectHomePage() {
         setSaveState('error');
         if (err.code === 'forbidden_pm_only_field') {
           setFeedback(err.error || '僅 PM 可修改負責人、日期或里程碑。');
-          return;
+          return false;
         }
         accessDeniedRef.current = true;
         setAccessDenied({
           status: res.status,
           message: err.error || '存取已失效或邀請已被撤銷。',
         });
-        return;
+        return false;
       }
 
       if (res.status === 409) {
@@ -588,15 +589,19 @@ export default function ProjectHomePage() {
             );
           }
         }
-        return;
+        return false;
       }
 
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
         setSaveState('error');
         setFeedback(err.error || '儲存失敗，請重試。');
-        return;
+        return false;
       }
+
+      const okJson = (await res.json().catch(() => ({}))) as {
+        task?: TaskRecord;
+      };
 
       if (field === 'title') dirtyRef.current.title[task.id] = false;
       if (field === 'start_date') dirtyRef.current.start_date[task.id] = false;
@@ -607,15 +612,38 @@ export default function ProjectHomePage() {
         setBlockerEditingId(null);
       }
 
+      if (okJson.task) {
+        const updated = okJson.task;
+        baselinesRef.current[updated.id] = {
+          title: updated.title_version,
+          start_date: updated.start_date_version,
+          due_date: updated.due_date_version,
+          assignee_member_id: updated.assignee_version,
+          progress_status: updated.progress_status_version,
+          progress_note: updated.progress_note_version,
+          blocker: updated.blocker_version,
+        };
+        setSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                tasks: prev.tasks.map((t) => (t.id === updated.id ? updated : t)),
+              }
+            : prev
+        );
+      }
+
       setConflict((prev) =>
         prev && prev.taskId === task.id && prev.field === field ? null : prev
       );
       setSaveState('saved');
       setFeedback(`已儲存${FIELD_LABELS[field]}。`);
       await fetchSnapshot();
+      return true;
     } catch {
       setSaveState('error');
       setFeedback('網路中斷，輸入已保留，可重新送出。');
+      return false;
     }
   }
 
@@ -666,13 +694,20 @@ export default function ProjectHomePage() {
     if (!snapshot) return;
     if (pendingCascade) {
       const { task, field, value } = pendingCascade;
+      const freshTask = snapshot.tasks.find((t) => t.id === task.id) ?? task;
+      const ok = await submitTaskFieldPatch(
+        freshTask,
+        field,
+        value,
+        field === 'start_date' ? freshTask.start_date_version : freshTask.due_date_version
+      );
+      if (!ok) return;
       setPendingCascade(null);
-      await submitTaskFieldPatch(task, field, value);
       for (const item of selectedItems) {
         const target = snapshot.tasks.find((t) => t.id === item.taskId);
         if (!target) continue;
-        await submitTaskFieldPatch(target, 'start_date', item.newStartDate);
-        await submitTaskFieldPatch(target, 'due_date', item.newDueDate);
+        await submitTaskFieldPatch(target, 'start_date', item.newStartDate, target.start_date_version);
+        await submitTaskFieldPatch(target, 'due_date', item.newDueDate, target.due_date_version);
       }
       if (selectedItems.length > 0) {
         setFeedback(`已更新日期並同步順延 ${selectedItems.length} 項後續任務。`);
@@ -682,14 +717,30 @@ export default function ProjectHomePage() {
     }
 
     if (rescueTask && overrideNewDueDate) {
-      const targetTask = rescueTask;
+      const targetTask =
+        snapshot.tasks.find((t) => t.id === rescueTask.id) ?? rescueTask;
+      dirtyRef.current.due_date[targetTask.id] = false;
+      const okDue = await submitTaskFieldPatch(
+        targetTask,
+        'due_date',
+        overrideNewDueDate,
+        targetTask.due_date_version
+      );
+      if (!okDue) return;
+      if (targetTask.start_date && targetTask.start_date > overrideNewDueDate) {
+        await submitTaskFieldPatch(
+          targetTask,
+          'start_date',
+          overrideNewDueDate,
+          targetTask.start_date_version
+        );
+      }
       setRescueTask(null);
-      await submitTaskFieldPatch(targetTask, 'due_date', overrideNewDueDate);
       for (const item of selectedItems) {
         const target = snapshot.tasks.find((t) => t.id === item.taskId);
         if (!target) continue;
-        await submitTaskFieldPatch(target, 'start_date', item.newStartDate);
-        await submitTaskFieldPatch(target, 'due_date', item.newDueDate);
+        await submitTaskFieldPatch(target, 'start_date', item.newStartDate, target.start_date_version);
+        await submitTaskFieldPatch(target, 'due_date', item.newDueDate, target.due_date_version);
       }
       setFeedback(
         selectedItems.length > 0
@@ -701,16 +752,39 @@ export default function ProjectHomePage() {
   }
 
   async function handleHomeCascadeOnlyTrigger(overrideNewDueDate?: string) {
+    if (!snapshot) return;
     if (pendingCascade) {
       const { task, field, value } = pendingCascade;
-      setPendingCascade(null);
-      await submitTaskFieldPatch(task, field, value);
+      const freshTask = snapshot.tasks.find((t) => t.id === task.id) ?? task;
+      const ok = await submitTaskFieldPatch(
+        freshTask,
+        field,
+        value,
+        field === 'start_date' ? freshTask.start_date_version : freshTask.due_date_version
+      );
+      if (ok) setPendingCascade(null);
       return;
     }
     if (rescueTask && overrideNewDueDate) {
-      const targetTask = rescueTask;
+      const targetTask =
+        snapshot.tasks.find((t) => t.id === rescueTask.id) ?? rescueTask;
+      dirtyRef.current.due_date[targetTask.id] = false;
+      const okDue = await submitTaskFieldPatch(
+        targetTask,
+        'due_date',
+        overrideNewDueDate,
+        targetTask.due_date_version
+      );
+      if (!okDue) return;
+      if (targetTask.start_date && targetTask.start_date > overrideNewDueDate) {
+        await submitTaskFieldPatch(
+          targetTask,
+          'start_date',
+          overrideNewDueDate,
+          targetTask.start_date_version
+        );
+      }
       setRescueTask(null);
-      await submitTaskFieldPatch(targetTask, 'due_date', overrideNewDueDate);
       setFeedback(`已更新「${targetTask.title}」期限為 ${formatMD(overrideNewDueDate)}（保留後續平行推進）。`);
     }
   }
@@ -2158,9 +2232,10 @@ export default function ProjectHomePage() {
 
   if (!snapshot) {
     return (
-      <div className="lst">
-        <p style={{ color: 'var(--ink3)' }}>載入專案主頁...</p>
-      </div>
+      <CuteLoadingScreen
+        title="正在開啟專案主頁..."
+        subtitle="整理待辦優先序、里程碑與甘特圖中"
+      />
     );
   }
 
@@ -2601,12 +2676,15 @@ export default function ProjectHomePage() {
         />
       )}
 
-      {/* ===== PM 成員管理與協作分享抽屜 ===== */}
+      {/* ===== PM 成員管理與協作分享抽屜（可摺疊資訊卡） ===== */}
       {isPm && memberDrawerOpen && (() => {
         const shareCode = snapshot.project.plan_json?.shareCode || '';
         const googleMembersEntries = Object.entries(
           snapshot.project.plan_json?.googleMembers ?? {}
         );
+        const activeInviteCount = (snapshot.invitations ?? []).filter(
+          (inv) => !inv.revoked_at && new Date(inv.expires_at).getTime() > Date.now()
+        ).length;
         return (
           <div className="ov" data-testid="member-mgmt-drawer">
             <button
@@ -2634,184 +2712,211 @@ export default function ProjectHomePage() {
                   <IconX />
                 </button>
               </div>
-              <p style={{ fontSize: 14, color: 'var(--ink3)' }}>
-                有 Google 帳號的夥伴只要輸入分享碼即可永久加入專案；沒使用 Google 帳號的外部窗口，也可以改發免登入限時專屬連結。
+              <p style={{ fontSize: 13.5, color: 'var(--ink3)', marginBottom: 14 }}>
+                點選下方任一張資訊卡可展開或收合細節；Google 夥伴可用分享碼永久加入，外部窗口也可發限時免登入連結。
               </p>
 
-              {/* 方式一：Google 帳號 + 分享碼永久加入 */}
-              <div className="drs">
-                <div className="share-code-box" data-testid="share-code-box">
-                  <div className="share-code-head">
-                    <h3>方式 1：Google 帳號＋分享碼永久加入</h3>
-                    <span className="share-code-badge">推薦・永久有效</span>
+              {/* 資訊卡 1：Google 帳號＋分享碼永久加入 */}
+              <details className="member-fold-card" open>
+                <summary className="member-fold-summary">
+                  <div className="member-fold-title">
+                    <strong>方式 1：Google 帳號＋分享碼</strong>
+                    <span className="member-fold-sub">推薦 · 永久有效</span>
                   </div>
-                  <p className="share-code-desc">
-                    把分享碼或加入連結傳給團隊成員，對方用自己的 Google 帳號登入後就會永久綁定在專案裡，不會過期、也不用每次重發連結。
-                  </p>
-                  <div className="share-code-display">
-                    <span className="share-code-val" data-testid="project-share-code">
-                      {shareCode || '尚未產生'}
-                    </span>
-                    <div className="share-code-actions">
-                      {shareCode && (
-                        <>
-                          <button
-                            type="button"
-                            className="btn dark"
-                            data-testid="copy-share-code-btn"
-                            style={{ minHeight: 34, padding: '4px 12px', fontSize: 13 }}
-                            onClick={() => void copyLink('share-code', shareCode)}
-                          >
-                            {copiedId === 'share-code' ? '已複製分享碼' : '複製分享碼'}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn"
-                            data-testid="copy-share-join-url-btn"
-                            style={{ minHeight: 34, padding: '4px 12px', fontSize: 13 }}
-                            onClick={() => {
-                              const joinUrl = `${window.location.origin}/join?code=${encodeURIComponent(shareCode)}`;
-                              void copyLink('share-join-url', joinUrl);
-                            }}
-                          >
-                            {copiedId === 'share-join-url' ? '已複製連結' : '複製加入連結'}
-                          </button>
-                        </>
-                      )}
-                      <button
-                        type="button"
-                        className="btn"
-                        data-testid="regenerate-share-code-btn"
-                        style={{ minHeight: 34, padding: '4px 12px', fontSize: 13 }}
-                        disabled={saveState === 'saving'}
-                        onClick={() => void handleRegenerateShareCode()}
-                      >
-                        更換分享碼
-                      </button>
-                    </div>
-                  </div>
-
-                  {googleMembersEntries.length > 0 && (
-                    <div className="google-members-list" data-testid="google-members-list">
-                      <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink2)' }}>
-                        已綁定 Google 帳號加入的成員（{googleMembersEntries.length} 位）
+                  <span className="member-fold-meta">
+                    {shareCode ? `代碼 ${shareCode}` : '未產生'} · 已綁定 {googleMembersEntries.length} 位
+                  </span>
+                </summary>
+                <div className="member-fold-body">
+                  <div className="share-code-box" data-testid="share-code-box">
+                    <p className="share-code-desc">
+                      把分享碼或加入連結傳給夥伴，對方用 Google 登入後即永久綁定專案、不會過期。
+                    </p>
+                    <div className="share-code-display">
+                      <span className="share-code-val" data-testid="project-share-code">
+                        {shareCode || '尚未產生'}
+                      </span>
+                      <div className="share-code-actions">
+                        {shareCode && (
+                          <>
+                            <button
+                              type="button"
+                              className="btn dark"
+                              data-testid="copy-share-code-btn"
+                              style={{ minHeight: 34, padding: '4px 12px', fontSize: 13 }}
+                              onClick={() => void copyLink('share-code', shareCode)}
+                            >
+                              {copiedId === 'share-code' ? '已複製分享碼' : '複製分享碼'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              data-testid="copy-share-join-url-btn"
+                              style={{ minHeight: 34, padding: '4px 12px', fontSize: 13 }}
+                              onClick={() => {
+                                const joinUrl = `${window.location.origin}/join?code=${encodeURIComponent(shareCode)}`;
+                                void copyLink('share-join-url', joinUrl);
+                              }}
+                            >
+                              {copiedId === 'share-join-url' ? '已複製連結' : '複製加入連結'}
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          className="btn"
+                          data-testid="regenerate-share-code-btn"
+                          style={{ minHeight: 34, padding: '4px 12px', fontSize: 13 }}
+                          disabled={saveState === 'saving'}
+                          onClick={() => void handleRegenerateShareCode()}
+                        >
+                          更換分享碼
+                        </button>
                       </div>
-                      {googleMembersEntries.map(([uid, entry]) => (
-                        <div key={uid} className="google-member-row">
-                          <div className="google-member-meta">
-                            <strong>{entry.displayName}</strong>
-                            <span>
-                              {entry.email || 'Google 帳號'} ・ 加入於{' '}
-                              {new Date(entry.joinedAt).toLocaleDateString('zh-TW')}
-                            </span>
-                          </div>
-                          <button
-                            type="button"
-                            className="btn danger"
-                            style={{ minHeight: 30, padding: '2px 10px', fontSize: 12.5 }}
-                            disabled={saveState === 'saving'}
-                            onClick={() =>
-                              void handleRemoveGoogleMember(uid, entry.displayName)
-                            }
-                          >
-                            移除存取
-                          </button>
+                    </div>
+
+                    {googleMembersEntries.length > 0 && (
+                      <div className="google-members-list" data-testid="google-members-list">
+                        <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink2)' }}>
+                          已綁定 Google 帳號加入的成員（{googleMembersEntries.length} 位）
                         </div>
-                      ))}
+                        {googleMembersEntries.map(([uid, entry]) => (
+                          <div key={uid} className="google-member-row">
+                            <div className="google-member-meta">
+                              <strong>{entry.displayName}</strong>
+                              <span>
+                                {entry.email || 'Google 帳號'} ・ 加入於{' '}
+                                {new Date(entry.joinedAt).toLocaleDateString('zh-TW')}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn danger"
+                              style={{ minHeight: 30, padding: '2px 10px', fontSize: 12.5 }}
+                              disabled={saveState === 'saving'}
+                              onClick={() =>
+                                void handleRemoveGoogleMember(uid, entry.displayName)
+                              }
+                            >
+                              移除存取
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </details>
+
+              {/* 資訊卡 2：團隊成員與角色分類 */}
+              <details className="member-fold-card" open>
+                <summary className="member-fold-summary">
+                  <div className="member-fold-title">
+                    <strong>團隊成員與角色分類</strong>
+                    <span className="member-fold-sub">區分執行與驗收</span>
+                  </div>
+                  <span className="member-fold-meta">共 {nonPmMembers.length} 位夥伴</span>
+                </summary>
+                <div className="member-fold-body">
+                  <form onSubmit={handleAddMember} className="member-add-grid">
+                    <input
+                      className="fi sm"
+                      data-testid="drawer-new-member-input"
+                      value={newMemberName}
+                      onChange={(e) => setNewMemberName(e.target.value)}
+                      placeholder="成員姓名或窗口"
+                    />
+                    <input
+                      className="fi sm"
+                      value={newMemberSpecialty}
+                      onChange={(e) => setNewMemberSpecialty(e.target.value)}
+                      placeholder="專業／部門（如 財務、廠商）"
+                    />
+                    <select
+                      className="fi sm"
+                      value={newMemberRoleType}
+                      onChange={(e) =>
+                        setNewMemberRoleType(e.target.value as MemberRoleType)
+                      }
+                    >
+                      <option value="doer">做事的人（執行）</option>
+                      <option value="partner">配合的人（窗口/廠商）</option>
+                      <option value="approver">驗收的人（確認）</option>
+                    </select>
+                    <button
+                      className="btn dark"
+                      type="submit"
+                      data-testid="drawer-add-member-btn"
+                      disabled={saveState === 'saving' || !newMemberName.trim()}
+                      style={{ minHeight: 38, padding: '4px 16px', fontSize: 14 }}
+                    >
+                      ＋ 加入
+                    </button>
+                  </form>
+
+                  {nonPmMembers.length > 0 && (
+                    <div className="member-card-list">
+                      {nonPmMembers.map((m) => {
+                        const curRole = memberRoles[m.id] ?? 'doer';
+                        return (
+                          <div key={m.id} className="drawer-member-row">
+                            <div className="drawer-member-info">
+                              <strong>{m.display_name}</strong>
+                              {m.specialty && (
+                                <span className="drawer-member-spec">{m.specialty}</span>
+                              )}
+                            </div>
+                            <div className="drawer-member-actions">
+                              <select
+                                className="fi sm drawer-role-select"
+                                aria-label={`${m.display_name} 的協作角色`}
+                                value={curRole}
+                                onChange={(e) =>
+                                  void handleUpdateMemberRole(
+                                    m.id,
+                                    e.target.value as MemberRoleType
+                                  )
+                                }
+                              >
+                                <option value="doer">{ROLE_TYPE_LABELS.doer}</option>
+                                <option value="partner">{ROLE_TYPE_LABELS.partner}</option>
+                                <option value="approver">{ROLE_TYPE_LABELS.approver}</option>
+                              </select>
+                              <button
+                                type="button"
+                                className="btn"
+                                data-testid={`generate-invite-${m.display_name}`}
+                                aria-label={`為 ${m.display_name} 產生免登入連結`}
+                                style={{ minHeight: 32, padding: '3px 11px', fontSize: 12.5 }}
+                                onClick={() => void handleGenerateInvite(m)}
+                                disabled={saveState === 'saving'}
+                              >
+                                產生連結
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
-              </div>
+              </details>
 
-              <div className="drs">
-                <h3>新增成員與角色分類（指派任務／區分誰做事、誰配合、誰驗收）</h3>
-                <form onSubmit={handleAddMember} className="member-add-grid">
-                  <input
-                    className="fi sm"
-                    data-testid="drawer-new-member-input"
-                    value={newMemberName}
-                    onChange={(e) => setNewMemberName(e.target.value)}
-                    placeholder="成員姓名或窗口"
-                  />
-                  <input
-                    className="fi sm"
-                    value={newMemberSpecialty}
-                    onChange={(e) => setNewMemberSpecialty(e.target.value)}
-                    placeholder="專業／部門（如 財務、廠商）"
-                  />
-                  <select
-                    className="fi sm"
-                    value={newMemberRoleType}
-                    onChange={(e) =>
-                      setNewMemberRoleType(e.target.value as MemberRoleType)
-                    }
-                  >
-                    <option value="doer">做事的人（執行）</option>
-                    <option value="partner">配合的人（窗口/廠商）</option>
-                    <option value="approver">驗收的人（確認）</option>
-                  </select>
-                  <button
-                    className="btn dark"
-                    type="submit"
-                    data-testid="drawer-add-member-btn"
-                    disabled={saveState === 'saving' || !newMemberName.trim()}
-                    style={{ minHeight: 38, padding: '4px 16px', fontSize: 14 }}
-                  >
-                    加入
-                  </button>
-                </form>
-
-                {nonPmMembers.length > 0 && (
-                  <div style={{ marginTop: 12 }}>
-                    {nonPmMembers.map((m) => {
-                      const curRole = memberRoles[m.id] ?? 'doer';
-                      return (
-                        <div key={m.id} className="drawer-member-row">
-                          <div className="drawer-member-info">
-                            <strong>{m.display_name}</strong>
-                            {m.specialty && (
-                              <span className="drawer-member-spec">{m.specialty}</span>
-                            )}
-                            <select
-                              className="fi sm drawer-role-select"
-                              aria-label={`${m.display_name} 的協作角色`}
-                              value={curRole}
-                              onChange={(e) =>
-                                void handleUpdateMemberRole(
-                                  m.id,
-                                  e.target.value as MemberRoleType
-                                )
-                              }
-                            >
-                              <option value="doer">{ROLE_TYPE_LABELS.doer}</option>
-                              <option value="partner">{ROLE_TYPE_LABELS.partner}</option>
-                              <option value="approver">{ROLE_TYPE_LABELS.approver}</option>
-                            </select>
-                          </div>
-                          <button
-                            type="button"
-                            className="btn"
-                            data-testid={`generate-invite-${m.display_name}`}
-                            style={{ minHeight: 34, padding: '4px 14px', fontSize: 13 }}
-                            onClick={() => void handleGenerateInvite(m)}
-                            disabled={saveState === 'saving'}
-                          >
-                            產生免登入連結
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* 方式二：免登入限時專屬連結（折疊收合，保留給不使用 Google 帳號的窗口） */}
+              {/* 資訊卡 3：方式二：免登入限時專屬連結（預設收合，減少視覺負擔） */}
               <details
-                className="timed-links-fold"
-                open={generatedLinks.length > 0 || (snapshot.invitations ?? []).length > 0}
+                className="member-fold-card"
+                open={generatedLinks.length > 0}
               >
-                <summary>方式 2：免登入限時專屬連結（給不用 Google 登入的窗口）</summary>
-                <div className="drs">
+                <summary className="member-fold-summary">
+                  <div className="member-fold-title">
+                    <strong>方式 2：免登入限時連結</strong>
+                    <span className="member-fold-sub">給不用 Google 的窗口</span>
+                  </div>
+                  <span className="member-fold-meta">
+                    效期 {inviteTtlOption === 'deadline' ? '交付日' : `${inviteTtlOption} 天`} · {activeInviteCount} 筆有效
+                  </span>
+                </summary>
+                <div className="member-fold-body">
                   <div className="invite-ttl-head">
                     <h3>連結效期設定</h3>
                     <div className="invite-ttl-pick">
@@ -2841,111 +2946,111 @@ export default function ProjectHomePage() {
                     </div>
                   </div>
                   {nonPmMembers.length === 0 && (
-                    <p style={{ fontSize: 14, color: 'var(--mute)' }}>
-                      請先在上方「新增成員與角色分類」加入組員，即可點擊「產生免登入連結」。
+                    <p style={{ fontSize: 13.5, color: 'var(--mute)', marginTop: 8 }}>
+                      請先在上方「團隊成員與角色分類」加入組員，即可點擊「產生連結」。
                     </p>
                   )}
-                </div>
 
-                {generatedLinks.length > 0 && (
-                  <div className="drs">
-                    <h3>剛產生的專屬連結（請複製私下傳給組員）</h3>
-                    {generatedLinks.map((item) => (
-                      <div
-                        key={item.invitationId}
-                        style={{
-                          background: 'var(--bg)',
-                          borderRadius: 10,
-                          padding: 12,
-                          marginBottom: 10,
-                        }}
-                      >
+                  {generatedLinks.length > 0 && (
+                    <div style={{ marginTop: 14 }}>
+                      <h3 style={{ fontSize: 13.5, marginBottom: 8 }}>剛產生的專屬連結（請複製私下傳給組員）</h3>
+                      {generatedLinks.map((item) => (
                         <div
+                          key={item.invitationId}
                           style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            alignItems: 'center',
-                            marginBottom: 6,
+                            background: 'var(--bg)',
+                            borderRadius: 10,
+                            padding: 12,
+                            marginBottom: 10,
                           }}
                         >
-                          <strong>
-                            {item.memberName}
-                            <span style={{ fontSize: 12, fontWeight: 400, color: 'var(--ink3)', marginLeft: 8 }}>
-                              到期：{new Date(item.expiresAt).toLocaleDateString('zh-TW')}
-                            </span>
-                          </strong>
-                          <button
-                            type="button"
-                            className="btn"
-                            style={{ minHeight: 32, padding: '2px 12px', fontSize: 13 }}
-                            onClick={() =>
-                              void copyLink(item.invitationId, item.inviteUrl)
-                            }
+                          <div
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              marginBottom: 6,
+                            }}
                           >
-                            {copiedId === item.invitationId ? '已複製' : '複製連結'}
-                          </button>
-                        </div>
-                        <code
-                          data-testid={`invite-url-${item.memberName}`}
-                          style={{
-                            display: 'block',
-                            wordBreak: 'break-all',
-                            fontSize: 12,
-                            color: 'var(--ink2)',
-                          }}
-                        >
-                          {item.inviteUrl}
-                        </code>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {(snapshot.invitations ?? []).length > 0 && (
-                  <div className="drs">
-                    <h3>已發放的限時連結紀錄</h3>
-                    {(snapshot.invitations ?? []).map((inv) => {
-                      const revoked = Boolean(inv.revoked_at);
-                      const expired = new Date(inv.expires_at).getTime() <= Date.now();
-                      const mName = assigneeMap.get(inv.member_id) ?? '組員';
-                      return (
-                        <div
-                          key={inv.id}
-                          style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            alignItems: 'center',
-                            padding: '8px 0',
-                            borderBottom: '1px solid var(--row)',
-                            gap: 8,
-                          }}
-                        >
-                          <div>
-                            <strong>{mName}</strong>{' '}
-                            <span className={`pill ${revoked || expired ? 'fx' : 'ok'}`}>
-                              {revoked ? '已撤銷' : expired ? '已過期' : '有效中'}
-                            </span>
-                            <div style={{ fontSize: 12, color: 'var(--mute)', marginTop: 2 }}>
-                              到期：{new Date(inv.expires_at).toLocaleDateString('zh-TW')}
-                            </div>
-                          </div>
-                          {!revoked && !expired && (
+                            <strong>
+                              {item.memberName}
+                              <span style={{ fontSize: 12, fontWeight: 400, color: 'var(--ink3)', marginLeft: 8 }}>
+                                到期：{new Date(item.expiresAt).toLocaleDateString('zh-TW')}
+                              </span>
+                            </strong>
                             <button
                               type="button"
-                              className="btn danger"
-                              data-testid={`revoke-invite-${inv.id}`}
-                              style={{ minHeight: 34, padding: '4px 12px', fontSize: 13 }}
-                              onClick={() => void handleRevokeInvitation(inv.id)}
-                              disabled={saveState === 'saving'}
+                              className="btn"
+                              style={{ minHeight: 32, padding: '2px 12px', fontSize: 13 }}
+                              onClick={() =>
+                                void copyLink(item.invitationId, item.inviteUrl)
+                              }
                             >
-                              撤銷連結
+                              {copiedId === item.invitationId ? '已複製' : '複製連結'}
                             </button>
-                          )}
+                          </div>
+                          <code
+                            data-testid={`invite-url-${item.memberName}`}
+                            style={{
+                              display: 'block',
+                              wordBreak: 'break-all',
+                              fontSize: 12,
+                              color: 'var(--ink2)',
+                            }}
+                          >
+                            {item.inviteUrl}
+                          </code>
                         </div>
-                      );
-                    })}
-                  </div>
-                )}
+                      ))}
+                    </div>
+                  )}
+
+                  {(snapshot.invitations ?? []).length > 0 && (
+                    <div style={{ marginTop: 14 }}>
+                      <h3 style={{ fontSize: 13.5, marginBottom: 6 }}>已發放的限時連結紀錄</h3>
+                      {(snapshot.invitations ?? []).map((inv) => {
+                        const revoked = Boolean(inv.revoked_at);
+                        const expired = new Date(inv.expires_at).getTime() <= Date.now();
+                        const mName = assigneeMap.get(inv.member_id) ?? '組員';
+                        return (
+                          <div
+                            key={inv.id}
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              padding: '8px 0',
+                              borderBottom: '1px solid var(--row)',
+                              gap: 8,
+                            }}
+                          >
+                            <div>
+                              <strong>{mName}</strong>{' '}
+                              <span className={`pill ${revoked || expired ? 'fx' : 'ok'}`}>
+                                {revoked ? '已撤銷' : expired ? '已過期' : '有效中'}
+                              </span>
+                              <div style={{ fontSize: 12, color: 'var(--mute)', marginTop: 2 }}>
+                                到期：{new Date(inv.expires_at).toLocaleDateString('zh-TW')}
+                              </div>
+                            </div>
+                            {!revoked && !expired && (
+                              <button
+                                type="button"
+                                className="btn danger"
+                                data-testid={`revoke-invite-${inv.id}`}
+                                style={{ minHeight: 34, padding: '4px 12px', fontSize: 13 }}
+                                onClick={() => void handleRevokeInvitation(inv.id)}
+                                disabled={saveState === 'saving'}
+                              >
+                                撤銷連結
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               </details>
             </section>
           </div>

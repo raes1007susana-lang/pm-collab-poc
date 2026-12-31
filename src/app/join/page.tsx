@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { CuteLoadingScreen } from '@/components/CuteLoadingScreen';
 import { IconLeft } from '@/components/Icons';
 import { createSupabaseBrowserClient } from '@/lib/supabase/browser';
 
@@ -256,11 +257,10 @@ export default function JoinProjectPage() {
   return (
     <Suspense
       fallback={
-        <div className="loginbox">
-          <div className="sheet">
-            <p style={{ color: 'var(--ink3)' }}>載入加入專案頁面...</p>
-          </div>
-        </div>
+        <CuteLoadingScreen
+          title="正在確認專案邀請..."
+          subtitle="準備好就帶你直接進入工作畫面"
+        />
       }
     >
       <JoinProjectContent />

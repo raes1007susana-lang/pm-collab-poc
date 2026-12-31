@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CascadeRescheduleModal } from '@/components/CascadeRescheduleModal';
+import { CuteLoadingScreen } from '@/components/CuteLoadingScreen';
 import {
   IconChev,
   IconDown,
@@ -59,10 +60,10 @@ const FOUR_STEPS: Array<{
   label: string;
   sub: string;
 }> = [
-  { num: 1, label: '專案定義', sub: '想完成什麼？' },
-  { num: 2, label: '工作拆解', sub: '階段・里程碑・任務' },
-  { num: 3, label: '時程與分工', sub: '誰做・何時完成' },
-  { num: 4, label: '規劃預覽', sub: '真的做完得了嗎？' },
+  { num: 1, label: '專案定義', sub: '設定目標與交件日' },
+  { num: 2, label: '工作拆解', sub: '切出階段與工作' },
+  { num: 3, label: '時程與分工', sub: '排期限與誰負責' },
+  { num: 4, label: '檢查並送出', sub: '確認無誤・準備上線' },
 ];
 
 const DIRECT_PH_ID = '__direct__';
@@ -2347,9 +2348,10 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
 
   if (loading) {
     return (
-      <div className="lst">
-        <p style={{ color: 'var(--ink3)' }}>載入專案規劃...</p>
-      </div>
+      <CuteLoadingScreen
+        title="正在載入專案規劃..."
+        subtitle="把階段、里程碑和甘特圖時間軸一起展開給你"
+      />
     );
   }
 
@@ -2359,6 +2361,35 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     .map((l) => l.trim())
     .filter(Boolean);
 
+  // Real readiness metrics so beginners always know where they are & when they can submit
+  const hasDefinition = Boolean(name.trim() || goal.trim());
+  const hasWbs = tasks.length > 0;
+  const assignedCount = tasks.filter((t) => (taskAssignees[t.id] ?? []).length > 0).length;
+  const datedCount = tasks.filter((t) => Boolean(t.due_date)).length;
+  const scheduleDone = hasWbs && assignedCount === tasks.length && datedCount === tasks.length;
+  const readyToSubmit = hasDefinition && hasWbs;
+
+  const stepMetaText = (num: number): string => {
+    if (num === 1) {
+      return hasDefinition ? '已定目標與期限' : '填寫成果與交件日';
+    }
+    if (num === 2) {
+      return hasWbs ? `${phases.length} 階段 · ${tasks.length} 項工作` : '拆出階段與工作';
+    }
+    if (num === 3) {
+      if (!hasWbs) return '排期限與負責人';
+      return scheduleDone
+        ? `已分工 ${assignedCount}/${tasks.length}`
+        : `分工 ${assignedCount}/${tasks.length} · 期限 ${datedCount}/${tasks.length}`;
+    }
+    if (step === 4) {
+      return diagnosticReport.issues.length === 0
+        ? '健檢通過・可立即送出'
+        : `${diagnosticReport.issues.length} 項提醒・也可送出`;
+    }
+    return readyToSubmit ? '可前往檢查並送出' : '完成前段後送出';
+  };
+
   return (
     <div
       id="pm-create"
@@ -2366,34 +2397,145 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
       data-testid="project-planner-page"
     >
       <div className="pc-frame">
-        {/* Top Chrome Bar */}
-        <header className="pc-bar">
-          <Link href="/" className="pc-nav-link">
-            <IconLeft />
-            <span>我的專案</span>
-          </Link>
-          {activeProjectId && planned && !localPreviewMode && (
-            <Link href={`/project/${activeProjectId}`} className="pc-nav-link">
-              返回執行主頁
-            </Link>
-          )}
-          <span className="pc-bar-sep" aria-hidden="true">›</span>
-          <strong className="pc-bar-title">
-            {projectId ? `調整規劃｜${name || '專案'}` : '建立新專案'}
-          </strong>
-          <div className="pc-bar-right">
-            <span className="pc-saved" data-testid="plan-saved-label">
-              {saving ? '儲存中...' : savedLabel}
-            </span>
-            <button
-              type="button"
-              className="pc-hint-toggle"
-              aria-pressed={guides}
-              onClick={() => setGuides((g) => !g)}
-            >
-              {guides ? '收起引導' : '顯示引導'}
-            </button>
+        {/* Single Unified Goal-Oriented Planner Header */}
+        <header className="pc-bar pc-bar-unified">
+          <div className="pc-bar-top-row">
+            <div className="pc-bar-left">
+              {activeProjectId && planned && !localPreviewMode ? (
+                <>
+                  <Link href={`/project/${activeProjectId}`} className="pc-nav-link">
+                    <IconLeft />
+                    <span>返回執行主頁</span>
+                  </Link>
+                  <Link href="/" className="pc-nav-sublink">
+                    我的專案
+                  </Link>
+                </>
+              ) : (
+                <Link href="/" className="pc-nav-link">
+                  <IconLeft />
+                  <span>我的專案</span>
+                </Link>
+              )}
+              <span className="pc-bar-sep" aria-hidden="true">›</span>
+              <strong className="pc-bar-title">
+                {projectId ? `調整規劃｜${name || '專案'}` : '建立新專案'}
+              </strong>
+            </div>
+
+            <div className="pc-bar-right">
+              <div
+                className={`pc-journey-pill${step === 4 && readyToSubmit ? ' ready' : ''}`}
+                data-testid="planner-journey-status"
+              >
+                {step < 4 ? (
+                  <>
+                    <span>
+                      進度 <b>{step}/4</b> · {step === 3 ? '下一步即可送出' : `還差 ${4 - step} 步準備送出`}
+                    </span>
+                    {readyToSubmit && (
+                      <button
+                        type="button"
+                        className="pc-journey-jump"
+                        onClick={() => void goToStep(4)}
+                      >
+                        直接去送出 →
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <span>
+                      {diagnosticReport.issues.length === 0
+                        ? '✓ 已完成檢核・可立即送出'
+                        : `最後一步 · ${diagnosticReport.issues.length} 項提醒可調整`}
+                    </span>
+                    <button
+                      type="button"
+                      className="pc-journey-submit"
+                      disabled={saving}
+                      onClick={() => void handleFinishPlan()}
+                    >
+                      {planned ? '儲存並返回 ✓' : '送出開始執行 ✓'}
+                    </button>
+                  </>
+                )}
+              </div>
+              <span className="pc-saved" data-testid="plan-saved-label">
+                {saving ? '儲存中...' : savedLabel}
+              </span>
+              <button
+                type="button"
+                className="pc-hint-toggle"
+                aria-pressed={guides}
+                onClick={() => setGuides((g) => !g)}
+              >
+                {guides ? '收起引導' : '顯示引導'}
+              </button>
+            </div>
           </div>
+
+          {/* Integrated Visual Journey Track (Where am I -> What's done -> Finish Line) */}
+          <nav className="pc-journey-track" aria-label="規劃進度與送出導覽">
+            <div
+              className="mu-prog-segmented pc-journey-segmented"
+              role="progressbar"
+              aria-valuenow={step}
+              aria-valuemin={1}
+              aria-valuemax={4}
+              aria-label={`目前規劃進度第 ${step} 步，共 4 步`}
+            >
+              {FOUR_STEPS.map((st) => (
+                <span
+                  key={st.num}
+                  className={
+                    st.num < step
+                      ? 'filled'
+                      : st.num === step
+                        ? 'active'
+                        : ''
+                  }
+                />
+              ))}
+            </div>
+            <div className="pc-journey-nodes">
+              {FOUR_STEPS.map((st) => {
+                const isCurrent = step === st.num;
+                const isDoneStep =
+                  !isCurrent &&
+                  ((st.num === 1 && hasDefinition) ||
+                    (st.num === 2 && hasWbs) ||
+                    (st.num === 3 && scheduleDone) ||
+                    st.num < step);
+                const canClick =
+                  st.num === 1 ||
+                  st.num <= maxVisitedStep ||
+                  Boolean(goal.trim() || name.trim());
+                return (
+                  <button
+                    key={st.num}
+                    type="button"
+                    className={`pc-jnode${isDoneStep ? ' done' : ''}${st.num === 4 ? ' goal' : ''}`}
+                    aria-current={isCurrent ? 'step' : undefined}
+                    data-testid={`plan-step-${st.num}`}
+                    disabled={!canClick}
+                    onClick={() => void goToStep(st.num)}
+                  >
+                    <span className="pc-jnode-dot">
+                      {isDoneStep ? '✓' : st.num === 4 && !isCurrent ? '⚑' : `0${st.num}`}
+                    </span>
+                    <span className="pc-jnode-txt">
+                      <strong>
+                        {st.label}
+                        {isCurrent && <em className="pc-jnode-now">目前在這</em>}
+                      </strong>
+                      <small>{stepMetaText(st.num)}</small>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </nav>
         </header>
 
         {localPreviewMode && (
@@ -2432,47 +2574,6 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
             </button>
           </div>
         )}
-
-        {/* Master UI Segmented Multi-Step Progress */}
-        <div className="pc-seg-progress" aria-hidden="true">
-          {FOUR_STEPS.map((st) => (
-            <span
-              key={st.num}
-              className={`pc-seg-bar${st.num < step ? ' done' : st.num === step ? ' active' : ''}`}
-            />
-          ))}
-        </div>
-
-        {/* 4-Step Progress Bar */}
-        <nav className="pc-steps" aria-label="規劃步驟">
-          {FOUR_STEPS.map((st) => {
-            const isCurrent = step === st.num;
-            const isVisited = !isCurrent && (st.num < step || (projectId && st.num <= 4));
-            const canClick =
-              st.num === 1 ||
-              st.num <= maxVisitedStep ||
-              Boolean(goal.trim() || name.trim());
-            return (
-              <button
-                key={st.num}
-                type="button"
-                className={`pc-step-btn${isVisited ? ' visited' : ''}`}
-                aria-current={isCurrent ? 'step' : undefined}
-                data-testid={`plan-step-${st.num}`}
-                disabled={!canClick}
-                onClick={() => void goToStep(st.num)}
-              >
-                <span className="pc-step-num">
-                  {isVisited ? '✓' : `0${st.num}`}
-                </span>
-                <span className="pc-step-txt">
-                  <strong>{st.label}</strong>
-                  <small>{st.sub}</small>
-                </span>
-              </button>
-            );
-          })}
-        </nav>
 
         <div className="pc-page">
           {/* ==============================================================
@@ -3634,7 +3735,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                           })
                         }
                       >
-                        詳細建立任務 ↗
+                        填寫完整任務
                       </button>
                     </div>
                   </div>
@@ -3783,12 +3884,12 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
               STEP 04: 規劃預覽（共用任務清單 35% ／ 甘特圖 65% + 新手健檢診斷）
              ============================================================== */}
           {step === 4 && (
-            <section aria-label="步驟四：規劃預覽" data-testid="step4-preview-workspace">
+            <section aria-label="步驟四：檢查並送出" data-testid="step4-preview-workspace">
               <div className="pc-head-row">
                 <div>
-                  <h1 className="pc-title">整個計畫真的執行得完嗎？</h1>
+                  <h1 className="pc-title">最後檢查：整個計畫準備送出了嗎？</h1>
                   <p className="pc-intro guide">
-                    這裡把焦點留給整體時間軸（清單 35% ／ 甘特圖 65%）。點選下方任一健檢提醒，甘特圖會直接捲動並標亮該任務讓你即時修正。
+                    你已經走到最後一步！點選下方任一健檢提醒即可直接在甘特圖修正；確認沒問題後，點擊右上或右下「送出」就能正式開始管理專案。
                   </p>
                 </div>
                 <div className="pc-wbs-stats">
@@ -3847,7 +3948,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                       className="pc-link"
                       onClick={() => void goToStep(2)}
                     >
-                      回去修改工作拆解 ↗
+                      修改工作拆解
                     </button>
                   </div>
                 </div>
@@ -3944,12 +4045,12 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
             </button>
             <span className="pc-mini">
               {step === 1
-                ? '可隨時切回範例或匯入筆記'
+                ? '完成第 1 步（1/4）：先寫下成果與期限，接下來就能拆工作'
                 : step === 2
-                  ? `${phases.length} 階段 · ${tasks.length} 任務（建立後仍可隨時回來編修）`
+                  ? `完成第 2 步（2/4）：已有 ${phases.length} 階段 · ${tasks.length} 任務，下一步排時程與分工`
                   : step === 3
-                    ? '調整日期不會自動通知團隊，確認後才會同步'
-                    : '點擊健檢項目即可直接在甘特圖調整'}
+                    ? '第 3 步（3/4）：排好誰做與截止日 → 下一步就是最後檢查並送出'
+                    : '第 4 步（4/4・最後一步）：確認無誤即可點右側送出開始執行'}
             </span>
           </div>
 
@@ -3975,7 +4076,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
               >
                 {generatingWbs
                   ? '正在拆解階段與任務...'
-                  : '下一步：工作拆解 →'}
+                  : '下一步：工作拆解 (2/4) →'}
               </button>
             )}
 
@@ -3987,7 +4088,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                 disabled={saving}
                 onClick={() => void goToStep(3)}
               >
-                下一步：時程與分工 →
+                下一步：時程與分工 (3/4) →
               </button>
             )}
 
@@ -3999,7 +4100,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                 disabled={saving}
                 onClick={() => void goToStep(4)}
               >
-                下一步：規劃預覽 →
+                下一步：最後檢查並送出 (4/4) →
               </button>
             )}
 
@@ -4011,7 +4112,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                 disabled={saving}
                 onClick={() => void handleFinishPlan()}
               >
-                {planned ? '儲存並返回執行主頁 ✓' : '完成規劃，開始執行 ✓'}
+                {planned ? '確認送出・儲存並返回主頁 ✓' : '確認送出・開始執行專案 ✓'}
               </button>
             )}
           </div>

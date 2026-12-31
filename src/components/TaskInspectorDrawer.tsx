@@ -238,6 +238,17 @@ export function TaskInspectorDrawer({
     setPart(initialPart);
   }, [initialPart]);
 
+  // Sync dueDate/startDate if task dates are saved externally (e.g., Delay Rescue modal) while drawer stays open
+  useEffect(() => {
+    if (mode !== 'edit' || !task) return;
+    setDraft((prev) => {
+      const nextStart = task.start_date ?? '';
+      const nextDue = task.due_date ?? '';
+      if (prev.startDate === nextStart && prev.dueDate === nextDue) return prev;
+      return { ...prev, startDate: nextStart, dueDate: nextDue };
+    });
+  }, [mode, task?.id, task?.start_date, task?.due_date]);
+
   const isDirty = useMemo(() => {
     if (mode === 'create') {
       return Boolean(

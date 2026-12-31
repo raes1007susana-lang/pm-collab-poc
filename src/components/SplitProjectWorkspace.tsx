@@ -10,6 +10,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
+import { EmptyStateCard } from '@/components/EmptyStateCard';
 import { addDays, diffDays, formatMD, formatMDW, todayIso } from '@/lib/dates';
 import { computeCascadeImpact, getSuccessors, getValidMilestones } from '@/lib/dependencies';
 import {
@@ -203,6 +204,14 @@ export function SplitProjectWorkspace({
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [previewDueDate, setPreviewDueDate] = useState<string | null>(null);
   const [dragFlight, setDragFlight] = useState<{ taskId: string; dateIso: string } | null>(null);
+
+  const selectedServerDue = useMemo(
+    () => snapshot.tasks.find((t) => t.id === selectedTaskId)?.due_date ?? null,
+    [selectedTaskId, snapshot.tasks]
+  );
+  useEffect(() => {
+    setPreviewDueDate(null);
+  }, [selectedTaskId, selectedServerDue]);
 
   // Inline quick add task (retains active filters)
   const [addOpen, setAddOpen] = useState<boolean>(false);
@@ -1174,14 +1183,14 @@ export function SplitProjectWorkspace({
                   title="開啟成員管理與分享碼面板"
                   onClick={onOpenMemberDrawer}
                 >
-                  <span>成員與分享{nonPmCount > 0 ? ` (${nonPmCount})` : ''} ↗</span>
+                  <span>成員與分享{nonPmCount > 0 ? ` (${nonPmCount})` : ''}</span>
                 </button>
                 <button
                   type="button"
                   className="helpkey duet-btn-outlined"
                   onClick={() => router.push(`/project/${project.id}/plan?step=2`)}
                 >
-                  <span>編輯規劃 ↗</span>
+                  <span>編輯規劃</span>
                 </button>
                 {onOpenClosurePanel && (
                   <button
@@ -1260,7 +1269,7 @@ export function SplitProjectWorkspace({
                     title="開啟右側里程碑總覽與驗收面板"
                     onClick={onOpenMilestoneOverview}
                   >
-                    里程碑驗收 {acceptedMiles}/{totalMiles} ↗
+                    里程碑驗收 {acceptedMiles}/{totalMiles}
                   </button>
                   {saveState === 'saving' && <span className="focus-save">儲存中...</span>}
                   {saveState === 'saved' && <span className="focus-save ok">已儲存</span>}
@@ -1320,7 +1329,7 @@ export function SplitProjectWorkspace({
                       data-testid="focus-handoff-btn"
                       onClick={() => onInspectTask(priorityTask, '')}
                     >
-                      <span>{priorityReview ? '驗收成果 ↗' : '回覆求助 ↗'}</span>
+                      <span>{priorityReview ? '驗收成果' : '回覆求助'}</span>
                     </button>
                   ) : prioritySubtasks.length > 0 ? (
                     <button
@@ -1356,7 +1365,7 @@ export function SplitProjectWorkspace({
                     title="開啟右側任務詳情抽屜"
                     onClick={() => onInspectTask(priorityTask)}
                   >
-                    <span>任務詳情抽屜 ↗</span>
+                    <span>任務詳情</span>
                   </button>
                 </div>
               ) : (
@@ -1406,7 +1415,7 @@ export function SplitProjectWorkspace({
                     type="button"
                     onClick={() => onInspectTask(priorityTask)}
                   >
-                    開啟任務詳情抽屜（留言／卡關）↗
+                    開啟任務詳情（留言／卡關）
                   </button>
                 </div>
               </div>
@@ -1433,11 +1442,12 @@ export function SplitProjectWorkspace({
               {isPm && (
                 <button
                   type="button"
-                  className="inline-add-btn duet-btn-outlined"
+                  className={`inline-add-btn inline-add-cta${addOpen ? ' active' : ''}`}
                   data-testid="inline-add-task-toggle"
+                  aria-expanded={addOpen}
                   onClick={() => setAddOpen((a) => !a)}
                 >
-                  {addOpen ? '收起新增' : '＋ 新增工作'}
+                  {addOpen ? '✕ 收起新增工作' : '＋ 新增工作'}
                 </button>
               )}
               {isPm && (trashedCount > 0 || showTrash) && (
@@ -1551,87 +1561,117 @@ export function SplitProjectWorkspace({
               )}
             </div>
 
-            {/* Inline quick-add bar */}
+            {/* Redesigned High-Contrast Inline Quick-Add Composer Card */}
             {isPm && addOpen && (
               <form
                 className="inline-add-bar"
                 data-testid="inline-add-task-form"
                 onSubmit={(e) => void handleSubmitInlineAdd(e)}
               >
-                <input
-                  className="inline-add-input"
-                  data-testid="inline-add-task-title"
-                  value={addTitle}
-                  onChange={(e) => setAddTitle(e.target.value)}
-                  placeholder="輸入一件要交辦的工作名稱..."
-                  required
-                />
-                <input
-                  type="date"
-                  className="inline-add-date"
-                  aria-label="截止日"
-                  value={addDueDate}
-                  onChange={(e) => setAddDueDate(e.target.value)}
-                />
-                <select
-                  className="inline-add-sel"
-                  aria-label="負責人"
-                  value={addAssigneeId}
-                  onChange={(e) => setAddAssigneeId(e.target.value)}
-                >
-                  <option value="">未分配負責人</option>
-                  {snapshot.assignees.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {resolveMemberDisplayName(a, {
-                        actorMemberId,
-                        isPmActor: isPm,
-                        memberNicknames,
-                      })}
-                    </option>
-                  ))}
-                </select>
-                {validMilestones.length > 0 && (
-                  <select
-                    className="inline-add-sel"
-                    aria-label="歸屬里程碑"
-                    value={addMilestoneId}
-                    onChange={(e) => setAddMilestoneId(e.target.value)}
-                  >
-                    <option value="">不綁定里程碑</option>
-                    {validMilestones.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name}
-                      </option>
-                    ))}
-                  </select>
-                )}
-                <button
-                  type="submit"
-                  className="solid"
-                  style={{ minHeight: 34, padding: '4px 14px' }}
-                  disabled={addingTask || !addTitle.trim()}
-                >
-                  {addingTask ? '新增中...' : '新增'}
-                </button>
-                {onOpenCreateTaskDrawer && (
+                <div className="inline-add-head">
+                  <div className="inline-add-head-txt">
+                    <strong>＋ 交辦／新增一項工作</strong>
+                    <span>先填名稱即可建立；需要驗收標準或子任務請點右側完整表單</span>
+                  </div>
+                  {onOpenCreateTaskDrawer && (
+                    <button
+                      type="button"
+                      className="inline-add-detail-btn"
+                      data-testid="inline-add-open-drawer-btn"
+                      onClick={() => {
+                        setAddOpen(false);
+                        onOpenCreateTaskDrawer({
+                          title: addTitle.trim() || undefined,
+                          dueDate: addDueDate || undefined,
+                          assigneeIds: addAssigneeId ? [addAssigneeId] : undefined,
+                          milestoneId: addMilestoneId || undefined,
+                        });
+                      }}
+                    >
+                      <span>＋ 填寫詳細設定（驗收標準・子任務）</span>
+                    </button>
+                  )}
+                </div>
+
+                <div className="inline-add-grid">
+                  <label className="inline-add-field title">
+                    <span>工作名稱 <em>*</em></span>
+                    <input
+                      className="inline-add-input"
+                      data-testid="inline-add-task-title"
+                      value={addTitle}
+                      onChange={(e) => setAddTitle(e.target.value)}
+                      placeholder="例如：確認診所教育訓練簡報並約定試講時間"
+                      required
+                    />
+                  </label>
+                  <label className="inline-add-field">
+                    <span>截止日期</span>
+                    <input
+                      type="date"
+                      className="inline-add-date"
+                      aria-label="截止日"
+                      value={addDueDate}
+                      onChange={(e) => setAddDueDate(e.target.value)}
+                    />
+                  </label>
+                  <label className="inline-add-field">
+                    <span>誰來負責</span>
+                    <select
+                      className="inline-add-sel"
+                      aria-label="負責人"
+                      value={addAssigneeId}
+                      onChange={(e) => setAddAssigneeId(e.target.value)}
+                    >
+                      <option value="">未分配負責人</option>
+                      {snapshot.assignees.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {resolveMemberDisplayName(a, {
+                            actorMemberId,
+                            isPmActor: isPm,
+                            memberNicknames,
+                          })}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  {validMilestones.length > 0 && (
+                    <label className="inline-add-field">
+                      <span>歸屬里程碑</span>
+                      <select
+                        className="inline-add-sel"
+                        aria-label="歸屬里程碑"
+                        value={addMilestoneId}
+                        onChange={(e) => setAddMilestoneId(e.target.value)}
+                      >
+                        <option value="">不綁定里程碑</option>
+                        {validMilestones.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                </div>
+
+                <div className="inline-add-actions">
                   <button
                     type="button"
-                    className="duet-btn-outlined"
-                    data-testid="inline-add-open-drawer-btn"
-                    style={{ minHeight: 34, padding: '4px 12px' }}
-                    onClick={() => {
-                      setAddOpen(false);
-                      onOpenCreateTaskDrawer({
-                        title: addTitle.trim() || undefined,
-                        dueDate: addDueDate || undefined,
-                        assigneeIds: addAssigneeId ? [addAssigneeId] : undefined,
-                        milestoneId: addMilestoneId || undefined,
-                      });
-                    }}
+                    className="duet-btn-subtle"
+                    style={{ minHeight: 36, padding: '5px 14px', fontWeight: 600 }}
+                    onClick={() => setAddOpen(false)}
                   >
-                    展開詳細設定 ↗
+                    取消
                   </button>
-                )}
+                  <button
+                    type="submit"
+                    className="inline-add-submit"
+                    disabled={addingTask || !addTitle.trim()}
+                  >
+                    {addingTask ? '新增中...' : '＋ 立即新增工作'}
+                  </button>
+                </div>
               </form>
             )}
 
@@ -1903,18 +1943,48 @@ export function SplitProjectWorkspace({
               {/* Task & Gantt rows */}
               <div className="rows">
                 {visibleTasks.length === 0 ? (
-                  <div className="empty">
-                    找不到符合的工作。
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setOnlyMine(false);
-                        setSearchQuery('');
-                      }}
-                    >
-                      顯示全部任務
-                    </button>
-                  </div>
+                  <EmptyStateCard
+                    compact
+                    icon={searchQuery.trim() || onlyMine ? 'search' : 'checklist'}
+                    title={
+                      showTrash
+                        ? '垃圾桶目前是空的'
+                        : searchQuery.trim() || onlyMine
+                          ? '找不到符合條件的工作'
+                          : '目前還沒有任何工作項目'
+                    }
+                    description={
+                      showTrash
+                        ? '被移除的任務會暫時放在這裡，需要時隨時都能還原。'
+                        : searchQuery.trim() || onlyMine
+                          ? '試著清除搜尋關鍵字或取消「只看我的」，即可看到全部任務。'
+                          : '點擊上方「＋ 新增工作」，先寫下一件要交付的事和日期就可以開始。'
+                    }
+                    actions={
+                      searchQuery.trim() || onlyMine ? (
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => {
+                            setOnlyMine(false);
+                            setSearchQuery('');
+                          }}
+                        >
+                          顯示全部任務
+                        </button>
+                      ) : (
+                        isPm && !showTrash && (
+                          <button
+                            type="button"
+                            className="btn dark"
+                            onClick={() => setAddOpen(true)}
+                          >
+                            ＋ 新增第一項工作
+                          </button>
+                        )
+                      )
+                    }
+                  />
                 ) : (
                   GROUPS.map((groupLabel, gi) => {
                     const chunk = visibleTasks
@@ -1929,11 +1999,19 @@ export function SplitProjectWorkspace({
 
                     if (chunk.length === 0) return null;
                     const isFolded = effectiveFolded(gi);
+                    const groupPresetDate =
+                      gi === 0
+                        ? today
+                        : gi === 1
+                          ? addDays(today, 7)
+                          : gi === 2
+                            ? addDays(today, 14)
+                            : null;
 
                     return (
                       <div key={groupLabel}>
                         <div className="srow group">
-                          <div className="left">
+                          <div className="left group-left-flex">
                             <button
                               type="button"
                               aria-expanded={!isFolded}
@@ -1946,6 +2024,19 @@ export function SplitProjectWorkspace({
                               </svg>
                               {groupLabel} <span className="qty">{chunk.length} 項</span>
                             </button>
+                            {isPm && groupPresetDate && !showTrash && (
+                              <button
+                                type="button"
+                                className="group-quick-add"
+                                title={`在此區間（${formatMD(groupPresetDate)}）快速新增工作`}
+                                onClick={() => {
+                                  setAddDueDate(groupPresetDate);
+                                  setAddOpen(true);
+                                }}
+                              >
+                                ＋ 新增
+                              </button>
+                            )}
                           </div>
                           <div
                             className="time"
@@ -2256,7 +2347,7 @@ export function SplitProjectWorkspace({
                                         className="outside after"
                                         onClick={() => onInspectTask(task, 'dates')}
                                       >
-                                        設定日期 ↗
+                                        設定日期
                                       </button>
                                     ) : completelyBefore || completelyAfter ? (
                                       <button
@@ -2420,14 +2511,18 @@ export function SplitProjectWorkspace({
                                         title="開啟右側任務詳情抽屜：管理子任務、留言與卡關回報"
                                         onClick={() => onInspectTask(task)}
                                       >
-                                        任務詳情抽屜 ↗
+                                        任務詳情
                                       </button>
 
                                       {isPm && isLate && (
                                         <button
                                           type="button"
                                           className="duet-btn-outlined"
-                                          onClick={() => onOpenDelayRescue(task)}
+                                          onClick={() => {
+                                            setSelectedTaskId(null);
+                                            setPreviewDueDate(null);
+                                            onOpenDelayRescue(task);
+                                          }}
                                         >
                                           Delay 急救
                                         </button>
@@ -2501,7 +2596,7 @@ export function SplitProjectWorkspace({
               <span className="key">待開始</span>
               <span className="hint guidance">
                 {ganttOpen
-                  ? '點左側勾選框直接「確認交付」；點任務列可改期或打開「任務詳情抽屜 ↗」；拖曳中線可調甘特圖比例。'
+                  ? '點左側勾選框直接「確認交付」；點任務列可改期或打開「任務詳情」；拖曳中線可調甘特圖比例。'
                   : '把右側「甘特圖」往左拉，就能對照每一項任務的時間。'}
               </span>
             </div>

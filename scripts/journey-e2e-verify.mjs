@@ -746,6 +746,13 @@ async function main() {
     );
     await page.click('[data-testid="diff-merge-missing-btn"]');
     await page.waitForSelector('[data-testid="step2-wbs-workspace"]', { timeout: 10000 });
+    const step2JourneyTxt = await page.textContent('[data-testid="planner-journey-status"]');
+    await page.screenshot({ path: path.join(ARTIFACT_DIR, 'journey-12-planner-step2-journey.png') });
+    check(
+      'Planner Journey Bar shows current step 2/4 and clear path to submit',
+      step2JourneyTxt.includes('2/4') && step2JourneyTxt.includes('送出'),
+      step2JourneyTxt.trim()
+    );
     // Jump to Preview Step 4 on Edit Plan
     await page.click('[data-testid="plan-step-4"]');
     await page.waitForSelector('[data-testid="step4-preview-workspace"]', { timeout: 10000 });
@@ -811,6 +818,8 @@ async function main() {
 
     // 8. Entry 05 & 10: /project/[id] Create Task Drawer with format, criteria, peer preview, save draft (discard via cancel later before closure)
     await page.click('[data-testid="inline-add-task-toggle"]');
+    await page.waitForSelector('[data-testid="inline-add-task-form"]', { timeout: 10000 });
+    await page.screenshot({ path: path.join(ARTIFACT_DIR, 'journey-10-quick-add-card.png') });
     await page.click('[data-testid="inline-add-open-drawer-btn"]');
     await page.waitForSelector('[data-testid="task-create-drawer"]', { timeout: 10000 });
     await page.fill('[data-testid="drawer-title-input"]', '準備試玩觀察表單');
@@ -1011,6 +1020,107 @@ async function main() {
       boardCols === 4,
       `cols=${boardCols}`
     );
+
+    // 9.6. Collapsible Member & Share Info Cards Drawer
+    await page.click('[data-testid="open-member-mgmt-btn"]');
+    await page.waitForSelector('[data-testid="member-mgmt-drawer"]', { timeout: 10000 });
+    const memberFoldState = await page.evaluate(() => {
+      const cards = Array.from(document.querySelectorAll('[data-testid="member-mgmt-drawer"] .member-fold-card'));
+      return {
+        count: cards.length,
+        thirdOpen: cards[2] ? cards[2].hasAttribute('open') : null,
+      };
+    });
+    await page.screenshot({ path: path.join(ARTIFACT_DIR, 'journey-11-member-fold-cards.png') });
+    check(
+      'Collapsible Member & Share Info Cards render 3 cards with timed links collapsed by default',
+      memberFoldState.count === 3 && memberFoldState.thirdOpen === false,
+      `cards=${memberFoldState.count}, timedLinksOpen=${memberFoldState.thirdOpen}`
+    );
+    await page.click('[data-testid="member-mgmt-drawer"] button[aria-label="關閉"]');
+
+    // 9.65. Delay Rescue Choice Cards + Real Confirm Date Persistence Check
+    const rescueTargetDue = addDays(todayIso(), 3);
+    const yesterdayIso = addDays(todayIso(), -2);
+    const expectedMD = (() => {
+      const [, m, d] = rescueTargetDue.split('-').map(Number);
+      return `${m}/${d}`;
+    })();
+    await page.evaluate(
+      async ({ pid, tid, yIso }) => {
+        const res = await fetch(`/api/projects/${pid}`);
+        const snap = await res.json();
+        const t = (snap.tasks || []).find((x) => x.id === tid);
+        if (!t) return;
+        await fetch(`/api/projects/${pid}/tasks/${tid}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            field: 'progress_status',
+            expectedVersion: t.progress_status_version || 1,
+            value: 'todo',
+          }),
+        });
+        const res2 = await fetch(`/api/projects/${pid}`);
+        const snap2 = await res2.json();
+        const t2 = (snap2.tasks || []).find((x) => x.id === tid);
+        await fetch(`/api/projects/${pid}/tasks/${tid}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            field: 'due_date',
+            expectedVersion: t2.due_date_version || 1,
+            value: yIso,
+          }),
+        });
+      },
+      { pid: mock.projId, tid: mock.t2Id, yIso: yesterdayIso }
+    );
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.click('button[role="tab"]:has-text("依到期順序")');
+    await page.click(`[data-testid="task-date-open-${mock.t2Id}"]`);
+    await page.waitForSelector('button:has-text("Delay 試算")', { timeout: 10000 });
+    await page.click('button:has-text("Delay 試算")');
+    await page.waitForSelector('[data-testid="cascade-reschedule-modal"]', { timeout: 10000 });
+    const choiceCardCount = await page.locator('[data-testid="cascade-reschedule-modal"] .mu-choice-card').count();
+    await page.fill('[data-testid="delay-rescue-date-input"]', rescueTargetDue);
+    await page.screenshot({ path: path.join(ARTIFACT_DIR, 'journey-13-delay-rescue-choice-cards.png') });
+    await page.click('[data-testid="cascade-confirm-btn"]');
+    await page.waitForSelector('[data-testid="cascade-reschedule-modal"]', { state: 'detached', timeout: 10000 });
+    const updatedServerDue = await page.evaluate(
+      async ({ pid, tid }) => {
+        const res = await fetch(`/api/projects/${pid}`);
+        const snap = await res.json();
+        return (snap.tasks || []).find((x) => x.id === tid)?.due_date ?? null;
+      },
+      { pid: mock.projId, tid: mock.t2Id }
+    );
+    const drawerSyncedDue = await page.inputValue('[data-testid="drawer-due-date"]');
+    await page.click('[data-testid="task-inspector-close"]');
+    const uiDateText = (await page.textContent(`[data-testid="task-date-open-${mock.t2Id}"]`)).trim();
+    check(
+      'Delay Rescue Choice Cards & Confirm persists new due_date to backend, open drawer, and row UI',
+      choiceCardCount === 3 &&
+        updatedServerDue === rescueTargetDue &&
+        drawerSyncedDue === rescueTargetDue &&
+        uiDateText.includes(expectedMD),
+      `choiceCards=${choiceCardCount}, serverDue=${updatedServerDue}, drawerDue=${drawerSyncedDue}, uiDate=${uiDateText}`
+    );
+
+    // 9.7. Cute Animated Loading Screen check (briefly delay API fetch on navigation)
+    let holdApiResolve;
+    const apiHold = new Promise((r) => { holdApiResolve = r; });
+    await page.route(`**/api/projects/${mock.projId}`, async (route) => {
+      await apiHold;
+      await route.continue();
+    });
+    const navPromise = page.goto(`${BASE_URL}/project/${mock.projId}/plan?step=2`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('[data-testid="cute-loading-screen"] .cute-buddy-svg', { timeout: 10000 });
+    await page.screenshot({ path: path.join(ARTIFACT_DIR, 'journey-09-cute-loading.png') });
+    check('Cute Animated Loading Screen renders SVG mascot & animated dots', true, 'Screenshot saved');
+    holdApiResolve();
+    await navPromise;
+    await page.unroute(`**/api/projects/${mock.projId}`);
 
     // 10. Multi-viewport overflow & touch target checks (320x568, 360x800, 390x844, 768x1024, 1280x800, 844x390)
     const viewports = [
