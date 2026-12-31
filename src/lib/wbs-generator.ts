@@ -1,5 +1,5 @@
 import { addDays, diffDays, formatMD, todayIso } from '@/lib/dates';
-import type { MemberRoleType } from '@/lib/types';
+import type { DeliverableFormat, MemberRoleType } from '@/lib/types';
 
 export type ProjectTemplateType =
   | 'pilot'
@@ -47,6 +47,8 @@ export interface GeneratedTaskDraft {
   assigneeNames: string[];
   predecessorKeys: string[];
   subtasks: string[];
+  format?: DeliverableFormat;
+  criteria?: string;
 }
 
 export interface GeneratedWbsDraft {
@@ -970,10 +972,25 @@ export function generateReverseWbsDraft(input: GenerateWbsInput): GeneratedWbsDr
     criteria: m.criteria,
   }));
 
+  const inferTaskFormat = (titleText: string): DeliverableFormat => {
+    if (/(連結|網址|試玩版|測試帳號|系統|網站|網頁|部署|上線|表單|原型)/.test(titleText)) {
+      return '連結';
+    }
+    if (/(報告|摘要|簡報|名單|手冊|投影片|截圖|檔案|清單|PDF)/.test(titleText)) {
+      return '檔案';
+    }
+    return '文字';
+  };
+
   const tasks: GeneratedTaskDraft[] = bp.tasks.map((t) => {
     const startDate = atFraction(t.startFrac);
     const rawDue = atFraction(t.endFrac);
     const dueDate = rawDue < startDate ? startDate : rawDue;
+    const msCriteria = milestones.find((m) => m.key === t.milestoneKey)?.criteria || '';
+    const inferredCriteria =
+      t.subtasks.length > 0
+        ? `完成「${t.subtasks.join('、')}」，並可供驗收窗口直接確認。`
+        : msCriteria || `完成「${t.title}」並附上可核對結果。`;
     return {
       key: t.key,
       milestoneKey: t.milestoneKey,
@@ -983,6 +1000,8 @@ export function generateReverseWbsDraft(input: GenerateWbsInput): GeneratedWbsDr
       assigneeNames: pickAssignees(t.role),
       predecessorKeys: t.preds,
       subtasks: t.subtasks,
+      format: inferTaskFormat(t.title),
+      criteria: inferredCriteria,
     };
   });
 

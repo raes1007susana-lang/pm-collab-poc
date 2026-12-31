@@ -755,6 +755,7 @@ export function SharedWbsGanttSheet({
       )}
 
       {/* Resizable Split Sheet */}
+      <div className="swg-scroll-wrap scroll-area scroll-area-inline">
       <div
         ref={sheetRef}
         className={`swg-sheet${resizing ? ' resizing' : ''}`}
@@ -1505,6 +1506,7 @@ export function SharedWbsGanttSheet({
         >
           <span className="swg-seam-knob">{ganttOpen ? '⋮' : '‹'}</span>
         </button>
+      </div>
       </div>
     </div>
   );

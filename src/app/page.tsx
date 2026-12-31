@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { IconRight } from '@/components/Icons';
 import { formatMD } from '@/lib/dates';
 import { createSupabaseBrowserClient } from '@/lib/supabase/browser';
@@ -20,11 +20,40 @@ interface ProjectListItem {
   deadline: string | null;
   deadline_label: string;
   planned: boolean;
+  closed?: boolean;
   created_at: string;
   updated_at: string;
   overdueCount?: number;
   activeTaskCount?: number;
+  doneCount?: number;
+  pendingReviewCount?: number;
+  blockedCount?: number;
+  unassignedCount?: number;
 }
+
+interface UrgentHomeTask {
+  projectId: string;
+  projectName: string;
+  taskId: string;
+  title: string;
+  dueDate: string | null;
+  effectiveStatus: string;
+  kind: 'blocked' | 'review' | 'overdue' | 'unassigned' | 'revise' | 'due_today' | 'todo';
+  criteria?: string;
+  versionCount: number;
+}
+
+const URGENT_KIND_LABELS: Record<UrgentHomeTask['kind'], string> = {
+  blocked: '等我回覆',
+  review: '待驗收',
+  overdue: '已逾期',
+  unassigned: '未分配',
+  revise: '需要補充',
+  due_today: '今天要交',
+  todo: '待完成',
+};
+
+type HomeFilterKey = 'all' | 'attention' | 'active' | 'draft' | 'closed';
 
 export default function MyProjectsPage() {
   const router = useRouter();
@@ -32,6 +61,8 @@ export default function MyProjectsPage() {
   const [pmUser, setPmUser] = useState<PmUserInfo | null>(null);
   const [projects, setProjects] = useState<ProjectListItem[]>([]);
   const [joinedProjects, setJoinedProjects] = useState<ProjectListItem[]>([]);
+  const [urgentPmItems, setUrgentPmItems] = useState<UrgentHomeTask[]>([]);
+  const [myAssigneeTasks, setMyAssigneeTasks] = useState<UrgentHomeTask[]>([]);
   const [authError, setAuthError] = useState('');
   const [signingIn, setSigningIn] = useState(false);
 
@@ -43,6 +74,13 @@ export default function MyProjectsPage() {
   const [shareCodeInput, setShareCodeInput] = useState('');
   const [joinError, setJoinError] = useState('');
   const [joining, setJoining] = useState(false);
+
+  // Results Search, Filter, Sort, Cards/List & Onboarding Guide
+  const [homeSearch, setHomeSearch] = useState('');
+  const [homeFilter, setHomeFilter] = useState<HomeFilterKey>('all');
+  const [homeSort, setHomeSort] = useState<'updated' | 'deadline'>('updated');
+  const [homeViewMode, setHomeViewMode] = useState<'cards' | 'list'>('cards');
+  const [guideOpen, setGuideOpen] = useState(false);
 
   const loadState = useCallback(async () => {
     setLoading(true);
@@ -60,13 +98,19 @@ export default function MyProjectsPage() {
           const projData = (await projRes.json()) as {
             projects: ProjectListItem[];
             joinedProjects?: ProjectListItem[];
+            urgentPmItems?: UrgentHomeTask[];
+            myAssigneeTasks?: UrgentHomeTask[];
           };
           setProjects(projData.projects ?? []);
           setJoinedProjects(projData.joinedProjects ?? []);
+          setUrgentPmItems(projData.urgentPmItems ?? []);
+          setMyAssigneeTasks(projData.myAssigneeTasks ?? []);
         }
       } else {
         setProjects([]);
         setJoinedProjects([]);
+        setUrgentPmItems([]);
+        setMyAssigneeTasks([]);
       }
     } finally {
       setLoading(false);
@@ -165,6 +209,47 @@ export default function MyProjectsPage() {
     setProjects([]);
     setJoinedProjects([]);
   }
+
+  const filterAndSortList = useCallback(
+    (list: ProjectListItem[]) => {
+      const q = homeSearch.trim().toLowerCase();
+      const filtered = list.filter((p) => {
+        if (q) {
+          const hay = `${p.name || ''} ${p.purpose || ''} ${p.deadline_label || ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        const needsAttention =
+          !p.closed &&
+          ((p.blockedCount ?? 0) > 0 ||
+            (p.pendingReviewCount ?? 0) > 0 ||
+            (p.overdueCount ?? 0) > 0);
+        if (homeFilter === 'attention' && !needsAttention) return false;
+        if (homeFilter === 'active' && (p.closed || !p.planned)) return false;
+        if (homeFilter === 'draft' && p.planned) return false;
+        if (homeFilter === 'closed' && !p.closed) return false;
+        return true;
+      });
+      return [...filtered].sort((a, b) => {
+        if (homeSort === 'deadline') {
+          const ad = a.deadline || '9999-12-31';
+          const bd = b.deadline || '9999-12-31';
+          if (ad !== bd) return ad < bd ? -1 : 1;
+        }
+        return (b.updated_at || '').localeCompare(a.updated_at || '');
+      });
+    },
+    [homeFilter, homeSearch, homeSort]
+  );
+
+  const filteredProjects = useMemo(
+    () => filterAndSortList(projects),
+    [filterAndSortList, projects]
+  );
+  const filteredJoined = useMemo(
+    () => filterAndSortList(joinedProjects),
+    [filterAndSortList, joinedProjects]
+  );
+  const hasActiveFilter = Boolean(homeSearch.trim()) || homeFilter !== 'all';
 
   if (loading) {
     return (
@@ -295,19 +380,84 @@ export default function MyProjectsPage() {
     );
   }
 
+  const showSetupGuide =
+    guideOpen || (projects.length === 0 && joinedProjects.length === 0);
+
   return (
     <div className="lst" data-testid="my-projects-page">
       <div className="lsth">
-        <h1>我的專案</h1>
-        <Link
-          href="/plan/new"
-          className="btn dark"
-          data-testid="create-new-project-btn"
-          style={{ textDecoration: 'none' }}
-        >
-          ＋ 建立新專案
-        </Link>
+        <div>
+          <h1>我的專案</h1>
+          <p className="lsth-sub">
+            {pmUser.displayName} · 管理我的專案、待驗收工作與參與的協作
+          </p>
+        </div>
+        <div className="lsth-actions">
+          <button
+            type="button"
+            className="btn"
+            aria-expanded={showSetupGuide}
+            onClick={() => setGuideOpen((o) => !o)}
+          >
+            {showSetupGuide ? '收起新手引導' : '新手 3 步指南'}
+          </button>
+          <Link
+            href="/plan/new"
+            className="btn dark"
+            data-testid="create-new-project-btn"
+            style={{ textDecoration: 'none' }}
+          >
+            ＋ 建立新專案
+          </Link>
+        </div>
       </div>
+
+      {/* Master UI Onboarding Setup Guide */}
+      {showSetupGuide && (
+        <section className="setup-guide-card" data-testid="home-onboarding-guide">
+          <div className="setup-guide-head">
+            <div>
+              <span className="setup-kicker">ONBOARDING · 入門帶專案指南</span>
+              <h2>第一次帶專案？照這 3 步就能順順交辦出去</h2>
+            </div>
+            {(projects.length > 0 || joinedProjects.length > 0) && (
+              <button
+                type="button"
+                className="link"
+                onClick={() => setGuideOpen(false)}
+              >
+                收起
+              </button>
+            )}
+          </div>
+          <ol className="setup-steps-grid">
+            <li className={`setup-step-card${projects.length > 0 ? ' done' : ''}`}>
+              <span className="setup-num">{projects.length > 0 ? '✓' : '01'}</span>
+              <div>
+                <strong>定出最終成果與期限</strong>
+                <p>先用一句話寫出要交出什麼，或貼入會議 Markdown，系統協助反向拆出階段與里程碑。</p>
+                <Link href="/plan/new" className="setup-step-link">
+                  前往建立新專案 ›
+                </Link>
+              </div>
+            </li>
+            <li className="setup-step-card">
+              <span className="setup-num">02</span>
+              <div>
+                <strong>說清楚「交什麼」與「怎樣算做好」</strong>
+                <p>指定交付格式（連結／文字／檔案）與完成條件，指派前先看接案人會收到的內容。</p>
+              </div>
+            </li>
+            <li className="setup-step-card">
+              <span className="setup-num">03</span>
+              <div>
+                <strong>用分享碼或專屬連結邀請協作</strong>
+                <p>夥伴登入一次輸入分享碼即可永久加入；卡關求助、送出第 1 版與驗收全流程留痕。</p>
+              </div>
+            </li>
+          </ol>
+        </section>
+      )}
 
       {/* Logged-in quick share code join bar */}
       <form onSubmit={handleQuickJoinByCode} className="home-join-bar">
@@ -317,8 +467,8 @@ export default function MyProjectsPage() {
           data-testid="home-join-code-input"
           value={shareCodeInput}
           onChange={(e) => setShareCodeInput(e.target.value.toUpperCase())}
-          placeholder="輸入分享碼（如 PM-7K3M-9W）永久加入協作"
-          style={{ maxWidth: 280 }}
+          placeholder="輸入分享碼（如 PM-7K3M-9W）"
+          style={{ maxWidth: 320 }}
           autoComplete="off"
         />
         <button
@@ -335,16 +485,268 @@ export default function MyProjectsPage() {
         )}
       </form>
 
-      <div className="pl">
-        {projects.length === 0 ? (
-          <div className="empty">
-            <p>目前還沒有自己建立的專案，點右上角「＋ 建立新專案」即可用反向拆解或 Markdown 快速開始。</p>
+      {/* PM 跨專案待我決定 / 驗收 / 逾期 / 未分配優先隊列 */}
+      {urgentPmItems.length > 0 && (
+        <section className="home-urgent-sec" data-testid="home-pm-urgent-queue">
+          <div className="home-urgent-head">
+            <h2>等我決定與驗收（{urgentPmItems.length}）</h2>
+            <span className="home-urgent-sub">點擊直接進入回覆、驗收或補上分工</span>
           </div>
-        ) : (
-          projects.map((p) => {
+          <div className="home-urgent-list">
+            {urgentPmItems.map((item) => (
+              <Link
+                key={`${item.projectId}-${item.taskId}`}
+                href={`/project/${item.projectId}?task=${encodeURIComponent(item.taskId)}`}
+                className={`home-urgent-item kind-${item.kind}`}
+                data-testid={`home-urgent-${item.taskId}`}
+                style={{ textDecoration: 'none', color: 'inherit' }}
+              >
+                <span className={`home-urgent-tag kind-${item.kind}`}>
+                  {URGENT_KIND_LABELS[item.kind]}
+                </span>
+                <span className="home-urgent-main">
+                  <strong>{item.title}</strong>
+                  <small>
+                    {item.projectName}
+                    {item.dueDate ? ` · 期限 ${formatMD(item.dueDate)}` : ''}
+                    {item.versionCount > 0 ? ` · 第 ${item.versionCount} 版` : ''}
+                  </small>
+                </span>
+                <span className="go">
+                  <IconRight />
+                </span>
+              </Link>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* 協作者：我的任務直達入口 */}
+      {myAssigneeTasks.length > 0 && (
+        <section className="home-urgent-sec assignee" data-testid="home-assignee-inbox">
+          <div className="home-urgent-head">
+            <h2>我的待交任務（{myAssigneeTasks.length}）</h2>
+            <span className="home-urgent-sub">需要補充與今日到期項目置頂，點開即可直接交件</span>
+          </div>
+          <div className="home-urgent-list">
+            {myAssigneeTasks.map((item) => (
+              <Link
+                key={`${item.projectId}-${item.taskId}`}
+                href={`/project/${item.projectId}?task=${encodeURIComponent(item.taskId)}`}
+                className={`home-urgent-item kind-${item.kind}`}
+                data-testid={`home-assignee-task-${item.taskId}`}
+                style={{ textDecoration: 'none', color: 'inherit' }}
+              >
+                <span className={`home-urgent-tag kind-${item.kind}`}>
+                  {URGENT_KIND_LABELS[item.kind]}
+                </span>
+                <span className="home-urgent-main">
+                  <strong>{item.title}</strong>
+                  <small>
+                    {item.projectName}
+                    {item.dueDate ? ` · ${formatMD(item.dueDate)} 交` : ''}
+                    {item.kind === 'review' && item.versionCount > 0
+                      ? ` · 已交第 ${item.versionCount} 版，等確認`
+                      : ''}
+                  </small>
+                </span>
+                <span className="go">
+                  <IconRight />
+                </span>
+              </Link>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Master UI Results Toolbar: Search + Filter Chips + Sort + Cards/List */}
+      {(projects.length > 0 || joinedProjects.length > 0) && (
+        <section className="rs-toolbar-wrap" aria-label="搜尋與檢視切換">
+          <div className="rs-search-row">
+            <label className="rs-search-box">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8" />
+                <path d="m21 21-4.3-4.3" />
+              </svg>
+              <input
+                type="search"
+                data-testid="home-project-search"
+                value={homeSearch}
+                onChange={(e) => setHomeSearch(e.target.value)}
+                placeholder="搜尋專案名稱、目標或截止標籤..."
+                autoComplete="off"
+              />
+            </label>
+            <div className="rs-filter-chips" role="group" aria-label="專案狀態篩選">
+              {(
+                [
+                  ['all', '全部'],
+                  ['attention', '待處理／警示'],
+                  ['active', '進行中'],
+                  ['draft', '規劃草稿'],
+                  ['closed', '已結案'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={`rs-chip${homeFilter === key ? ' active' : ''}`}
+                  onClick={() => setHomeFilter(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="rs-meta-row">
+            <p className="rs-status" role="status">
+              顯示 {filteredProjects.length + filteredJoined.length} 個專案
+              {hasActiveFilter && (
+                <button
+                  type="button"
+                  className="rs-clear-btn"
+                  onClick={() => {
+                    setHomeSearch('');
+                    setHomeFilter('all');
+                  }}
+                >
+                  清除篩選
+                </button>
+              )}
+            </p>
+            <div className="rs-controls">
+              <select
+                className="rs-sort-sel"
+                aria-label="排序方式"
+                value={homeSort}
+                onChange={(e) => setHomeSort(e.target.value as 'updated' | 'deadline')}
+              >
+                <option value="updated">最近更新優先</option>
+                <option value="deadline">交付日由近到遠</option>
+              </select>
+              <div className="rs-segmented" role="tablist" aria-label="顯示模式">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={homeViewMode === 'cards'}
+                  data-testid="home-view-cards-btn"
+                  className={homeViewMode === 'cards' ? 'on' : ''}
+                  onClick={() => setHomeViewMode('cards')}
+                >
+                  卡片
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={homeViewMode === 'list'}
+                  data-testid="home-view-list-btn"
+                  className={homeViewMode === 'list' ? 'on' : ''}
+                  onClick={() => setHomeViewMode('list')}
+                >
+                  清單
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {projects.length === 0 ? (
+        <div className="pl">
+          <div className="empty">
+            <p>目前還沒有自己建立的專案，點右上角「＋ 建立新專案」即可從零開始或匯入筆記。</p>
+          </div>
+        </div>
+      ) : filteredProjects.length === 0 ? (
+        <div className="pl">
+          <div className="empty">
+            <p>找不到符合目前搜尋或篩選條件的自建專案。</p>
+            <button
+              type="button"
+              className="btn"
+              style={{ marginTop: 10 }}
+              onClick={() => {
+                setHomeSearch('');
+                setHomeFilter('all');
+              }}
+            >
+              顯示全部專案
+            </button>
+          </div>
+        </div>
+      ) : homeViewMode === 'cards' ? (
+        <div className="rs-auto-grid" data-testid="home-projects-cards-grid">
+          {filteredProjects.map((p) => {
             const href = p.planned ? `/project/${p.id}` : `/project/${p.id}/plan`;
             const overdue = p.overdueCount ?? 0;
+            const pendingRev = p.pendingReviewCount ?? 0;
+            const blockedCnt = p.blockedCount ?? 0;
+            const unassignedCnt = p.unassignedCount ?? 0;
             const activeCnt = p.activeTaskCount ?? 0;
+            const doneCnt = p.doneCount ?? 0;
+            const totalValid = doneCnt + activeCnt;
+            const pct = totalValid > 0 ? Math.round((doneCnt / totalValid) * 100) : 0;
+            return (
+              <Link
+                key={p.id}
+                href={href}
+                className={`rs-card${p.closed ? ' closed' : ''}`}
+                data-testid={`project-item-${p.id}`}
+                style={{ textDecoration: 'none', color: 'inherit' }}
+              >
+                <div className="rs-card-head">
+                  <strong className="rs-card-title">{p.name || '未命名專案'}</strong>
+                  <span className="go">
+                    <IconRight />
+                  </span>
+                </div>
+                <p className="rs-card-desc">{p.purpose || '尚未填寫專案目標描述'}</p>
+                <div className="rs-card-badges">
+                  {!p.planned && <span className="pi-warn-tag" style={{ marginLeft: 0 }}>規劃草稿</span>}
+                  {p.closed && <span className="pi-closed-tag" style={{ marginLeft: 0 }}>已結案</span>}
+                  {!p.closed && p.planned && blockedCnt > 0 && (
+                    <span className="pi-overdue-tag" style={{ marginLeft: 0 }}>{blockedCnt} 項等回覆</span>
+                  )}
+                  {!p.closed && p.planned && pendingRev > 0 && (
+                    <span className="pi-review-tag" style={{ marginLeft: 0 }}>{pendingRev} 項待驗收</span>
+                  )}
+                  {!p.closed && p.planned && overdue > 0 && (
+                    <span className="pi-overdue-tag" style={{ marginLeft: 0 }}>{overdue} 項已逾期</span>
+                  )}
+                  {!p.closed && p.planned && unassignedCnt > 0 && (
+                    <span className="pi-warn-tag" style={{ marginLeft: 0 }}>{unassignedCnt} 項未分配</span>
+                  )}
+                </div>
+                <div className="rs-card-foot">
+                  <span>
+                    {!p.planned
+                      ? '點擊繼續四步規劃'
+                      : p.deadline
+                        ? `${p.deadline_label || '截止'} ${formatMD(p.deadline)}`
+                        : '無固定期限'}
+                  </span>
+                  {totalValid > 0 && (
+                    <span className="rs-card-prog">
+                      {doneCnt}/{totalValid}（{pct}%）
+                    </span>
+                  )}
+                </div>
+              </Link>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="pl">
+          {filteredProjects.map((p) => {
+            const href = p.planned ? `/project/${p.id}` : `/project/${p.id}/plan`;
+            const overdue = p.overdueCount ?? 0;
+            const pendingRev = p.pendingReviewCount ?? 0;
+            const blockedCnt = p.blockedCount ?? 0;
+            const unassignedCnt = p.unassignedCount ?? 0;
+            const activeCnt = p.activeTaskCount ?? 0;
+            const doneCnt = p.doneCount ?? 0;
+            const totalValid = doneCnt + activeCnt;
             return (
               <Link
                 key={p.id}
@@ -355,20 +757,34 @@ export default function MyProjectsPage() {
               >
                 <span className="n">
                   {p.name || '未命名專案'}
-                  {p.planned && overdue > 0 && (
-                    <span className="pi-overdue-tag">{overdue} 項逾期</span>
+                  {p.closed && <span className="pi-closed-tag">已結案</span>}
+                  {!p.closed && p.planned && blockedCnt > 0 && (
+                    <span className="pi-overdue-tag">{blockedCnt} 項等回覆</span>
+                  )}
+                  {!p.closed && p.planned && pendingRev > 0 && (
+                    <span className="pi-review-tag">{pendingRev} 項待驗收</span>
+                  )}
+                  {!p.closed && p.planned && overdue > 0 && (
+                    <span className="pi-overdue-tag">{overdue} 項已逾期</span>
+                  )}
+                  {!p.closed && p.planned && unassignedCnt > 0 && (
+                    <span className="pi-warn-tag">{unassignedCnt} 項未分配</span>
                   )}
                 </span>
                 {!p.planned ? (
                   <span className="s draft">繼續規劃</span>
+                ) : p.closed ? (
+                  <span className="s">
+                    已完成 {doneCnt}/{totalValid} · 查看結案紀錄
+                  </span>
                 ) : p.deadline ? (
                   <span className="s">
                     {p.deadline_label || '截止'} {formatMD(p.deadline)}
-                    {activeCnt > 0 ? ` · ${activeCnt} 項待辦` : ''}
+                    {totalValid > 0 ? ` · 完成 ${doneCnt}/${totalValid}` : ''}
                   </span>
                 ) : (
                   <span className="s">
-                    {activeCnt > 0 ? `${activeCnt} 項待辦` : '無固定期限'}
+                    {totalValid > 0 ? `完成 ${doneCnt}/${totalValid}` : '無固定期限'}
                   </span>
                 )}
                 <span className="go">
@@ -377,50 +793,89 @@ export default function MyProjectsPage() {
                 <span className="d">{p.purpose || '—'}</span>
               </Link>
             );
-          })
-        )}
-      </div>
+          })}
+        </div>
+      )}
 
-      {joinedProjects.length > 0 && (
+      {filteredJoined.length > 0 && (
         <div className="joined-sec" data-testid="joined-projects-section">
           <h2 className="joined-sec-title">我參與的協作專案（Google 帳號永久加入）</h2>
-          <div className="pl">
-            {joinedProjects.map((p) => {
-              const overdue = p.overdueCount ?? 0;
-              const activeCnt = p.activeTaskCount ?? 0;
-              return (
-                <Link
-                  key={p.id}
-                  href={`/project/${p.id}`}
-                  className="pi"
-                  data-testid={`joined-project-item-${p.id}`}
-                  style={{ textDecoration: 'none', color: 'inherit' }}
-                >
-                  <span className="n">
-                    {p.name || '未命名專案'}
-                    <span className="joined-role-badge">協作者</span>
-                    {overdue > 0 && (
-                      <span className="pi-overdue-tag">{overdue} 項逾期</span>
+          {homeViewMode === 'cards' ? (
+            <div className="rs-auto-grid">
+              {filteredJoined.map((p) => {
+                const overdue = p.overdueCount ?? 0;
+                const activeCnt = p.activeTaskCount ?? 0;
+                return (
+                  <Link
+                    key={p.id}
+                    href={`/project/${p.id}`}
+                    className="rs-card"
+                    data-testid={`joined-project-item-${p.id}`}
+                    style={{ textDecoration: 'none', color: 'inherit' }}
+                  >
+                    <div className="rs-card-head">
+                      <strong className="rs-card-title">{p.name || '未命名專案'}</strong>
+                      <span className="joined-role-badge">協作者</span>
+                    </div>
+                    <p className="rs-card-desc">{p.purpose || '尚未填寫專案目標描述'}</p>
+                    <div className="rs-card-badges">
+                      {p.closed && <span className="pi-closed-tag" style={{ marginLeft: 0 }}>已結案</span>}
+                      {!p.closed && overdue > 0 && (
+                        <span className="pi-overdue-tag" style={{ marginLeft: 0 }}>{overdue} 項已逾期</span>
+                      )}
+                    </div>
+                    <div className="rs-card-foot">
+                      <span>
+                        {p.deadline
+                          ? `${p.deadline_label || '截止'} ${formatMD(p.deadline)}`
+                          : '無固定期限'}
+                      </span>
+                      {activeCnt > 0 && <span className="rs-card-prog">{activeCnt} 項進行中</span>}
+                    </div>
+                  </Link>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="pl">
+              {filteredJoined.map((p) => {
+                const overdue = p.overdueCount ?? 0;
+                const activeCnt = p.activeTaskCount ?? 0;
+                return (
+                  <Link
+                    key={p.id}
+                    href={`/project/${p.id}`}
+                    className="pi"
+                    data-testid={`joined-project-item-${p.id}`}
+                    style={{ textDecoration: 'none', color: 'inherit' }}
+                  >
+                    <span className="n">
+                      {p.name || '未命名專案'}
+                      <span className="joined-role-badge">協作者</span>
+                      {p.closed && <span className="pi-closed-tag">已結案</span>}
+                      {!p.closed && overdue > 0 && (
+                        <span className="pi-overdue-tag">{overdue} 項已逾期</span>
+                      )}
+                    </span>
+                    {p.deadline ? (
+                      <span className="s">
+                        {p.deadline_label || '截止'} {formatMD(p.deadline)}
+                        {activeCnt > 0 ? ` · ${activeCnt} 項進行中` : ''}
+                      </span>
+                    ) : (
+                      <span className="s">
+                        {activeCnt > 0 ? `${activeCnt} 項進行中` : '無固定期限'}
+                      </span>
                     )}
-                  </span>
-                  {p.deadline ? (
-                    <span className="s">
-                      {p.deadline_label || '截止'} {formatMD(p.deadline)}
-                      {activeCnt > 0 ? ` · ${activeCnt} 項待辦` : ''}
+                    <span className="go">
+                      <IconRight />
                     </span>
-                  ) : (
-                    <span className="s">
-                      {activeCnt > 0 ? `${activeCnt} 項待辦` : '無固定期限'}
-                    </span>
-                  )}
-                  <span className="go">
-                    <IconRight />
-                  </span>
-                  <span className="d">{p.purpose || '—'}</span>
-                </Link>
-              );
-            })}
-          </div>
+                    <span className="d">{p.purpose || '—'}</span>
+                  </Link>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 

@@ -1,5 +1,44 @@
 export type ProgressStatus = 'todo' | 'in_progress' | 'blocked' | 'done';
 
+export type DeliverableFormat = '連結' | '文字' | '檔案';
+
+export type EffectiveTaskStatus =
+  | 'todo'
+  | 'in_progress'
+  | 'blocked'
+  | 'review'
+  | 'revise'
+  | 'done'
+  | 'cancelled'
+  | 'trashed';
+
+export const EFFECTIVE_STATUS_LABELS: Record<EffectiveTaskStatus, string> = {
+  todo: '待開始',
+  in_progress: '進行中',
+  blocked: '需要協助',
+  review: '待驗收',
+  revise: '要補充',
+  done: '已完成',
+  cancelled: '已取消',
+  trashed: '垃圾桶',
+};
+
+export interface DeliverableVersion {
+  version: number;
+  kind: DeliverableFormat;
+  value: string;
+  fileName?: string;
+  fileSize?: number;
+  note?: string;
+  byMemberId?: string;
+  byName: string;
+  createdAt: string;
+  clientRequestId?: string;
+  feedback?: string;
+  feedbackByName?: string;
+  feedbackAt?: string;
+}
+
 export interface PlanPhase {
   id: string;
   name: string;
@@ -47,7 +86,21 @@ export interface TaskLifecycleState {
   cancelReason?: string;
   trashed?: boolean;
   trashedAt?: string;
+  trashPreviousCancelled?: boolean;
+  trashPreviousCancelReason?: string;
+  trashPreviousStatus?: ProgressStatus;
   description?: string;
+  format?: DeliverableFormat;
+  criteria?: string;
+  handoffStage?: 'review' | 'revise';
+  versions?: DeliverableVersion[];
+  supplementReason?: string;
+  blockerReply?: string;
+  blockerReplyAt?: string;
+  blockerAskedBy?: string;
+  beforeBlockStatus?: ProgressStatus;
+  beforeBlockHandoffStage?: 'review' | 'revise';
+  history?: string[];
 }
 
 export interface ProjectPlanJson {
@@ -57,11 +110,14 @@ export interface ProjectPlanJson {
   taskAssignees?: Record<string, string[]>; // taskId -> memberIds (multi-assignee; falls back to task.assignee_member_id)
   memberRoles?: Record<string, MemberRoleType>; // memberId -> simple collaboration role (誰做事/誰配合/誰驗收)
   memberNicknames?: Record<string, string>; // memberId -> project-local nickname (never alters member ID or color)
-  taskStates?: Record<string, TaskLifecycleState>; // taskId -> cancel / trash / description state (backward-compatible)
+  taskStates?: Record<string, TaskLifecycleState>; // taskId -> cancel / trash / handoff / description state (backward-compatible)
   wbsNodes?: Record<string, WbsNode[]>; // taskId -> recursive unlimited-depth breakdown nodes
   projectType?: string;
   shareCode?: string; // Permanent Google-auth join share code (e.g. PM-7K3M-9W)
   googleMembers?: Record<string, GoogleMemberEntry>; // auth.users.id -> permanent member binding
+  closed?: boolean;
+  closedAt?: string;
+  verifiedMilestones?: Record<string, boolean>;
 }
 
 export interface ProjectRecord {
@@ -340,11 +396,123 @@ export function normalizePlanJson(raw: unknown): ProjectPlanJson {
       if (typeof s.trashedAt === 'string' && s.trashedAt.trim()) {
         clean.trashedAt = s.trashedAt.trim();
       }
+      if (s.trashPreviousCancelled === true) clean.trashPreviousCancelled = true;
+      if (typeof s.trashPreviousCancelReason === 'string' && s.trashPreviousCancelReason.trim()) {
+        clean.trashPreviousCancelReason = s.trashPreviousCancelReason.trim().slice(0, 300);
+      }
+      if (
+        s.trashPreviousStatus === 'todo' ||
+        s.trashPreviousStatus === 'in_progress' ||
+        s.trashPreviousStatus === 'blocked' ||
+        s.trashPreviousStatus === 'done'
+      ) {
+        clean.trashPreviousStatus = s.trashPreviousStatus;
+      }
       if (typeof s.description === 'string' && s.description.trim()) {
         clean.description = s.description.slice(0, 2000);
       }
+      if (s.format === '連結' || s.format === '文字' || s.format === '檔案') {
+        clean.format = s.format;
+      }
+      if (typeof s.criteria === 'string' && s.criteria.trim()) {
+        clean.criteria = s.criteria.trim().slice(0, 1000);
+      }
+      if (s.handoffStage === 'review' || s.handoffStage === 'revise') {
+        clean.handoffStage = s.handoffStage;
+      }
+      if (Array.isArray(s.versions)) {
+        const cleanVersions: DeliverableVersion[] = [];
+        for (const v of s.versions) {
+          if (!v || typeof v !== 'object') continue;
+          const vr = v as Record<string, unknown>;
+          const kind =
+            vr.kind === '連結' || vr.kind === '文字' || vr.kind === '檔案' ? vr.kind : '連結';
+          const value = typeof vr.value === 'string' ? vr.value.slice(0, 4000) : '';
+          if (!value) continue;
+          cleanVersions.push({
+            version:
+              typeof vr.version === 'number' && Number.isFinite(vr.version)
+                ? vr.version
+                : cleanVersions.length + 1,
+            kind,
+            value,
+            ...(typeof vr.fileName === 'string' && vr.fileName
+              ? { fileName: vr.fileName.slice(0, 260) }
+              : {}),
+            ...(typeof vr.fileSize === 'number' && Number.isFinite(vr.fileSize)
+              ? { fileSize: vr.fileSize }
+              : {}),
+            ...(typeof vr.note === 'string' && vr.note
+              ? { note: vr.note.slice(0, 1000) }
+              : {}),
+            ...(typeof vr.byMemberId === 'string' && vr.byMemberId
+              ? { byMemberId: vr.byMemberId.slice(0, 80) }
+              : {}),
+            byName: typeof vr.byName === 'string' ? vr.byName.slice(0, 80) : '協作者',
+            createdAt: typeof vr.createdAt === 'string' ? vr.createdAt : '',
+            ...(typeof vr.clientRequestId === 'string' && vr.clientRequestId
+              ? { clientRequestId: vr.clientRequestId.slice(0, 80) }
+              : {}),
+            ...(typeof vr.feedback === 'string' && vr.feedback
+              ? { feedback: vr.feedback.slice(0, 1000) }
+              : {}),
+            ...(typeof vr.feedbackByName === 'string' && vr.feedbackByName
+              ? { feedbackByName: vr.feedbackByName.slice(0, 80) }
+              : {}),
+            ...(typeof vr.feedbackAt === 'string' && vr.feedbackAt
+              ? { feedbackAt: vr.feedbackAt }
+              : {}),
+          });
+        }
+        if (cleanVersions.length > 0) clean.versions = cleanVersions;
+      }
+      if (typeof s.supplementReason === 'string' && s.supplementReason.trim()) {
+        clean.supplementReason = s.supplementReason.trim().slice(0, 1000);
+      }
+      if (typeof s.blockerReply === 'string' && s.blockerReply.trim()) {
+        clean.blockerReply = s.blockerReply.trim().slice(0, 1000);
+      }
+      if (typeof s.blockerReplyAt === 'string' && s.blockerReplyAt.trim()) {
+        clean.blockerReplyAt = s.blockerReplyAt.trim();
+      }
+      if (typeof s.blockerAskedBy === 'string' && s.blockerAskedBy.trim()) {
+        clean.blockerAskedBy = s.blockerAskedBy.trim().slice(0, 80);
+      }
+      if (
+        s.beforeBlockStatus === 'todo' ||
+        s.beforeBlockStatus === 'in_progress' ||
+        s.beforeBlockStatus === 'blocked' ||
+        s.beforeBlockStatus === 'done'
+      ) {
+        clean.beforeBlockStatus = s.beforeBlockStatus;
+      }
+      if (s.beforeBlockHandoffStage === 'review' || s.beforeBlockHandoffStage === 'revise') {
+        clean.beforeBlockHandoffStage = s.beforeBlockHandoffStage;
+      }
+      if (Array.isArray(s.history)) {
+        const cleanHist = s.history
+          .filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
+          .slice(-40)
+          .map((h) => h.slice(0, 300));
+        if (cleanHist.length > 0) clean.history = cleanHist;
+      }
       if (Object.keys(clean).length > 0) {
         taskStates[tid.trim()] = clean;
+      }
+    }
+  }
+
+  const verifiedMilestones: Record<string, boolean> = {};
+  if (
+    obj.verifiedMilestones &&
+    typeof obj.verifiedMilestones === 'object' &&
+    !Array.isArray(obj.verifiedMilestones)
+  ) {
+    for (const [msId, val] of Object.entries(
+      obj.verifiedMilestones as Record<string, unknown>
+    )) {
+      if (msId.trim() && val === true) {
+        verifiedMilestones[msId.trim()] = true;
       }
     }
   }
@@ -372,6 +540,11 @@ export function normalizePlanJson(raw: unknown): ProjectPlanJson {
     ...(projectType ? { projectType } : {}),
     ...(shareCode ? { shareCode } : {}),
     ...(Object.keys(googleMembers).length > 0 ? { googleMembers } : {}),
+    ...(obj.closed === true ? { closed: true } : {}),
+    ...(typeof obj.closedAt === 'string' && obj.closedAt.trim()
+      ? { closedAt: obj.closedAt.trim() }
+      : {}),
+    ...(Object.keys(verifiedMilestones).length > 0 ? { verifiedMilestones } : {}),
   };
 }
 
@@ -548,4 +721,54 @@ export function formatTaskAssignees(
     .map((id) => assigneeMap.get(id))
     .filter((n): n is string => Boolean(n));
   return names.length > 0 ? names.join('、') : '未分配';
+}
+
+/**
+ * Resolves the unified dual-role status for display and filtering.
+ * Submission to review keeps underlying DB `progress_status === 'in_progress'`
+ * so completion counts never increment before PM acceptance.
+ */
+export function getEffectiveTaskStatus(
+  task: Pick<TaskRecord, 'id' | 'progress_status' | 'blocker'>,
+  taskStates?: Record<string, TaskLifecycleState>
+): EffectiveTaskStatus {
+  const st = taskStates?.[task.id];
+  if (st?.trashed) return 'trashed';
+  if (st?.cancelled) return 'cancelled';
+  if (task.progress_status === 'done') return 'done';
+  if (task.progress_status === 'blocked' || Boolean(task.blocker?.trim())) return 'blocked';
+  if (st?.handoffStage === 'review') return 'review';
+  if (st?.handoffStage === 'revise') return 'revise';
+  if (task.progress_status === 'in_progress') return 'in_progress';
+  return 'todo';
+}
+
+/**
+ * Computes overdue days (>0) using UTC midnight comparison.
+ * Tasks already done, cancelled, trashed, or awaiting PM acceptance (`review`)
+ * NEVER mark the assignee overdue.
+ */
+export function getTaskOverdueDays(
+  task: Pick<TaskRecord, 'id' | 'progress_status' | 'blocker' | 'due_date'>,
+  taskStates: Record<string, TaskLifecycleState> | undefined,
+  todayIsoStr: string
+): number {
+  if (!task.due_date || !/^\d{4}-\d{2}-\d{2}$/.test(task.due_date)) return 0;
+  const eff = getEffectiveTaskStatus(task, taskStates);
+  if (eff === 'done' || eff === 'cancelled' || eff === 'trashed' || eff === 'review') {
+    return 0;
+  }
+  if (task.due_date >= todayIsoStr) return 0;
+  const msToday = Date.parse(`${todayIsoStr}T00:00:00Z`);
+  const msDue = Date.parse(`${task.due_date}T00:00:00Z`);
+  if (!Number.isFinite(msToday) || !Number.isFinite(msDue)) return 0;
+  return Math.max(0, Math.round((msToday - msDue) / 86400000));
+}
+
+export function isTaskOverdue(
+  task: Pick<TaskRecord, 'id' | 'progress_status' | 'blocker' | 'due_date'>,
+  taskStates: Record<string, TaskLifecycleState> | undefined,
+  todayIsoStr: string
+): boolean {
+  return getTaskOverdueDays(task, taskStates, todayIsoStr) > 0;
 }

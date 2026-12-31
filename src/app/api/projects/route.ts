@@ -60,57 +60,169 @@ export async function GET(request: NextRequest) {
     return Boolean(pj.googleMembers?.[pm.userId]?.memberId);
   });
 
-  const taskStateByProject = new Map<string, ReturnType<typeof normalizePlanJson>['taskStates']>();
+  const pjByProject = new Map<string, ReturnType<typeof normalizePlanJson>>();
   for (const p of [...ownedRows, ...joinedFiltered]) {
-    const pj = normalizePlanJson(p.plan_json);
-    taskStateByProject.set(p.id, pj.taskStates);
+    pjByProject.set(p.id, normalizePlanJson(p.plan_json));
   }
 
   const allIds = [...ownedRows.map((p) => p.id), ...joinedFiltered.map((p) => p.id)];
-  const summaryMap = new Map<string, { overdueCount: number; activeTaskCount: number }>();
+  const summaryMap = new Map<
+    string,
+    {
+      overdueCount: number;
+      activeTaskCount: number;
+      doneCount: number;
+      pendingReviewCount: number;
+      blockedCount: number;
+      unassignedCount: number;
+    }
+  >();
+
+  interface UrgentHomeTask {
+    projectId: string;
+    projectName: string;
+    taskId: string;
+    title: string;
+    dueDate: string | null;
+    effectiveStatus: string;
+    kind: 'blocked' | 'review' | 'overdue' | 'unassigned' | 'revise' | 'due_today' | 'todo';
+    criteria?: string;
+    versionCount: number;
+  }
+
+  const urgentPmItems: UrgentHomeTask[] = [];
+  const myAssigneeTasks: UrgentHomeTask[] = [];
+  const ownedProjectMap = new Map(ownedRows.map((p) => [p.id, p]));
+  const joinedProjectMap = new Map(joinedFiltered.map((p) => [p.id, p]));
+
   if (allIds.length > 0) {
     const today = todayIso();
     const { data: taskRows } = await admin
       .from('tasks')
-      .select('id, project_id, progress_status, due_date')
+      .select('id, project_id, title, progress_status, due_date, assignee_member_id, blocker')
       .is('archived_at', null)
       .in('project_id', allIds);
+
     for (const row of taskRows ?? []) {
-      const pStates = taskStateByProject.get(row.project_id);
-      if (pStates?.[row.id]?.cancelled || pStates?.[row.id]?.trashed) continue;
+      const pj = pjByProject.get(row.project_id);
+      const st = pj?.taskStates?.[row.id];
+      if (st?.cancelled || st?.trashed) continue;
       const cur = summaryMap.get(row.project_id) ?? {
         overdueCount: 0,
         activeTaskCount: 0,
+        doneCount: 0,
+        pendingReviewCount: 0,
+        blockedCount: 0,
+        unassignedCount: 0,
       };
-      if (row.progress_status !== 'done') {
+      const isDone = row.progress_status === 'done';
+      const isBlocked = row.progress_status === 'blocked' || Boolean(row.blocker?.trim());
+      const isReview = !isDone && !isBlocked && st?.handoffStage === 'review';
+      const isRevise = !isDone && !isBlocked && st?.handoffStage === 'revise';
+      const isOverdue = Boolean(row.due_date && row.due_date < today) && !isDone && !isReview;
+      const owners = pj?.taskAssignees?.[row.id] ?? (row.assignee_member_id ? [row.assignee_member_id] : []);
+      const isUnassigned = !isDone && owners.length === 0;
+
+      if (isDone) {
+        cur.doneCount += 1;
+      } else {
         cur.activeTaskCount += 1;
-        if (row.due_date && row.due_date < today) {
-          cur.overdueCount += 1;
+        if (isReview) cur.pendingReviewCount += 1;
+        if (isBlocked) cur.blockedCount += 1;
+        if (isOverdue) cur.overdueCount += 1;
+        if (isUnassigned) cur.unassignedCount += 1;
+
+        const ownedProj = ownedProjectMap.get(row.project_id);
+        if (ownedProj && !pj?.closed) {
+          if (isBlocked || isReview || isOverdue || isUnassigned) {
+            const kind = isBlocked
+              ? 'blocked'
+              : isReview
+                ? 'review'
+                : isOverdue
+                  ? 'overdue'
+                  : 'unassigned';
+            urgentPmItems.push({
+              projectId: row.project_id,
+              projectName: ownedProj.name || '未命名專案',
+              taskId: row.id,
+              title: row.title,
+              dueDate: row.due_date,
+              effectiveStatus: isBlocked
+                ? 'blocked'
+                : isReview
+                  ? 'review'
+                  : isRevise
+                    ? 'revise'
+                    : row.progress_status,
+              kind,
+              criteria: st?.criteria,
+              versionCount: st?.versions?.length ?? 0,
+            });
+          }
+        }
+
+        const joinedProj = joinedProjectMap.get(row.project_id);
+        if (joinedProj && !pj?.closed) {
+          const myMemberId = pj?.googleMembers?.[pm.userId]?.memberId;
+          if (myMemberId && owners.includes(myMemberId)) {
+            const kind = isRevise
+              ? 'revise'
+              : isBlocked
+                ? 'blocked'
+                : isReview
+                  ? 'review'
+                  : row.due_date && row.due_date <= today
+                    ? 'due_today'
+                    : 'todo';
+            myAssigneeTasks.push({
+              projectId: row.project_id,
+              projectName: joinedProj.name || '未命名專案',
+              taskId: row.id,
+              title: row.title,
+              dueDate: row.due_date,
+              effectiveStatus: isBlocked
+                ? 'blocked'
+                : isReview
+                  ? 'review'
+                  : isRevise
+                    ? 'revise'
+                    : row.progress_status,
+              kind,
+              criteria: st?.criteria,
+              versionCount: st?.versions?.length ?? 0,
+            });
+          }
         }
       }
       summaryMap.set(row.project_id, cur);
     }
   }
 
-  const projects = ownedRows.map((p) => {
-    const stats = summaryMap.get(p.id) ?? { overdueCount: 0, activeTaskCount: 0 };
-    return {
-      id: p.id,
-      name: p.name,
-      purpose: p.purpose,
-      deadline: p.deadline,
-      deadline_label: p.deadline_label,
-      planned: p.planned,
-      owner_user_id: p.owner_user_id,
-      created_at: p.created_at,
-      updated_at: p.updated_at,
-      overdueCount: stats.overdueCount,
-      activeTaskCount: stats.activeTaskCount,
-    };
-  });
+  const pmKindOrder = { blocked: 0, review: 1, overdue: 2, unassigned: 3, revise: 4, due_today: 5, todo: 6 };
+  urgentPmItems.sort(
+    (a, b) =>
+      pmKindOrder[a.kind] - pmKindOrder[b.kind] ||
+      String(a.dueDate || '9999').localeCompare(b.dueDate || '9999')
+  );
 
-  const joinedProjects = joinedFiltered.map((p) => {
-    const stats = summaryMap.get(p.id) ?? { overdueCount: 0, activeTaskCount: 0 };
+  const memKindOrder = { revise: 0, due_today: 1, todo: 2, blocked: 3, review: 4, overdue: 5, unassigned: 6 };
+  myAssigneeTasks.sort(
+    (a, b) =>
+      memKindOrder[a.kind] - memKindOrder[b.kind] ||
+      String(a.dueDate || '9999').localeCompare(b.dueDate || '9999')
+  );
+
+  const buildListItem = (p: (typeof ownedRows)[number]) => {
+    const stats = summaryMap.get(p.id) ?? {
+      overdueCount: 0,
+      activeTaskCount: 0,
+      doneCount: 0,
+      pendingReviewCount: 0,
+      blockedCount: 0,
+      unassignedCount: 0,
+    };
+    const pj = pjByProject.get(p.id);
     return {
       id: p.id,
       name: p.name,
@@ -118,13 +230,21 @@ export async function GET(request: NextRequest) {
       deadline: p.deadline,
       deadline_label: p.deadline_label,
       planned: p.planned,
+      closed: Boolean(pj?.closed),
       owner_user_id: p.owner_user_id,
       created_at: p.created_at,
       updated_at: p.updated_at,
       overdueCount: stats.overdueCount,
       activeTaskCount: stats.activeTaskCount,
+      doneCount: stats.doneCount,
+      pendingReviewCount: stats.pendingReviewCount,
+      blockedCount: stats.blockedCount,
+      unassignedCount: stats.unassignedCount,
     };
-  });
+  };
+
+  const projects = ownedRows.map(buildListItem);
+  const joinedProjects = joinedFiltered.map(buildListItem);
 
   return NextResponse.json(
     {
@@ -132,6 +252,8 @@ export async function GET(request: NextRequest) {
       pm: { id: pm.userId, email: pm.email, displayName: pm.displayName },
       projects,
       joinedProjects,
+      urgentPmItems: urgentPmItems.slice(0, 12),
+      myAssigneeTasks: myAssigneeTasks.slice(0, 12),
     },
     { status: 200, headers: { 'Cache-Control': 'no-store' } }
   );

@@ -3,12 +3,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { IconX } from '@/components/Icons';
 import { MemberAvatar, MemberAvatarStack } from '@/components/MemberIdentity';
-import { diffDays, formatMDW } from '@/lib/dates';
-import { getPredecessors, getSuccessors } from '@/lib/dependencies';
+import { addDays, diffDays, formatMD, formatMDW } from '@/lib/dates';
+import { computeCascadeImpact, getPredecessors, getSuccessors } from '@/lib/dependencies';
 import {
+  EFFECTIVE_STATUS_LABELS,
+  getEffectiveTaskStatus,
   getTaskAssigneeIds,
+  getTaskOverdueDays,
   resolveMemberDisplayName,
   type AssigneeOption,
+  type DeliverableFormat,
   type MemberRoleType,
   type PlanMilestone,
   type PlanPhase,
@@ -29,8 +33,11 @@ export interface UnifiedTaskSavePayload {
   dueDate: string | null;
   milestoneId: string | null;
   description: string;
+  format: DeliverableFormat;
+  criteria: string;
   memberNicknames?: Record<string, string>;
   initialSubtasks?: string[];
+  saveAsDraftOnly?: boolean;
 }
 
 export interface TaskSaveResult {
@@ -54,6 +61,10 @@ export interface TaskInspectorDrawerProps {
   memberNicknames?: Record<string, string>;
   actorMemberId?: string;
   isPm: boolean;
+  isPlanMode?: boolean;
+  projectClosed?: boolean;
+  projectDeadline?: string | null;
+  projectDeadlineLabel?: string;
   today: string;
   initialPart?: DrawerPart;
   initialContext?: {
@@ -63,9 +74,16 @@ export interface TaskInspectorDrawerProps {
     dueDate?: string | null;
     assigneeIds?: string[];
     subtaskTitles?: string[];
+    format?: DeliverableFormat;
+    criteria?: string;
   };
   onClose: () => void;
   onSaveTaskDraft: (payload: UnifiedTaskSavePayload) => Promise<TaskSaveResult>;
+  onHandoffAction?: (
+    task: TaskRecord,
+    action: 'reply_blocker' | 'request_supplement' | 'accept_deliverable' | 'apply_trial_due' | 'reopen_task',
+    payload?: { text?: string; dueDate?: string }
+  ) => Promise<TaskSaveResult>;
   onCancelTask?: (
     task: TaskRecord,
     reason: string,
@@ -87,6 +105,8 @@ interface DraftSnapshot {
   dueDate: string;
   milestoneId: string;
   description: string;
+  format: DeliverableFormat;
+  criteria: string;
   nicknames: Record<string, string>;
   stagedSubtasks: string[];
 }
@@ -106,10 +126,16 @@ export function TaskInspectorDrawer({
   memberNicknames,
   actorMemberId,
   isPm,
+  isPlanMode = false,
+  projectClosed = false,
+  projectDeadline = null,
+  projectDeadlineLabel = '正式交付日',
+  today,
   initialPart = '',
   initialContext,
   onClose,
   onSaveTaskDraft,
+  onHandoffAction,
   onCancelTask,
   onTrashTask,
   onRestoreTask,
@@ -119,11 +145,14 @@ export function TaskInspectorDrawer({
 }: TaskInspectorDrawerProps) {
   const titleInputRef = useRef<HTMLTextAreaElement | null>(null);
   const memberSearchRef = useRef<HTMLInputElement | null>(null);
+  const criteriaInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   const taskState = task ? taskStates?.[task.id] : undefined;
   const isCancelled = Boolean(taskState?.cancelled);
   const isTrashed = Boolean(taskState?.trashed);
   const isArchived = isCancelled || isTrashed;
+  const effectiveStatus = task ? getEffectiveTaskStatus(task, taskStates) : 'todo';
+  const overdueDays = task ? getTaskOverdueDays(task, taskStates, today) : 0;
 
   const initialDraft = useMemo<DraftSnapshot>(() => {
     if (mode === 'create') {
@@ -135,6 +164,8 @@ export function TaskInspectorDrawer({
         dueDate: initialContext?.dueDate ?? '',
         milestoneId: initialContext?.milestoneId ?? '',
         description: '',
+        format: initialContext?.format ?? '連結',
+        criteria: initialContext?.criteria ?? '',
         nicknames: { ...(memberNicknames ?? {}) },
         stagedSubtasks: initialContext?.subtaskTitles ?? [],
       };
@@ -152,6 +183,8 @@ export function TaskInspectorDrawer({
       dueDate: t.due_date ?? '',
       milestoneId: t.milestone_id ?? '',
       description: rawDesc,
+      format: taskState?.format ?? '連結',
+      criteria: taskState?.criteria ?? '',
       nicknames: { ...(memberNicknames ?? {}) },
       stagedSubtasks: [],
     };
@@ -169,6 +202,11 @@ export function TaskInspectorDrawer({
   const [memberSearch, setMemberSearch] = useState<string>('');
   const [issueMsg, setIssueMsg] = useState<string>('');
   const [saving, setSaving] = useState<boolean>(false);
+
+  // PM Review / Blocker Reply / Trial Delay sub-states
+  const [pmActionText, setPmActionText] = useState<string>('');
+  const [supplementMode, setSupplementMode] = useState<boolean>(false);
+  const [trialOpen, setTrialOpen] = useState<boolean>(false);
 
   // Cancel & Linked Tasks Confirmation State
   const [cancelReason, setCancelReason] = useState<string>('');
@@ -188,6 +226,9 @@ export function TaskInspectorDrawer({
     setIssueMsg('');
     setCancelReason('');
     setCheckedLinkedIds({});
+    setPmActionText('');
+    setSupplementMode(false);
+    setTrialOpen(false);
     setProfileMemberId(initialDraft.assigneeIds[0] || assignees[0]?.id || '');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [targetKey, initialPart]);
@@ -199,7 +240,12 @@ export function TaskInspectorDrawer({
 
   const isDirty = useMemo(() => {
     if (mode === 'create') {
-      return Boolean(draft.title.trim() || draft.description.trim() || draft.assigneeIds.length > 0);
+      return Boolean(
+        draft.title.trim() ||
+          draft.description.trim() ||
+          draft.criteria.trim() ||
+          draft.assigneeIds.length > 0
+      );
     }
     return JSON.stringify(draft) !== JSON.stringify(initialDraft);
   }, [draft, initialDraft, mode]);
@@ -284,7 +330,17 @@ export function TaskInspectorDrawer({
     });
   }, [allTasks, dependencies, task, taskStates]);
 
-  const validateAndSave = async () => {
+  const assignsOtherMember = useMemo(() => {
+    return draft.assigneeIds.some((id) => {
+      const m = assignees.find((a) => a.id === id);
+      if (!m) return false;
+      if (actorMemberId && m.id === actorMemberId) return false;
+      if (isPm && m.role === 'pm') return false;
+      return true;
+    });
+  }, [actorMemberId, assignees, draft.assigneeIds, isPm]);
+
+  const validateAndSave = async (saveAsDraftOnly = false) => {
     setIssueMsg('');
     if (!draft.title.trim()) {
       setIssueMsg('請填寫任務名稱。');
@@ -295,6 +351,12 @@ export function TaskInspectorDrawer({
       setDecision('');
       setPart('dates');
       setIssueMsg('截止日不可早於開始日，請重新確認排程。');
+      return;
+    }
+    if (!saveAsDraftOnly && !isPlanMode && assignsOtherMember && !draft.criteria.trim()) {
+      setDecision('');
+      setIssueMsg('指派給夥伴前，請寫下「怎樣算做好？」（可點下方快速帶入範例，或先存為未分配草稿）。');
+      criteriaInputRef.current?.focus();
       return;
     }
     for (const [, nick] of Object.entries(draft.nicknames)) {
@@ -308,16 +370,20 @@ export function TaskInspectorDrawer({
 
     setSaving(true);
     try {
+      const finalAssigneeIds = saveAsDraftOnly ? [] : draft.assigneeIds;
       const res = await onSaveTaskDraft({
         title: draft.title.trim(),
         progressStatus: draft.status,
-        assigneeIds: draft.assigneeIds,
+        assigneeIds: finalAssigneeIds,
         startDate: draft.startDate || null,
         dueDate: draft.dueDate || null,
         milestoneId: draft.milestoneId || null,
         description: draft.description,
+        format: draft.format,
+        criteria: draft.criteria.trim(),
         memberNicknames: draft.nicknames,
         initialSubtasks: mode === 'create' ? draft.stagedSubtasks : undefined,
+        saveAsDraftOnly,
       });
       if (!res.ok) {
         // Preservation guarantee: keep all unsaved inputs in drawer on failure!
@@ -329,6 +395,39 @@ export function TaskInspectorDrawer({
     } catch {
       setIssueMsg('網路連線不穩，已保留你的輸入內容，請稍後再試一次。');
       setDecision('');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handlePmHandoff = async (
+    action: 'reply_blocker' | 'request_supplement' | 'accept_deliverable' | 'apply_trial_due' | 'reopen_task',
+    payload?: { text?: string; dueDate?: string }
+  ) => {
+    if (!task || !onHandoffAction) return;
+    setIssueMsg('');
+    if (action === 'reply_blocker' && !(payload?.text || '').trim()) {
+      setIssueMsg('請先寫下你的決定或建議對方採用的下一步。');
+      return;
+    }
+    if (action === 'request_supplement' && !(payload?.text || '').trim()) {
+      setIssueMsg('退回請對方補充時，必須填寫具體需要補充的內容。');
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await onHandoffAction(task, action, payload);
+      if (!res.ok) {
+        setIssueMsg(res.error || '操作失敗，輸入內容已保留，請重試。');
+        return;
+      }
+      if (action === 'apply_trial_due') {
+        setTrialOpen(false);
+        return;
+      }
+      onClose();
+    } catch {
+      setIssueMsg('網路連線失敗，已保留輸入內容，請重試。');
     } finally {
       setSaving(false);
     }
@@ -374,6 +473,54 @@ export function TaskInspectorDrawer({
     }
   };
 
+  // Real 2-day delay trial calculation (only based on real milestone, project deadline & explicit dependencies)
+  const trialTwoDayPreview = useMemo(() => {
+    if (!task || !task.due_date) return null;
+    const baseDue = task.due_date;
+    const nextDue = addDays(baseDue, 2);
+    const nextStart = task.start_date && task.start_date <= nextDue ? task.start_date : nextDue;
+    const assigneeMap = new Map(
+      assignees.map((a) => [
+        a.id,
+        resolveMemberDisplayName(a, { actorMemberId, isPmActor: isPm, memberNicknames: draft.nicknames }),
+      ])
+    );
+    const impact = computeCascadeImpact({
+      changedTaskId: task.id,
+      newStartDate: nextStart,
+      newDueDate: nextDue,
+      tasks: allTasks.filter((t) => !taskStates?.[t.id]?.cancelled && !taskStates?.[t.id]?.trashed),
+      dependencies,
+      milestones,
+      projectDeadline,
+      projectDeadlineLabel,
+      assigneeMap,
+      taskAssignees,
+    });
+    const msDiff =
+      linkedMs?.date && nextDue > linkedMs.date ? diffDays(linkedMs.date, nextDue) : 0;
+    return {
+      fromDue: baseDue,
+      toDue: nextDue,
+      msDiff,
+      impact,
+    };
+  }, [
+    actorMemberId,
+    allTasks,
+    assignees,
+    dependencies,
+    draft.nicknames,
+    isPm,
+    linkedMs,
+    milestones,
+    projectDeadline,
+    projectDeadlineLabel,
+    task,
+    taskAssignees,
+    taskStates,
+  ]);
+
   const dateWarningText = useMemo(() => {
     if (draft.startDate && draft.dueDate && draft.dueDate < draft.startDate) {
       return '截止日不可早於開始日。';
@@ -412,8 +559,8 @@ export function TaskInspectorDrawer({
       .filter((t): t is TaskRecord => Boolean(t));
   }, [allTasks, dependencies, task]);
 
-  const canEditMeta = mode === 'create' || (isPm && !isArchived);
-  const canEditStatus = mode === 'create' || !isArchived;
+  const canEditMeta = !projectClosed && (mode === 'create' || (isPm && !isArchived));
+  const canEditStatus = !projectClosed && (mode === 'create' || !isArchived);
 
   return (
     <div
@@ -667,14 +814,249 @@ export function TaskInspectorDrawer({
           <div className="pa-props-body">
             {isArchived && (
               <div className="pa-state-note">
-                <strong>{isTrashed ? '已移到垃圾桶' : '已取消（不計入完成率）'}</strong>
+                <strong>
+                  {isTrashed
+                    ? taskState?.trashPreviousCancelled
+                      ? '已移到垃圾桶（原本為已取消）'
+                      : '已移到垃圾桶'
+                    : '已取消（不計入完成率）'}
+                </strong>
                 <p className="pa-sub">
                   {isTrashed
-                    ? '還原後會回到原本的狀態與進度。'
+                    ? taskState?.trashPreviousCancelled
+                      ? '還原後會維持「已取消」狀態，不會誤計入進行中任務。'
+                      : '還原後會回到原本的狀態與進度。'
                     : taskState?.cancelReason || '沒有填寫取消原因'}
                 </p>
               </div>
             )}
+
+            {/* 狀態徽章＋逾期提醒（待驗收不標逾期） */}
+            {mode === 'edit' && !isArchived && (
+              <div className="pa-status-summary" data-testid="drawer-effective-status">
+                <span className={`pa-eff-badge eff-${effectiveStatus}`}>
+                  {EFFECTIVE_STATUS_LABELS[effectiveStatus]}
+                </span>
+                {overdueDays > 0 && (
+                  <span className="pa-eff-badge eff-late">
+                    已逾期 {overdueDays} 天
+                  </span>
+                )}
+                {effectiveStatus === 'revise' && taskState?.supplementReason && (
+                  <span className="pa-sub">等對方補充：{taskState.supplementReason}</span>
+                )}
+              </div>
+            )}
+
+            {/* PM 處理「卡關求助」專屬區塊：先看問題、可試算延期、獨立回覆 */}
+            {mode === 'edit' &&
+              task &&
+              !isArchived &&
+              !isPlanMode &&
+              !projectClosed &&
+              isPm &&
+              effectiveStatus === 'blocked' &&
+              onHandoffAction && (
+                <div className="pa-handoff-box warn" data-testid="drawer-pm-blocker-panel">
+                  <div className="pa-handoff-head">
+                    <strong>
+                      {taskState?.blockerAskedBy
+                        ? `${taskState.blockerAskedBy} 需要你協助決定`
+                        : '對方遇到卡關，等待你回覆'}
+                    </strong>
+                  </div>
+                  <p className="pa-handoff-quote">
+                    {task.blocker || '對方回報了卡關狀況，請回覆下一步做法。'}
+                  </p>
+
+                  {trialTwoDayPreview && (
+                    <div className="pa-trial-box">
+                      <button
+                        type="button"
+                        className="pa-link"
+                        data-testid="drawer-trial-delay-btn"
+                        onClick={() => setTrialOpen((v) => !v)}
+                      >
+                        {trialOpen ? '收起延期試算 ▴' : '試算延期 2 天會影響什麼 ▾'}
+                      </button>
+                      {trialOpen && (
+                        <div className="pa-trial-detail" data-testid="drawer-trial-detail">
+                          <div>
+                            <strong>
+                              {formatMD(trialTwoDayPreview.fromDue)} →{' '}
+                              {formatMD(trialTwoDayPreview.toDue)}
+                            </strong>
+                          </div>
+                          <p className="pa-sub" style={{ margin: '4px 0' }}>
+                            {linkedMs?.date
+                              ? trialTwoDayPreview.msDiff > 0
+                                ? `與里程碑「${linkedMs.name}」（${formatMD(linkedMs.date)}）相比，會晚 ${trialTwoDayPreview.msDiff} 天。`
+                                : `仍在里程碑「${linkedMs.name}」（${formatMD(linkedMs.date)}）期限內。`
+                              : '目前未綁定含日期的里程碑。'}
+                            {trialTwoDayPreview.impact &&
+                            trialTwoDayPreview.impact.impactedTasks.length > 0
+                              ? ` 將影響 ${trialTwoDayPreview.impact.impactedTasks.length} 項明確相依後續任務（例如「${trialTwoDayPreview.impact.impactedTasks[0].title}」）。`
+                              : ' 目前沒有設定相依任務，僅知這筆日期會延後，不會自動改動其他任務。'}
+                          </p>
+                          <button
+                            type="button"
+                            className="pa-btn-outline"
+                            data-testid="drawer-apply-trial-btn"
+                            disabled={saving}
+                            onClick={() =>
+                              void handlePmHandoff('apply_trial_due', {
+                                dueDate: trialTwoDayPreview.toDue,
+                              })
+                            }
+                          >
+                            單獨改期至 {formatMD(trialTwoDayPreview.toDue)}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <label className="pa-mini-title" htmlFor="pm-blocker-reply">
+                    你的回覆與決定
+                  </label>
+                  <textarea
+                    id="pm-blocker-reply"
+                    data-testid="drawer-blocker-reply-input"
+                    className="pa-field"
+                    rows={2}
+                    value={pmActionText}
+                    placeholder="寫下決定或替代做法（單純回覆不會更動目前截止日）"
+                    onChange={(e) => setPmActionText(e.target.value)}
+                  />
+                  <div className="pa-decision-actions">
+                    <button
+                      type="button"
+                      className="pa-btn-solid"
+                      data-testid="drawer-blocker-reply-submit"
+                      disabled={saving || !pmActionText.trim()}
+                      onClick={() =>
+                        void handlePmHandoff('reply_blocker', { text: pmActionText })
+                      }
+                    >
+                      {saving ? '送出中...' : '回覆並請對方繼續'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+            {/* PM 處理「待驗收成果」專屬區塊：確認完成 或 要求補件 */}
+            {mode === 'edit' &&
+              task &&
+              !isArchived &&
+              !isPlanMode &&
+              !projectClosed &&
+              isPm &&
+              effectiveStatus === 'review' &&
+              onHandoffAction && (
+                <div className="pa-handoff-box review" data-testid="drawer-pm-review-panel">
+                  <div className="pa-handoff-head">
+                    <strong>
+                      等我驗收 · 第 {taskState?.versions?.length ?? 1} 版成果
+                    </strong>
+                  </div>
+                  {(() => {
+                    const latest = taskState?.versions?.[taskState.versions.length - 1];
+                    if (!latest) return null;
+                    const isUrl = latest.kind === '連結' && /^https?:\/\//i.test(latest.value);
+                    return (
+                      <div className="pa-latest-ver" data-testid="drawer-latest-version">
+                        <div className="pa-sub">
+                          {latest.byName} 交付 · {latest.kind}
+                        </div>
+                        {isUrl ? (
+                          <a
+                            href={latest.value}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="pa-ver-link"
+                          >
+                            {latest.value} ↗
+                          </a>
+                        ) : (
+                          <div className="pa-ver-text">{latest.value}</div>
+                        )}
+                        {latest.note && <p className="pa-sub">說明：{latest.note}</p>}
+                      </div>
+                    );
+                  })()}
+                  {draft.criteria && (
+                    <p className="pa-sub" style={{ marginTop: 6 }}>
+                      完成條件：{draft.criteria}
+                    </p>
+                  )}
+
+                  {supplementMode ? (
+                    <div style={{ marginTop: 8 }}>
+                      <label className="pa-mini-title" htmlFor="pm-supplement-reason">
+                        還缺什麼？（請寫具體補充項目）
+                      </label>
+                      <textarea
+                        id="pm-supplement-reason"
+                        data-testid="drawer-supplement-input"
+                        className="pa-field"
+                        rows={2}
+                        value={pmActionText}
+                        placeholder="例如：請補上新帳號登入後看到的投資畫面截圖或步驟。"
+                        onChange={(e) => setPmActionText(e.target.value)}
+                      />
+                      <div className="pa-decision-actions">
+                        <button
+                          type="button"
+                          className="pa-btn-muted"
+                          onClick={() => {
+                            setSupplementMode(false);
+                            setPmActionText('');
+                          }}
+                        >
+                          返回
+                        </button>
+                        <button
+                          type="button"
+                          className="pa-btn-solid"
+                          data-testid="drawer-supplement-submit"
+                          disabled={saving || !pmActionText.trim()}
+                          onClick={() =>
+                            void handlePmHandoff('request_supplement', {
+                              text: pmActionText,
+                            })
+                          }
+                        >
+                          {saving ? '送出中...' : '送出補件要求'}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="pa-decision-actions" style={{ marginTop: 10 }}>
+                      <button
+                        type="button"
+                        className="pa-btn-outline"
+                        data-testid="drawer-request-supplement-btn"
+                        disabled={saving}
+                        onClick={() => {
+                          setPmActionText('');
+                          setSupplementMode(true);
+                        }}
+                      >
+                        請對方補充
+                      </button>
+                      <button
+                        type="button"
+                        className="pa-btn-solid"
+                        data-testid="drawer-accept-deliverable-btn"
+                        disabled={saving}
+                        onClick={() => void handlePmHandoff('accept_deliverable')}
+                      >
+                        {saving ? '確認中...' : '確認完成 ✓'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
 
             {/* 1. 狀態 */}
             {!isArchived && (
@@ -700,7 +1082,7 @@ export function TaskInspectorDrawer({
                   >
                     <option value="todo">待開始</option>
                     <option value="in_progress">進行中</option>
-                    <option value="blocked">卡關中</option>
+                    <option value="blocked">需要協助 / 卡關中</option>
                     <option value="done">已完成</option>
                     {mode === 'edit' && isPm && !isDone && onCancelTask && (
                       <option value="cancelled">取消任務…</option>
@@ -1014,22 +1396,125 @@ export function TaskInspectorDrawer({
 
             <div className="pa-rule" />
 
+            {/* 4.5 交付規格（對方要交什麼？＆ 怎樣算做好？） */}
+            <div className="pa-prop">
+              <div className="pa-caption">對方要交什麼？</div>
+              <div className="pa-formline">
+                <select
+                  id="av-format"
+                  data-testid="drawer-format-select"
+                  disabled={!canEditMeta}
+                  value={draft.format}
+                  onChange={(e) =>
+                    setDraft((d) => ({
+                      ...d,
+                      format: e.target.value as DeliverableFormat,
+                    }))
+                  }
+                >
+                  <option value="連結">連結（網址／Prototype／雲端檔）</option>
+                  <option value="文字">文字（說明／名單／紀錄摘要）</option>
+                  <option value="檔案">檔案（圖片／簡報／PDF 附件）</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="pa-criteria-sec">
+              <div className="pa-expand-head">
+                <label className="pa-mini-title" htmlFor="av-criteria">
+                  怎樣算做好？
+                </label>
+                {canEditMeta && !draft.criteria.trim() && (
+                  <button
+                    type="button"
+                    className="pa-link"
+                    data-testid="drawer-sample-criteria-btn"
+                    onClick={() =>
+                      setDraft((d) => ({
+                        ...d,
+                        criteria:
+                          d.format === '連結'
+                            ? '開啟連結後能順暢走完主流程並留下確認結果。'
+                            : d.format === '檔案'
+                              ? '上傳最新版本檔案並附上關鍵修改重點。'
+                              : '條列完整結果並標記已確認的細節。',
+                      }))
+                    }
+                  >
+                    帶入範例條件
+                  </button>
+                )}
+              </div>
+              <textarea
+                ref={criteriaInputRef}
+                id="av-criteria"
+                data-testid="drawer-criteria-input"
+                className="pa-description"
+                rows={2}
+                readOnly={!canEditMeta}
+                value={draft.criteria}
+                placeholder="例如：開一個新帳號，能登入並完成第一筆投資操作。"
+                onChange={(e) =>
+                  setDraft((d) => ({ ...d, criteria: e.target.value }))
+                }
+              />
+            </div>
+
             {/* 5. 任務說明 */}
             <label className="pa-mini-title" htmlFor="av-note">
-              任務說明
+              為什麼需要這份成果？（背景／補充，選填）
             </label>
             <textarea
               id="av-note"
               data-testid="drawer-description-input"
               className="pa-description"
-              rows={3}
+              rows={2}
               readOnly={isArchived}
               value={draft.description}
-              placeholder="補充要交付的內容、驗收重點或協作注意事項…"
+              placeholder="補充要交付的前因後果或注意事項…"
               onChange={(e) =>
                 setDraft((d) => ({ ...d, description: e.target.value }))
               }
             />
+
+            {/* 5.5 即時預覽對方會收到什麼（不會寄出通知） */}
+            <div className="accordion">
+              <details className="accordion-item" data-testid="drawer-peer-preview">
+                <summary className="accordion-trigger">
+                  <span className="accordion-title">預覽對方會收到什麼（不會送出通知）</span>
+                  <svg className="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </summary>
+                <div className="accordion-content">
+                  <div className="pa-peer-preview-card">
+                    <div className="pa-sub">接案人會在工作區看見：</div>
+                    <strong style={{ display: 'block', fontSize: 15, marginTop: 4 }}>
+                      {draft.title.trim() || '尚未命名任務'}
+                    </strong>
+                    <div className="pa-sub" style={{ marginTop: 4 }}>
+                      {selectedMembers.length > 0
+                        ? selectedMembers
+                            .map((m) =>
+                              resolveMemberDisplayName(m, {
+                                actorMemberId,
+                                isPmActor: isPm,
+                                memberNicknames: draft.nicknames,
+                              })
+                            )
+                            .join('、')
+                        : '未分配（尚未指派給對象）'}
+                      {' · '}
+                      {draft.dueDate ? formatMDW(draft.dueDate) : '日期待定'}
+                      {' · '}交 {draft.format}
+                    </div>
+                    <div className="pa-peer-criteria">
+                      驗收條件：{draft.criteria.trim() || '請補上可核對的結果'}
+                    </div>
+                  </div>
+                </div>
+              </details>
+            </div>
 
             {/* 6. 子任務檢核（支援建立時預先新增 + 編輯時即時勾選/新增） */}
             <div className="pa-subtasks-sec">
@@ -1051,13 +1536,13 @@ export function TaskInspectorDrawer({
                       <input
                         type="checkbox"
                         checked={st.completed}
-                        disabled={isArchived}
+                        disabled={isArchived || projectClosed}
                         onChange={() => onToggleSubtask?.(st)}
                       />
                       <span className={st.completed ? 'done' : ''}>{st.title}</span>
                     </label>
                   ))}
-                  {!isArchived && onAddSubtask && task && (
+                  {!isArchived && !projectClosed && onAddSubtask && task && (
                     <div className="pa-sub-add-row">
                       <input
                         type="text"
@@ -1066,6 +1551,7 @@ export function TaskInspectorDrawer({
                         placeholder="新增一項具體子任務..."
                         onChange={(e) => setNewSubText(e.target.value)}
                         onKeyDown={async (e) => {
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                           if (e.key === 'Enter' && newSubText.trim() && !addingSub) {
                             e.preventDefault();
                             setAddingSub(true);
@@ -1121,6 +1607,7 @@ export function TaskInspectorDrawer({
                       placeholder="預先拆分一項子任務（選填，按 Enter）..."
                       onChange={(e) => setNewSubText(e.target.value)}
                       onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                         if (e.key === 'Enter' && newSubText.trim()) {
                           e.preventDefault();
                           const nextTitle = newSubText.trim();
@@ -1153,17 +1640,77 @@ export function TaskInspectorDrawer({
               )}
             </div>
 
+            {/* 7. 交件版本與歷程（編輯模式） */}
+            {mode === 'edit' &&
+              ((taskState?.versions?.length ?? 0) > 0 ||
+                (taskState?.history?.length ?? 0) > 0) && (
+                <div className="accordion">
+                  {(taskState?.versions?.length ?? 0) > 0 && (
+                    <details className="accordion-item" data-testid="drawer-versions-details">
+                      <summary className="accordion-trigger">
+                        <span className="accordion-title">
+                          交件紀錄 · {taskState!.versions!.length} 版
+                        </span>
+                        <svg className="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="m6 9 6 6 6-6" />
+                        </svg>
+                      </summary>
+                      <div className="accordion-content">
+                        <div className="pa-versions-list">
+                          {[...(taskState!.versions ?? [])].reverse().map((ver) => (
+                            <div key={ver.version} className="pa-ver-item">
+                              <div className="pa-sub">
+                                第 {ver.version} 版 · {ver.byName} · {ver.kind}
+                              </div>
+                              <div className="pa-ver-text">{ver.value}</div>
+                              {ver.note && <div className="pa-sub">說明：{ver.note}</div>}
+                              {ver.feedback && (
+                                <div className="pa-ver-feedback">
+                                  請補充：{ver.feedback}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </details>
+                  )}
+
+                  {(taskState?.history?.length ?? 0) > 0 && (
+                    <details className="accordion-item" data-testid="drawer-history-details">
+                      <summary className="accordion-trigger">
+                        <span className="accordion-title">
+                          交付與變更紀錄 · {taskState!.history!.length}
+                        </span>
+                        <svg className="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="m6 9 6 6 6-6" />
+                        </svg>
+                      </summary>
+                      <div className="accordion-content">
+                        <div className="pa-versions-list">
+                          {[...(taskState!.history ?? [])].reverse().map((line, i) => (
+                            <div key={i} className="pa-sub" style={{ padding: '4px 0' }}>
+                              · {line}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </details>
+                  )}
+                </div>
+              )}
+
             {issueMsg && (
               <div id="av-issue" className="pa-issue-alert" role="alert" data-testid="drawer-error-banner">
                 {issueMsg}
               </div>
             )}
 
-            {/* Unified Action Footer — Single Primary Button */}
+            {/* Unified Action Footer — Single Primary Button + Explicit Draft Option */}
             <div className="pa-d-foot">
               <div className="pa-foot-left">
                 {mode === 'edit' && task && (
-                  isArchived && isPm && onRestoreTask ? (
+                  isArchived && isPm && !projectClosed && onRestoreTask ? (
                     <button
                       type="button"
                       className="pa-btn-solid"
@@ -1171,9 +1718,13 @@ export function TaskInspectorDrawer({
                       disabled={saving}
                       onClick={() => void handleRestoreClick()}
                     >
-                      {isTrashed ? '還原任務' : '恢復任務'}
+                      {isTrashed && taskState?.trashPreviousCancelled
+                        ? '還原為已取消'
+                        : isTrashed
+                          ? '還原任務'
+                          : '恢復任務'}
                     </button>
-                  ) : !isArchived && isPm && !isDone && onCancelTask ? (
+                  ) : !isArchived && !projectClosed && isPm && !isDone && onCancelTask ? (
                     <button
                       type="button"
                       className="pa-cancel-task"
@@ -1198,17 +1749,34 @@ export function TaskInspectorDrawer({
                     >
                       取消
                     </button>
+                    {!isPlanMode && assignsOtherMember && (
+                      <button
+                        type="button"
+                        className="pa-btn-outline"
+                        data-testid="drawer-save-draft-btn"
+                        disabled={saving || !draft.title.trim()}
+                        onClick={() => void validateAndSave(true)}
+                      >
+                        暫存草稿
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="pa-btn-solid"
                       data-testid="drawer-create-submit-btn"
                       disabled={saving || !draft.title.trim()}
-                      onClick={() => void validateAndSave()}
+                      onClick={() => void validateAndSave(false)}
                     >
-                      {saving ? '建立中...' : '建立任務'}
+                      {saving
+                        ? '建立中...'
+                        : isPlanMode
+                          ? '存入規劃'
+                          : assignsOtherMember
+                            ? '建立並指派'
+                            : '建立任務'}
                     </button>
                   </>
-                ) : isArchived ? (
+                ) : isArchived || projectClosed ? (
                   <button
                     type="button"
                     className="pa-btn-muted"
@@ -1237,9 +1805,9 @@ export function TaskInspectorDrawer({
                       className="pa-btn-solid"
                       data-testid="drawer-save-submit-btn"
                       disabled={saving || !isDirty}
-                      onClick={() => void validateAndSave()}
+                      onClick={() => void validateAndSave(false)}
                     >
-                      {saving ? '儲存中...' : '儲存變更'}
+                      {saving ? '儲存中...' : isPlanMode ? '存入規劃' : '儲存變更'}
                     </button>
                   </>
                 )}

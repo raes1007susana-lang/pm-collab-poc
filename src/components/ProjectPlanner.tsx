@@ -237,6 +237,14 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
   const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
   const [flaggedTaskIds, setFlaggedTaskIds] = useState<Set<string>>(new Set());
 
+  // Entry 16: Diff preview before applying generated/imported WBS onto existing work
+  const [pendingDraftDiff, setPendingDraftDiff] = useState<{
+    draft: GeneratedWbsDraft;
+    toAddTitles: string[];
+    toKeepTitles: string[];
+    toOverwriteSummary: string[];
+  } | null>(null);
+
   const wbsSaveTimerRef = useRef<number | null>(null);
   const today = todayIso();
 
@@ -685,6 +693,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     const nextWbsNodes: Record<string, WbsNode[]> = {};
     const taskKeyToId = new Map<string, string>();
     const nextTaskAssignees: Record<string, string[]> = {};
+    const nextTaskStates: Record<string, TaskLifecycleState> = {};
     const nowIso = new Date().toISOString();
 
     for (const tk of draft.tasks) {
@@ -783,6 +792,12 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
       if (matchedIds.length > 0) {
         nextTaskAssignees[createdTask.id] = matchedIds;
       }
+      if (tk.format || tk.criteria) {
+        nextTaskStates[createdTask.id] = {
+          ...(tk.format ? { format: tk.format } : {}),
+          ...(tk.criteria ? { criteria: tk.criteria } : {}),
+        };
+      }
       if (createdSubsForTask.length > 0) {
         nextWbsNodes[createdTask.id] = createdSubsForTask.map((s) => ({
           id: `sub-${s.id}`,
@@ -812,6 +827,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     setSubtasks(nextSubtasks);
     setWbsNodes(nextWbsNodes);
     setTaskAssignees(nextTaskAssignees);
+    setTaskStates(nextTaskStates);
     setDependencies(nextDeps);
     setMemberRoles(nextMemberRoles);
     setExpandedTaskIds({}); // Beginner default: collapsed to Main Tasks only
@@ -819,6 +835,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     setSelMilestoneId(newMilestones[0]?.id || '');
     setBuiltGoalSignature(goal.trim());
     setGoalChangePrompt(false);
+    setPendingDraftDiff(null);
 
     if (!saveRes.isLocalOnly && saveRes.id) {
       await saveProjectMeta({
@@ -829,6 +846,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
         milestones: newMilestones,
         dependencies: nextDeps,
         taskAssignees: nextTaskAssignees,
+        taskStates: nextTaskStates,
         memberRoles: nextMemberRoles,
         wbsNodes: nextWbsNodes,
         projectType: draft.projectType,
@@ -840,6 +858,107 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     }
   }
 
+  function buildDraftDiffSummary(draft: GeneratedWbsDraft) {
+    const norm = (s: string) => s.trim().toLowerCase();
+    const existingSet = new Set(tasks.map((t) => norm(t.title)));
+    const toAddTitles = draft.tasks
+      .filter((tk) => !existingSet.has(norm(tk.title)))
+      .map((tk) => tk.title);
+    const toKeepTitles = tasks.map((t) => t.title);
+    const toOverwriteSummary: string[] = [];
+    if (draft.projectName && draft.projectName !== name.trim() && name.trim()) {
+      toOverwriteSummary.push(`專案名稱（保留現有「${name.trim()}」）`);
+    }
+    return { draft, toAddTitles, toKeepTitles, toOverwriteSummary };
+  }
+
+  async function applyDraftDiffChoice(choice: 'merge' | 'replace' | 'cancel') {
+    if (!pendingDraftDiff) return;
+    if (choice === 'cancel') {
+      setPendingDraftDiff(null);
+      return;
+    }
+    const { draft } = pendingDraftDiff;
+    if (choice === 'replace') {
+      await applyDraftToWorkspace(draft);
+      setPendingDraftDiff(null);
+      setStep(2);
+      setMaxVisitedStep((m) => Math.max(m, 2));
+      window.scrollTo({ top: 0 });
+      return;
+    }
+
+    // Merge mode: NEVER overwrite existing manual titles, assignees, or progress!
+    const norm = (s: string) => s.trim().toLowerCase();
+    const existingSet = new Set(tasks.map((t) => norm(t.title)));
+    const missingDraftTasks = draft.tasks.filter((tk) => !existingSet.has(norm(tk.title)));
+
+    if (missingDraftTasks.length === 0) {
+      setPendingDraftDiff(null);
+      setNoticeMsg({
+        text: '所有草案項目皆已存在，已完整保留你的現有標題、分工與進度。',
+        tone: 'ok',
+      });
+      setStep(2);
+      setMaxVisitedStep((m) => Math.max(m, 2));
+      return;
+    }
+
+    const fallbackMsId = validMilestones[0]?.id || milestones[0]?.id || null;
+    const addedTasks: TaskRecord[] = [];
+    const nextTaskStates = { ...taskStates };
+    const nextTaskAssignees = { ...taskAssignees };
+    const nowIso = new Date().toISOString();
+
+    for (const tk of missingDraftTasks) {
+      const tid = makeUuid();
+      const matchedIds = tk.assigneeNames
+        .map((nm) => assignees.find((a) => a.display_name === nm)?.id)
+        .filter((id): id is string => Boolean(id));
+      addedTasks.push({
+        id: tid,
+        project_id: activeProjectId || 'local-preview',
+        milestone_id: fallbackMsId,
+        title: tk.title,
+        title_version: 1,
+        start_date: tk.startDate || null,
+        start_date_version: 1,
+        due_date: tk.dueDate || null,
+        due_date_version: 1,
+        assignee_member_id: matchedIds[0] ?? null,
+        assignee_version: 1,
+        progress_status: 'todo',
+        progress_status_version: 1,
+        progress_note: '',
+        progress_note_version: 1,
+        blocker: '',
+        blocker_version: 1,
+        created_at: nowIso,
+        updated_at: nowIso,
+      });
+      if (matchedIds.length > 0) nextTaskAssignees[tid] = matchedIds;
+      if (tk.format || tk.criteria) {
+        nextTaskStates[tid] = {
+          ...(tk.format ? { format: tk.format } : {}),
+          ...(tk.criteria ? { criteria: tk.criteria } : {}),
+        };
+      }
+    }
+
+    setTasks((prev) => [...prev, ...addedTasks]);
+    setTaskStates(nextTaskStates);
+    setTaskAssignees(nextTaskAssignees);
+    setPendingDraftDiff(null);
+    setBuiltGoalSignature(goal.trim());
+    setNoticeMsg({
+      text: `已新增 ${addedTasks.length} 項缺漏任務，完整保留 ${tasks.length} 項既有任務與手動分工。`,
+      tone: 'ok',
+    });
+    setStep(2);
+    setMaxVisitedStep((m) => Math.max(m, 2));
+    window.scrollTo({ top: 0 });
+  }
+
   // Step 01 -> Step 02 action
   async function handleStep1Next(how?: 'keep' | 'rebuild') {
     setErrorMsg('');
@@ -849,6 +968,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
         return;
       }
       setGeneratingWbs(true);
+      let apiFailed = false;
       try {
         let draft: GeneratedWbsDraft | null = null;
         if (!localPreviewMode) {
@@ -868,9 +988,11 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
             if (res.ok) {
               const json = (await res.json()) as { draft?: GeneratedWbsDraft };
               if (json.draft) draft = json.draft;
+            } else {
+              apiFailed = true;
             }
           } catch {
-            // fall back to local parser
+            apiFailed = true;
           }
         }
         if (!draft) {
@@ -884,7 +1006,17 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
             today,
           });
         }
+        if (tasks.length > 0 && !how) {
+          setPendingDraftDiff(buildDraftDiffSummary(draft));
+          return;
+        }
         await applyDraftToWorkspace(draft);
+        if (apiFailed) {
+          setNoticeMsg({
+            text: '雲端拆解暫時無法連線，已透過本地筆記解析保留你的內容，可隨時手動修改。',
+            tone: 'ok',
+          });
+        }
         setStep(2);
         setMaxVisitedStep((m) => Math.max(m, 2));
         window.scrollTo({ top: 0 });
@@ -922,6 +1054,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
 
     if (builtGoalSignature === null || how === 'rebuild' || (phases.length === 0 && tasks.length === 0)) {
       setGeneratingWbs(true);
+      let apiFailed = false;
       try {
         let draft: GeneratedWbsDraft | null = null;
         if (!localPreviewMode) {
@@ -940,9 +1073,11 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
             if (res.ok) {
               const json = (await res.json()) as { draft?: GeneratedWbsDraft };
               if (json.draft) draft = json.draft;
+            } else {
+              apiFailed = true;
             }
           } catch {
-            // fall back to local deterministic generator
+            apiFailed = true;
           }
         }
         if (!draft) {
@@ -955,10 +1090,24 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
             today,
           });
         }
+        if (how === 'rebuild' && tasks.length > 0) {
+          setGoalChangePrompt(false);
+          setPendingDraftDiff(buildDraftDiffSummary(draft));
+          return;
+        }
         await applyDraftToWorkspace(draft);
+        if (apiFailed) {
+          setNoticeMsg({
+            text: '雲端 AI 拆解暫時無法連線，已帶入本地建議草案並保留你填入的目標。',
+            tone: 'ok',
+          });
+        }
         setStep(2);
         setMaxVisitedStep((m) => Math.max(m, 2));
         window.scrollTo({ top: 0 });
+      } catch {
+        setErrorMsg('目前無法自動產生草案，已完整保留你輸入的內容。你可直接點右上角進入「02 工作拆解」手動新增。');
+        setMaxVisitedStep((m) => Math.max(m, 2));
       } finally {
         setGeneratingWbs(false);
       }
@@ -1740,9 +1889,11 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
       };
       const nextTaskStates: Record<string, TaskLifecycleState> = {
         ...taskStates,
-        ...(payload.description.trim()
-          ? { [created.id]: { description: payload.description.trim() } }
-          : {}),
+        [created.id]: {
+          ...(payload.description.trim() ? { description: payload.description.trim() } : {}),
+          format: payload.format,
+          ...(payload.criteria.trim() ? { criteria: payload.criteria.trim() } : {}),
+        },
       };
       const nextNicknames = payload.memberNicknames ?? memberNicknames;
       const nextWbs = newNodes.length > 0 ? { ...wbsNodes, [created.id]: newNodes } : wbsNodes;
@@ -1799,6 +1950,8 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
       [target.id]: {
         ...(taskStates[target.id] ?? {}),
         description: payload.description,
+        format: payload.format,
+        criteria: payload.criteria,
       },
     };
     const nextNicknames = payload.memberNicknames ?? memberNicknames;
@@ -2280,6 +2433,16 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
           </div>
         )}
 
+        {/* Master UI Segmented Multi-Step Progress */}
+        <div className="pc-seg-progress" aria-hidden="true">
+          {FOUR_STEPS.map((st) => (
+            <span
+              key={st.num}
+              className={`pc-seg-bar${st.num < step ? ' done' : st.num === step ? ' active' : ''}`}
+            />
+          ))}
+        </div>
+
         {/* 4-Step Progress Bar */}
         <nav className="pc-steps" aria-label="規劃步驟">
           {FOUR_STEPS.map((st) => {
@@ -2602,9 +2765,27 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                     </div>
                   </div>
 
-                  {/* Right Live Preview Card */}
-                  <div className="pc-paper">
-                    <label className="pc-mini" htmlFor="pc-name-live">
+                  {/* Right Live Preview Window (Master UI Onboarding .window pattern) */}
+                  <div className="pc-paper onb-window">
+                    <div className="onb-win-bar">
+                      <span className="onb-win-dots" aria-hidden="true">
+                        <i /><i /><i />
+                      </span>
+                      <span className={`onb-win-status${goal.trim() || name.trim() ? ' ready' : ''}`}>
+                        <span className="onb-status-dot" aria-hidden="true" />
+                        {goal.trim() || name.trim() ? '專案藍圖已就緒' : '即時拼裝中'}
+                      </span>
+                      <button
+                        type="button"
+                        className="pc-link"
+                        style={{ marginLeft: 'auto', fontSize: 12 }}
+                        onClick={() => void goToStep(2)}
+                      >
+                        略過引導，直接去拆工作 →
+                      </button>
+                    </div>
+
+                    <label className="pc-mini" htmlFor="pc-name-live" style={{ marginTop: 12, display: 'block' }}>
                       專案名稱
                     </label>
                     <input
@@ -2620,6 +2801,21 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                         setCustomName(true);
                       }}
                     />
+
+                    <div className="onb-meta-pills">
+                      <span className="onb-meta-pill">
+                        {noDeadline
+                          ? '日期未定（稍後再排）'
+                          : deadline
+                            ? `目標日 ${deadline}`
+                            : '尚未設定目標日'}
+                      </span>
+                      <span className="onb-meta-pill">
+                        {reverseStakeholders.length > 0
+                          ? `已加 ${reverseStakeholders.length} 位協作對象`
+                          : '成員稍後分配'}
+                      </span>
+                    </div>
 
                     <div className="pc-row-between" style={{ marginTop: 18 }}>
                       <strong className="pc-cap">怎樣算做完？（交付驗收）</strong>
@@ -2666,9 +2862,13 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                         ))}
                       </div>
                     ) : (
-                      <p className="pc-mini" style={{ marginTop: 10 }}>
-                        例如：「5 位玩家都試玩過，每個人都留下一份紀錄與 3 項改善建議」。
-                      </p>
+                      <div className="onb-skeleton-wrap" aria-label="等待輸入專案目標">
+                        <div className="onb-skel-line lg" />
+                        <div className="onb-skel-line md" />
+                        <p className="pc-mini" style={{ marginTop: 8 }}>
+                          例如：「5 位玩家都試玩過，每個人都留下一份紀錄與 3 項改善建議」。
+                        </p>
+                      </div>
                     )}
 
                     <div className="pc-rule guide" />
@@ -2739,7 +2939,67 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                       className="pc-btn-primary"
                       onClick={() => void handleStep1Next('rebuild')}
                     >
-                      依新目標重新拆解
+                      查看差異並產生草案
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {pendingDraftDiff && (
+                <div className="pc-goal-prompt" role="region" aria-label="套用草案前確認" data-testid="planner-draft-diff-panel">
+                  <strong>套用草案前先核對變更（不會默默覆蓋你的手動編輯）</strong>
+                  <div className="pc-diff-grid">
+                    <div>
+                      <div className="pc-diff-lbl add">將新增（{pendingDraftDiff.toAddTitles.length}）</div>
+                      <ul>
+                        {pendingDraftDiff.toAddTitles.slice(0, 6).map((t, i) => (
+                          <li key={i}>＋ {t}</li>
+                        ))}
+                        {pendingDraftDiff.toAddTitles.length === 0 && <li>（無新增項目）</li>}
+                      </ul>
+                    </div>
+                    <div>
+                      <div className="pc-diff-lbl keep">將保留（{pendingDraftDiff.toKeepTitles.length}）</div>
+                      <ul>
+                        {pendingDraftDiff.toKeepTitles.slice(0, 6).map((t, i) => (
+                          <li key={i}>✓ {t}（保留原標題與分工）</li>
+                        ))}
+                      </ul>
+                    </div>
+                    <div>
+                      <div className="pc-diff-lbl over">可能覆蓋項目</div>
+                      <ul>
+                        {pendingDraftDiff.toOverwriteSummary.length > 0 ? (
+                          pendingDraftDiff.toOverwriteSummary.map((s, i) => <li key={i}>↺ {s}</li>)
+                        ) : (
+                          <li>選擇「只補缺漏項目」時不會覆蓋任何現有任務。</li>
+                        )}
+                      </ul>
+                    </div>
+                  </div>
+                  <div className="pc-row">
+                    <button
+                      type="button"
+                      className="pc-btn-secondary"
+                      onClick={() => void applyDraftDiffChoice('cancel')}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      className="pc-btn-secondary"
+                      data-testid="diff-replace-all-btn"
+                      onClick={() => void applyDraftDiffChoice('replace')}
+                    >
+                      全部改用新草案
+                    </button>
+                    <button
+                      type="button"
+                      className="pc-btn-primary"
+                      data-testid="diff-merge-missing-btn"
+                      onClick={() => void applyDraftDiffChoice('merge')}
+                    >
+                      只補缺漏項目（保留手動內容）
                     </button>
                   </div>
                 </div>
@@ -3806,6 +4066,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
             memberNicknames={memberNicknames}
             actorMemberId={actorMemberId ?? undefined}
             isPm
+            isPlanMode
             today={today}
             initialPart={drawerPart}
             initialContext={drawerCreateCtx}

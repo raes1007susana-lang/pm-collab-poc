@@ -14,8 +14,11 @@ import { addDays, diffDays, formatMD, formatMDW, todayIso } from '@/lib/dates';
 import { computeCascadeImpact, getSuccessors, getValidMilestones } from '@/lib/dependencies';
 import {
   computeValidCompletionStats,
+  EFFECTIVE_STATUS_LABELS,
   formatTaskAssignees,
+  getEffectiveTaskStatus,
   getTaskAssigneeIds,
+  getTaskOverdueDays,
   isTaskCancelled,
   isTaskExcludedFromStats,
   isTaskTrashed,
@@ -80,6 +83,8 @@ export interface SplitProjectWorkspaceProps {
   }) => Promise<boolean>;
   onOpenMemberDrawer: () => void;
   onOpenMilestoneOverview: () => void;
+  onOpenClosurePanel?: () => void;
+  onQuickStatusMove?: (task: TaskRecord, nextStatus: ProgressStatus) => Promise<void> | void;
 }
 
 const GROUPS = ['本週與逾期', '下週', '之後', '已完成', '已取消', '垃圾桶'] as const;
@@ -114,6 +119,8 @@ export function SplitProjectWorkspace({
   onCreateInlineTask,
   onOpenMemberDrawer,
   onOpenMilestoneOverview,
+  onOpenClosurePanel,
+  onQuickStatusMove,
 }: SplitProjectWorkspaceProps) {
   const router = useRouter();
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -162,8 +169,11 @@ export function SplitProjectWorkspace({
     [snapshot.members]
   );
 
-  // Split view UI state
-  const [listMode, setListMode] = useState<'urgency' | 'wbs'>('urgency');
+  // Split / Board / App Shell view UI state
+  const [listMode, setListMode] = useState<'urgency' | 'wbs' | 'board'>('urgency');
+  const [shellRailOpen, setShellRailOpen] = useState<boolean>(false);
+  const [dragBoardTaskId, setDragBoardTaskId] = useState<string | null>(null);
+  const [dragOverCol, setDragOverCol] = useState<string | null>(null);
   const [split, setSplit] = useState<number>(0.48);
   const [rememberSplit, setRememberSplit] = useState<number>(0.48);
   const [ganttOpen, setGanttOpen] = useState<boolean>(true);
@@ -270,13 +280,18 @@ export function SplitProjectWorkspace({
 
   const statusLabelFor = useCallback(
     (task: TaskRecord, dueIso: string): string => {
-      if (isTaskTrashed(task.id, taskStates)) return '已刪除';
-      if (isTaskCancelled(task.id, taskStates)) return '已取消';
-      if (task.progress_status === 'done') return '已完成';
-      if (task.progress_status === 'blocked' || Boolean(task.blocker)) return '卡關中';
-      if (task.due_date && dueIso < today) return '逾期';
-      if (task.progress_status === 'in_progress') return '進行中';
-      return '待開始';
+      const eff = getEffectiveTaskStatus(task, taskStates);
+      if (eff === 'trashed') return '已刪除';
+      if (eff === 'cancelled') return '已取消';
+      if (eff === 'done') return '已完成';
+      if (eff === 'blocked') return '需要協助';
+      if (eff === 'review') return '待驗收';
+      if (eff === 'revise') return '要補充';
+      if (task.due_date && dueIso < today) {
+        const d = getTaskOverdueDays({ ...task, due_date: dueIso }, taskStates, today);
+        return d > 0 ? `已逾期 ${d} 天` : '逾期';
+      }
+      return EFFECTIVE_STATUS_LABELS[eff];
     },
     [taskStates, today]
   );
@@ -299,6 +314,7 @@ export function SplitProjectWorkspace({
     (task: TaskRecord): boolean => {
       const trashed = isTaskTrashed(task.id, taskStates);
       const cancelled = isTaskCancelled(task.id, taskStates);
+      const eff = getEffectiveTaskStatus(task, taskStates);
       const qRaw = searchQuery.trim().toLowerCase();
       const searchingTrash = qRaw.includes('垃圾桶') || qRaw.includes('已刪除');
       const searchingCancelled = qRaw.includes('已取消');
@@ -327,8 +343,13 @@ export function SplitProjectWorkspace({
         owner.short,
         ms?.name || '',
         stText,
+        EFFECTIVE_STATUS_LABELS[eff],
         dueMd,
         isTaskMine(task) ? '我負責的' : '',
+        owner.unassigned ? '未分配' : '',
+        eff === 'blocked' ? '卡關 需要協助' : '',
+        eff === 'review' ? '待驗收 驗收' : '',
+        eff === 'revise' ? '要補充 補件' : '',
         delta !== null && delta >= 0 && delta <= 6 && !cancelled && !trashed ? '本週到期' : '',
         task.progress_status === 'done' && !cancelled && !trashed ? '已完成' : '',
         task.progress_status !== 'done' && !cancelled && !trashed ? '待辦' : '',
@@ -386,10 +407,23 @@ export function SplitProjectWorkspace({
 
     const score = (t: TaskRecord): [number, number, string] => {
       const mineRank = isTaskMine(t) ? 0 : 1;
-      const isOverdue = Boolean(t.due_date && t.due_date < today);
-      const isBlocked = t.progress_status === 'blocked' || Boolean(t.blocker);
-      const isDueToday = Boolean(t.due_date && t.due_date === today);
-      const urgency = isOverdue ? 0 : isBlocked ? 1 : isDueToday ? 2 : t.progress_status === 'in_progress' ? 3 : 4;
+      const eff = getEffectiveTaskStatus(t, taskStates);
+      const lateDays = getTaskOverdueDays(t, taskStates, today);
+      const isDueToday = Boolean(t.due_date && t.due_date === today && eff !== 'review');
+      const urgency =
+        eff === 'blocked'
+          ? 0
+          : eff === 'review'
+            ? 1
+            : lateDays > 0
+              ? 2
+              : eff === 'revise'
+                ? 3
+                : isDueToday
+                  ? 4
+                  : eff === 'in_progress'
+                    ? 5
+                    : 6;
       const firstKey = isPm ? urgency : mineRank * 10 + urgency;
       return [firstKey, urgency, t.due_date || '9999-12-31'];
     };
@@ -818,15 +852,21 @@ export function SplitProjectWorkspace({
   const periodStartIso = addDays(today, originOffset);
   const periodEndIso = addDays(today, originOffset + windowDays - 1);
 
-  const priorityOverdueDays =
-    priorityTask?.due_date && priorityTask.due_date < today
-      ? Math.abs(diffDays(today, priorityTask.due_date))
-      : 0;
-  const priorityBlocked =
-    Boolean(priorityTask) &&
-    (priorityTask!.progress_status === 'blocked' || Boolean(priorityTask!.blocker));
-  const priorityDueToday = Boolean(priorityTask?.due_date && priorityTask.due_date === today);
+  const priorityEff = priorityTask
+    ? getEffectiveTaskStatus(priorityTask, taskStates)
+    : 'todo';
+  const priorityOverdueDays = priorityTask
+    ? getTaskOverdueDays(priorityTask, taskStates, today)
+    : 0;
+  const priorityBlocked = priorityEff === 'blocked';
+  const priorityReview = priorityEff === 'review';
+  const priorityRevise = priorityEff === 'revise';
+  const priorityDueToday =
+    Boolean(priorityTask?.due_date && priorityTask.due_date === today) &&
+    !priorityReview;
   const prioritySubDone = prioritySubtasks.filter((s) => s.completed).length;
+  const priorityState = priorityTask ? taskStates[priorityTask.id] : undefined;
+  const pendingActionCount = Math.max(0, completionStats.total - completionStats.done);
 
   const projectOverdueDays =
     !projectCompleted && project.deadline && project.deadline < today
@@ -841,6 +881,126 @@ export function SplitProjectWorkspace({
         lang="zh-Hant"
         className={`${ganttOpen ? '' : 'closed'} ${quietMode ? 'quiet-mode' : ''}`}
       >
+        <div className={`duet-app-shell${shellRailOpen ? ' expanded' : ''}`}>
+          {/* Master UI App Shell Sidebar (Collapsible 56px icon rail <-> 224px sidebar) */}
+          <aside className="duet-rail" aria-label="工作區導覽側欄">
+            <div className="duet-rail-head">
+              <button
+                type="button"
+                className="duet-rail-toggle"
+                data-testid="app-shell-rail-toggle"
+                aria-expanded={shellRailOpen}
+                aria-label={shellRailOpen ? '收合側邊導覽列' : '展開側邊導覽列'}
+                title={shellRailOpen ? '收合側欄' : '展開側欄（專案／快捷篩選）'}
+                onClick={() => setShellRailOpen((o) => !o)}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <rect width="18" height="18" x="3" y="3" rx="2" />
+                  <path d="M9 3v18" />
+                </svg>
+                {shellRailOpen && <span>專案導覽</span>}
+              </button>
+            </div>
+
+            <nav className="duet-rail-nav" aria-label="快捷切換">
+              <button
+                type="button"
+                className={`duet-rail-item${!searchQuery && !showTrash && listMode === 'urgency' ? ' active' : ''}`}
+                title="所有待辦清單"
+                onClick={() => {
+                  setShowTrash(false);
+                  setSearchQuery('');
+                  setListMode('urgency');
+                }}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />
+                </svg>
+                {shellRailOpen && (
+                  <>
+                    <span className="duet-rail-lbl">任務清單</span>
+                    {pendingActionCount > 0 && (
+                      <span className="duet-rail-badge">{pendingActionCount}</span>
+                    )}
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                className={`duet-rail-item${listMode === 'board' ? ' active' : ''}`}
+                title="切換看板檢視"
+                onClick={() => {
+                  setShowTrash(false);
+                  setListMode('board');
+                }}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <rect width="6" height="14" x="3" y="5" rx="1" />
+                  <rect width="6" height="9" x="11" y="5" rx="1" />
+                  <rect width="4" height="12" x="19" y="5" rx="1" />
+                </svg>
+                {shellRailOpen && <span className="duet-rail-lbl">看板檢視</span>}
+              </button>
+
+              <button
+                type="button"
+                className={`duet-rail-item${listMode === 'wbs' ? ' active' : ''}`}
+                title="依階段 WBS 檢視"
+                onClick={() => {
+                  setShowTrash(false);
+                  setListMode('wbs');
+                }}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M3 5h6M3 12h12M3 19h18" />
+                </svg>
+                {shellRailOpen && <span className="duet-rail-lbl">階段與甘特圖</span>}
+              </button>
+
+              <button
+                type="button"
+                className={`duet-rail-item${searchQuery === '待驗收' ? ' active' : ''}`}
+                title="篩選待驗收項目"
+                onClick={() => applySearch('待驗收')}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M9 11l3 3L22 4" />
+                  <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
+                </svg>
+                {shellRailOpen && <span className="duet-rail-lbl">待驗收</span>}
+              </button>
+
+              {shellRailOpen && (
+                <div className="duet-rail-sec">
+                  <div className="duet-rail-sec-title">切換專案</div>
+                  {switcherProjects.slice(0, 6).map((sp) => (
+                    <button
+                      key={sp.id}
+                      type="button"
+                      className={`duet-rail-proj${sp.id === project.id ? ' chosen' : ''}`}
+                      onClick={() => {
+                        if (sp.id !== project.id) {
+                          router.push(sp.planned ? `/project/${sp.id}` : `/project/${sp.id}/plan`);
+                        }
+                      }}
+                    >
+                      <span className="duet-rail-dot" aria-hidden="true" />
+                      <span className="duet-rail-proj-name">{sp.name || '未命名專案'}</span>
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="duet-rail-proj"
+                    onClick={() => router.push('/')}
+                  >
+                    <span className="duet-rail-proj-name">← 我的專案總覽</span>
+                  </button>
+                </div>
+              )}
+            </nav>
+          </aside>
+
         <div className="surface">
           {/* ===== Top Bar (.bar-top) ===== */}
           <div className="bar-top">
@@ -857,7 +1017,9 @@ export function SplitProjectWorkspace({
                 <rect width="18" height="18" x="3" y="3" rx="2" />
                 <path d="M9 3v18" />
               </svg>
-              <span className="t">我的專案 ▾</span>
+              <span className="t">
+                我的專案{pendingActionCount > 0 ? ` · ${pendingActionCount} 待處理` : ''} ▾
+              </span>
             </button>
 
             {projectsOpen && (
@@ -942,13 +1104,14 @@ export function SplitProjectWorkspace({
                   const val = e.target.value;
                   setSearchQuery(val);
                   if (!val.trim()) {
-                    setSuggestOpen(true);
+                    setSuggestOpen(false);
                     if (!manualRange) setOriginOffset(windowDays === 10 ? -3 : -4);
                   } else {
                     applySearch(val);
                   }
                 }}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === 'Enter') setSuggestOpen(false);
                   if (e.key === 'Escape') {
                     setSearchQuery('');
@@ -977,7 +1140,7 @@ export function SplitProjectWorkspace({
               {suggestOpen && !searchQuery.trim() && (
                 <div className="lookup float">
                   <div className="ex">快速尋找</div>
-                  {['我負責的', '逾期', '卡關', '本週到期', '未分配', '已取消'].map((term) => (
+                  {['待驗收', '需要協助', '逾期', '未分配', '我負責的', '本週到期', '已取消'].map((term) => (
                     <button key={term} type="button" onClick={() => applySearch(term)}>
                       {term}
                     </button>
@@ -1018,8 +1181,18 @@ export function SplitProjectWorkspace({
                   className="helpkey duet-btn-outlined"
                   onClick={() => router.push(`/project/${project.id}/plan?step=2`)}
                 >
-                  <span>工作拆解與規劃 ↗</span>
+                  <span>編輯規劃 ↗</span>
                 </button>
+                {onOpenClosurePanel && (
+                  <button
+                    type="button"
+                    className="helpkey duet-btn-outlined"
+                    data-testid="open-closure-panel-btn"
+                    onClick={onOpenClosurePanel}
+                  >
+                    <span>{project.plan_json?.closed ? '已結案 · 看成果' : '結案檢查'}</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -1031,10 +1204,25 @@ export function SplitProjectWorkspace({
                 <div className="focusline">
                   <b
                     className={`inline ${
-                      priorityOverdueDays > 0 || priorityBlocked ? 'urgent' : 'positive'
+                      priorityOverdueDays > 0 || priorityBlocked || priorityRevise
+                        ? 'urgent'
+                        : 'positive'
                     }`}
                   >
-                    {priorityOverdueDays > 0 ? (
+                    {priorityBlocked ? (
+                      <>
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <circle cx="12" cy="12" r="10" />
+                          <line x1="12" x2="12" y1="8" y2="12" />
+                          <line x1="12" x2="12.01" y1="16" y2="16" />
+                        </svg>
+                        <span className="focuslabel">等你回覆</span>
+                      </>
+                    ) : priorityReview ? (
+                      <span className="focuslabel">
+                        等你驗收 · 第 {priorityState?.versions?.length ?? 1} 版
+                      </span>
+                    ) : priorityOverdueDays > 0 ? (
                       <>
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                           <circle cx="12" cy="12" r="10" />
@@ -1043,15 +1231,8 @@ export function SplitProjectWorkspace({
                         </svg>
                         <span className="focuslabel">已逾期 {priorityOverdueDays} 天</span>
                       </>
-                    ) : priorityBlocked ? (
-                      <>
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                          <circle cx="12" cy="12" r="10" />
-                          <line x1="12" x2="12" y1="8" y2="12" />
-                          <line x1="12" x2="12.01" y1="16" y2="16" />
-                        </svg>
-                        <span className="focuslabel">卡關待協助</span>
-                      </>
+                    ) : priorityRevise ? (
+                      <span className="focuslabel">等待對方補件</span>
                     ) : priorityDueToday ? (
                       <span className="focuslabel">今天到期</span>
                     ) : priorityTask ? (
@@ -1088,42 +1269,60 @@ export function SplitProjectWorkspace({
 
                 <h2 className="f-title">
                   {priorityTask
-                    ? priorityOverdueDays > 0
-                      ? `先確認「${priorityTask.title}」能不能交`
-                      : priorityBlocked
-                        ? `先處理卡關：「${priorityTask.title}」`
-                        : `先處理：${priorityTask.title}`
+                    ? priorityBlocked
+                      ? `先回覆求助：「${priorityTask.title}」`
+                      : priorityReview
+                        ? `先驗收成果：「${priorityTask.title}」`
+                        : priorityOverdueDays > 0
+                          ? `先確認「${priorityTask.title}」能不能交`
+                          : `先處理：${priorityTask.title}`
                     : project.weekly_goal || '所有任務都已完成！'}
                 </h2>
 
                 <div className="f-tip guidance">
                   {priorityTask ? (
-                    prioritySubtasks.length > 0 ? (
+                    priorityBlocked ? (
+                      <>求助內容：{priorityTask.blocker || '等待你決定下一步做法'}</>
+                    ) : priorityReview ? (
+                      <>
+                        已交付第 {priorityState?.versions?.length ?? 1} 版成果
+                        {priorityState?.criteria ? ` · 完成條件：${priorityState.criteria}` : ' · 請對照完成條件驗收或請對方補充'}
+                      </>
+                    ) : prioritySubtasks.length > 0 ? (
                       <>
                         核對 {prioritySubtasks.length - prioritySubDone > 0 ? `${prioritySubtasks.length - prioritySubDone} 項待確認檢核` : '所有檢核已勾選'}
                         {priorityTask.milestone_id && milestoneMap.get(priorityTask.milestone_id)?.cr
                           ? `（驗收條件：${milestoneMap.get(priorityTask.milestone_id)!.cr}）`
                           : '。點左側清單勾選框即可直接交付，或點擊任務列試排新日期。'}
                       </>
-                    ) : priorityTask.blocker ? (
-                      <>卡關說明：{priorityTask.blocker}</>
                     ) : (
                       <>
                         負責人：<strong>{formatOwnerLabel(priorityTask).short}</strong>
-                        {priorityTask.milestone_id && milestoneMap.get(priorityTask.milestone_id)?.cr
-                          ? ` · 這次要交：${milestoneMap.get(priorityTask.milestone_id)!.cr}`
-                          : ' · 點擊任一任務列的左側勾選框即可「確認交付」，點擊任務名稱可改期或看詳情。'}
+                        {priorityState?.criteria
+                          ? ` · 驗收條件：${priorityState.criteria}`
+                          : priorityTask.milestone_id && milestoneMap.get(priorityTask.milestone_id)?.cr
+                            ? ` · 這次要交：${milestoneMap.get(priorityTask.milestone_id)!.cr}`
+                            : ' · 點擊任一任務列的左側勾選框即可「確認交付」，點擊任務名稱可改期或看詳情。'}
                       </>
                     )
                   ) : (
-                    '可點擊上方「里程碑驗收」打開驗收面板，或下方新增下一階段工作。'
+                    '可點擊上方「結案檢查」核對里程碑並正式結案，或下方新增下一階段工作。'
                   )}
                 </div>
               </div>
 
               {priorityTask ? (
                 <div className="focus-cta-stack">
-                  {prioritySubtasks.length > 0 ? (
+                  {priorityReview || priorityBlocked ? (
+                    <button
+                      type="button"
+                      className="solid inspect"
+                      data-testid="focus-handoff-btn"
+                      onClick={() => onInspectTask(priorityTask, '')}
+                    >
+                      <span>{priorityReview ? '驗收成果 ↗' : '回覆求助 ↗'}</span>
+                    </button>
+                  ) : prioritySubtasks.length > 0 ? (
                     <button
                       type="button"
                       className="solid inspect"
@@ -1148,7 +1347,7 @@ export function SplitProjectWorkspace({
                       data-testid="focus-deliver-btn"
                       onClick={() => onTriggerDeliver(priorityTask)}
                     >
-                      <span>確認交付 ✓</span>
+                      <span>確認完成 ✓</span>
                     </button>
                   )}
                   <button
@@ -1277,6 +1476,16 @@ export function SplitProjectWorkspace({
                   onClick={() => setListMode('wbs')}
                 >
                   依階段 WBS
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={listMode === 'board'}
+                  data-testid="workspace-board-view-tab"
+                  className={listMode === 'board' ? 'on' : ''}
+                  onClick={() => setListMode('board')}
+                >
+                  看板
                 </button>
               </div>
 
@@ -1444,6 +1653,26 @@ export function SplitProjectWorkspace({
               </div>
             )}
 
+            {(searchQuery.trim() || showTrash) && (
+              <div className="duet-results-bar" role="status" data-testid="workspace-results-bar">
+                <span>
+                  {showTrash
+                    ? `垃圾桶共 ${visibleTasks.length} 項任務`
+                    : `符合「${searchQuery.trim()}」共 ${visibleTasks.length} 項結果`}
+                </span>
+                <button
+                  type="button"
+                  className="rs-clear-btn"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setShowTrash(false);
+                  }}
+                >
+                  清除篩選
+                </button>
+              </div>
+            )}
+
             {listMode === 'wbs' ? (
               <SharedWbsGanttSheet
                 mode="execute"
@@ -1480,8 +1709,153 @@ export function SplitProjectWorkspace({
                     : undefined
                 }
               />
+            ) : listMode === 'board' ? (
+              /* ===== Master UI Kanban Board (.kanban) ===== */
+              <div
+                className="kanban scroll-area scroll-area-inline"
+                data-testid="workspace-kanban-board"
+              >
+                {(
+                  [
+                    { key: 'todo', title: '待開始', targetStatus: 'todo' as ProgressStatus },
+                    { key: 'in_progress', title: '進行中／待補', targetStatus: 'in_progress' as ProgressStatus },
+                    { key: 'review_blocked', title: '待驗收／卡關', targetStatus: 'in_progress' as ProgressStatus },
+                    { key: 'done', title: '已完成', targetStatus: 'done' as ProgressStatus },
+                  ] as const
+                ).map((col) => {
+                  const colTasks = visibleTasks.filter((t) => {
+                    if (isTaskCancelled(t.id, taskStates) || isTaskTrashed(t.id, taskStates)) {
+                      return false;
+                    }
+                    const eff = getEffectiveTaskStatus(t, taskStates);
+                    if (col.key === 'todo') return eff === 'todo';
+                    if (col.key === 'in_progress') return eff === 'in_progress' || eff === 'revise';
+                    if (col.key === 'review_blocked') return eff === 'review' || eff === 'blocked';
+                    return eff === 'done';
+                  });
+                  return (
+                    <section
+                      key={col.key}
+                      className={`kanban-column${dragOverCol === col.key ? ' drag-over' : ''}`}
+                      data-testid={`kanban-col-${col.key}`}
+                      onDragOver={(e) => {
+                        if (!isPm || projectCompleted || col.key === 'review_blocked') return;
+                        e.preventDefault();
+                        setDragOverCol(col.key);
+                      }}
+                      onDragLeave={() => setDragOverCol((c) => (c === col.key ? null : c))}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        setDragOverCol(null);
+                        if (!isPm || projectCompleted || !dragBoardTaskId) return;
+                        const t = visibleTasks.find((x) => x.id === dragBoardTaskId);
+                        setDragBoardTaskId(null);
+                        if (!t) return;
+                        if (col.key === 'done') {
+                          onTriggerDeliver(t);
+                        } else if (col.key === 'todo') {
+                          void onReopenTask(t);
+                        } else if (col.key === 'in_progress') {
+                          void onQuickStatusMove?.(t, 'in_progress');
+                        }
+                      }}
+                    >
+                      <header className="kanban-header">
+                        <h2 className="kanban-title">{col.title}</h2>
+                        <span className="kanban-count">{colTasks.length}</span>
+                      </header>
+                      <ol className="kanban-items">
+                        {colTasks.length === 0 ? (
+                          <li className="kanban-empty">目前沒有此狀態的任務</li>
+                        ) : (
+                          colTasks.map((t) => {
+                            const eff = getEffectiveTaskStatus(t, taskStates);
+                            const late = getTaskOverdueDays(t, taskStates, today);
+                            const owners = getRowAssignees(t);
+                            return (
+                              <li
+                                key={t.id}
+                                className={`kanban-card eff-${eff}`}
+                                draggable={isPm && !projectCompleted}
+                                onDragStart={() => setDragBoardTaskId(t.id)}
+                                onDragEnd={() => {
+                                  setDragBoardTaskId(null);
+                                  setDragOverCol(null);
+                                }}
+                                data-testid={`kanban-card-${t.id}`}
+                              >
+                                <div className="kanban-card-top">
+                                  <span className={`pa-eff-badge eff-${eff}`}>
+                                    {EFFECTIVE_STATUS_LABELS[eff]}
+                                  </span>
+                                  {late > 0 && (
+                                    <span className="kanban-late">逾期 {late} 天</span>
+                                  )}
+                                </div>
+                                <button
+                                  type="button"
+                                  className="kanban-card-title"
+                                  onClick={() => onInspectTask(t, '')}
+                                >
+                                  {t.title}
+                                </button>
+                                <div className="kanban-card-meta">
+                                  <MemberAvatarStack
+                                    members={owners}
+                                    actorMemberId={actorMemberId}
+                                    isPmActor={isPm}
+                                    memberNicknames={memberNicknames}
+                                    size="sm"
+                                    showNames
+                                    fallbackText="未分配"
+                                  />
+                                  {t.due_date && (
+                                    <span className="kanban-due">{formatMD(t.due_date)}</span>
+                                  )}
+                                </div>
+                                {isPm && !projectCompleted && (
+                                  <div className="kanban-card-acts">
+                                    {eff === 'todo' && onQuickStatusMove && (
+                                      <button
+                                        type="button"
+                                        className="kanban-mini-btn"
+                                        onClick={() => void onQuickStatusMove(t, 'in_progress')}
+                                      >
+                                        開始進行 →
+                                      </button>
+                                    )}
+                                    {(eff === 'review' || eff === 'blocked') && (
+                                      <button
+                                        type="button"
+                                        className="kanban-mini-btn primary"
+                                        onClick={() => onInspectTask(t, '')}
+                                      >
+                                        {eff === 'review' ? '進入驗收 ›' : '處理卡關 ›'}
+                                      </button>
+                                    )}
+                                    {(eff === 'in_progress' || eff === 'revise') && (
+                                      <button
+                                        type="button"
+                                        className="kanban-mini-btn"
+                                        onClick={() => onTriggerDeliver(t)}
+                                      >
+                                        確認完成 ✓
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </li>
+                            );
+                          })
+                        )}
+                      </ol>
+                    </section>
+                  );
+                })}
+              </div>
             ) : (
             /* ===== Split Sheet (.sheet) ===== */
+            <div className="duet-gantt-scroll scroll-area scroll-area-inline">
             <div
               className={`sheet ${resizing ? 'resizing' : ''}`}
               ref={sheetRef}
@@ -1604,13 +1978,18 @@ export function SplitProjectWorkspace({
                             const isCancelled = isTaskCancelled(task.id, taskStates);
                             const isTrashed = isTaskTrashed(task.id, taskStates);
                             const isInactive = isCancelled || isTrashed;
-                            const isDone = task.progress_status === 'done';
-                            const isBlocked =
+                            const rowEff = getEffectiveTaskStatus(task, taskStates);
+                            const isDone = rowEff === 'done';
+                            const isBlocked = !isInactive && rowEff === 'blocked';
+                            const isReview = !isInactive && rowEff === 'review';
+                            const isRevise = !isInactive && rowEff === 'revise';
+                            const isLate =
                               !isInactive &&
-                              (task.progress_status === 'blocked' || Boolean(task.blocker)) &&
-                              !isDone;
-                            const isLate = !isInactive && !isDone && Boolean(task.due_date) && dueIso < today;
-                            const isWorking = !isInactive && task.progress_status === 'in_progress';
+                              !isDone &&
+                              !isReview &&
+                              Boolean(task.due_date) &&
+                              dueIso < today;
+                            const isWorking = !isInactive && rowEff === 'in_progress';
                             const owner = formatOwnerLabel(task);
                             const rowAssignees = getRowAssignees(task);
                             const stLabel = statusLabelFor(task, dueIso);
@@ -1631,9 +2010,9 @@ export function SplitProjectWorkspace({
                                 ? 'pending'
                                 : isDone
                                   ? 'done'
-                                  : isLate || isBlocked
+                                  : isLate || isBlocked || isRevise
                                     ? 'past'
-                                    : isWorking
+                                    : isWorking || isReview
                                       ? 'ongoing'
                                       : startOffset > 6
                                         ? 'later'
@@ -1656,7 +2035,7 @@ export function SplitProjectWorkspace({
                                 ? diffDays(project.deadline, previewDateVal)
                                 : 0;
                             const previewOverdueDays =
-                              !isDone && previewDateVal < today
+                              !isDone && !isReview && previewDateVal < today
                                 ? Math.abs(diffDays(today, previewDateVal))
                                 : 0;
                             const downstreamCount = getSuccessors(task.id, dependencies).length;
@@ -1680,35 +2059,47 @@ export function SplitProjectWorkspace({
                                 <div
                                   data-id={task.id}
                                   data-testid={`task-row-${task.id}`}
-                                  className={`srow taskrow${isLate || isBlocked ? ' late' : ''}${
+                                  className={`srow taskrow${isLate || isBlocked || isRevise ? ' late' : ''}${
                                     isSelected ? ' selected' : ''
                                   }${isCancelled ? ' cancelled' : ''}${isTrashed ? ' trashed' : ''}`}
                                 >
                                   <div className="left left-split-cell">
-                                    {/* Direct 1-click Deliver checkbox (disabled for cancelled/trashed) */}
+                                    {/* Direct 1-click Deliver checkbox (distinct icon for cancelled/trashed) */}
                                     {isInactive ? (
                                       <span
                                         className="row-deliver-chk inactive"
                                         aria-hidden="true"
                                         title={isTrashed ? '已移至垃圾桶' : '已取消'}
-                                      />
+                                      >
+                                        {isCancelled ? '⊘' : ''}
+                                      </span>
                                     ) : (
                                       <button
                                         type="button"
                                         role="checkbox"
                                         aria-checked={isDone}
                                         data-testid={`task-checkbox-${task.id}`}
-                                        className={`row-deliver-chk ${isDone ? 'done' : ''}`}
-                                        title={isDone ? '點擊撤回完成狀態' : '點擊確認交付'}
+                                        className={`row-deliver-chk ${isDone ? 'done' : isReview ? 'review' : ''}`}
+                                        title={
+                                          isDone
+                                            ? '點擊撤回完成狀態'
+                                            : isReview
+                                              ? '查看交件並驗收'
+                                              : '點擊確認交付'
+                                        }
                                         aria-label={
                                           isDone
                                             ? `撤回已完成：${task.title}`
-                                            : `確認交付：${task.title}`
+                                            : isReview
+                                              ? `驗收成果：${task.title}`
+                                              : `確認交付：${task.title}`
                                         }
                                         onClick={(ev) => {
                                           ev.stopPropagation();
                                           if (isDone) {
                                             void onReopenTask(task);
+                                          } else if (isReview) {
+                                            onInspectTask(task, '');
                                           } else {
                                             onTriggerDeliver(task);
                                           }
@@ -1730,9 +2121,9 @@ export function SplitProjectWorkspace({
                                             ? 'cancelled'
                                             : isDone
                                               ? 'done'
-                                              : isLate || isBlocked
+                                              : isLate || isBlocked || isRevise
                                                 ? 'hot'
-                                                : isWorking
+                                                : isWorking || isReview
                                                   ? 'doing'
                                                   : ''
                                         }`}
@@ -1772,7 +2163,11 @@ export function SplitProjectWorkspace({
                                       <button
                                         type="button"
                                         className={`state state-btn ${
-                                          isLate || isBlocked ? 'over' : isWorking ? 'work' : ''
+                                          isLate || isBlocked || isRevise
+                                            ? 'over'
+                                            : isWorking || isReview
+                                              ? 'work'
+                                              : ''
                                         }`}
                                         onClick={() => onInspectTask(task, '')}
                                       >
@@ -2096,6 +2491,7 @@ export function SplitProjectWorkspace({
                 </span>
               </button>
             </div>
+            </div>
             )}
 
             {/* Footer Legend (.foot) */}
@@ -2110,6 +2506,7 @@ export function SplitProjectWorkspace({
               </span>
             </div>
           </section>
+        </div>
         </div>
       </div>
     </div>

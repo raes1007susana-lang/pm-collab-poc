@@ -16,6 +16,7 @@ function JoinProjectContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const initialCode = (searchParams.get('code') || '').trim().toUpperCase();
+  const targetTaskId = (searchParams.get('task') || '').trim();
   const autoJoin = searchParams.get('auto') === '1';
 
   const [loading, setLoading] = useState(true);
@@ -24,6 +25,7 @@ function JoinProjectContent() {
   const [displayName, setDisplayName] = useState('');
   const [joining, setJoining] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [alreadyMsg, setAlreadyMsg] = useState('');
   const autoTriggeredRef = useRef(false);
 
   const submitJoin = useCallback(
@@ -35,6 +37,7 @@ function JoinProjectContent() {
       }
       setJoining(true);
       setErrorMsg('');
+      setAlreadyMsg('');
       try {
         const res = await fetch('/api/projects/join', {
           method: 'POST',
@@ -47,20 +50,28 @@ function JoinProjectContent() {
         const data = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
           projectId?: string;
+          projectName?: string;
+          alreadyMember?: boolean;
           error?: string;
         };
         if (!res.ok || !data.ok || !data.projectId) {
-          setErrorMsg(data.error || '無法加入此專案，請確認分享碼是否正確。');
+          setErrorMsg(data.error || '無法加入此專案，請確認分享碼是否正確或是否用對帳號。');
           return;
         }
-        router.replace(`/project/${data.projectId}`);
+        if (data.alreadyMember) {
+          setAlreadyMsg(`你已加入「${data.projectName || '專案'}」，正在為你前往任務...`);
+        }
+        const dest = targetTaskId
+          ? `/project/${data.projectId}?task=${encodeURIComponent(targetTaskId)}`
+          : `/project/${data.projectId}`;
+        router.replace(dest);
       } catch {
         setErrorMsg('網路連線失敗，請稍後重試。');
       } finally {
         setJoining(false);
       }
     },
-    [router]
+    [router, targetTaskId]
   );
 
   useEffect(() => {
@@ -95,9 +106,11 @@ function JoinProjectContent() {
   async function handleGoogleLoginAndJoin() {
     setErrorMsg('');
     const cleaned = shareCode.trim().toUpperCase();
-    const nextPath = cleaned
-      ? `/join?code=${encodeURIComponent(cleaned)}&auto=1`
-      : '/join';
+    const params = new URLSearchParams();
+    if (cleaned) params.set('code', cleaned);
+    if (targetTaskId) params.set('task', targetTaskId);
+    params.set('auto', '1');
+    const nextPath = `/join?${params.toString()}`;
 
     try {
       const supabase = createSupabaseBrowserClient();
@@ -111,6 +124,13 @@ function JoinProjectContent() {
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '無法啟動 Google 登入');
     }
+  }
+
+  async function handleSwitchAccount() {
+    await fetch('/api/auth/logout', { method: 'POST' });
+    setUser(null);
+    setErrorMsg('');
+    setAlreadyMsg('');
   }
 
   return (
@@ -129,8 +149,29 @@ function JoinProjectContent() {
         </p>
 
         {errorMsg && (
-          <p className="flash fx" style={{ marginTop: 0, marginBottom: 14 }}>
-            {errorMsg}
+          <div className="flash fx" style={{ marginTop: 0, marginBottom: 14 }}>
+            <p style={{ margin: 0 }}>{errorMsg}</p>
+            {user && (
+              <div style={{ marginTop: 8, display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ minHeight: 36, fontSize: 13 }}
+                  onClick={() => void handleSwitchAccount()}
+                >
+                  切換受邀帳號登入
+                </button>
+                <Link href="/" className="link" style={{ fontSize: 13, alignSelf: 'center' }}>
+                  先看我已加入的任務 ›
+                </Link>
+              </div>
+            )}
+          </div>
+        )}
+
+        {alreadyMsg && (
+          <p className="flash ok" style={{ marginTop: 0, marginBottom: 14 }}>
+            {alreadyMsg}
           </p>
         )}
 
@@ -153,8 +194,18 @@ function JoinProjectContent() {
           </p>
         ) : user ? (
           <div style={{ marginTop: 16 }}>
-            <div className="join-user-pill">
-              已登入 Google 帳號：<strong>{user.email || user.displayName}</strong>
+            <div className="join-user-pill" style={{ justifyContent: 'space-between', display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              <span>
+                已登入帳號：<strong>{user.email || user.displayName}</strong>
+              </span>
+              <button
+                type="button"
+                className="link"
+                style={{ fontSize: 12.5 }}
+                onClick={() => void handleSwitchAccount()}
+              >
+                換一個帳號
+              </button>
             </div>
 
             <label className="lbl" htmlFor="join-display-name">
@@ -176,7 +227,7 @@ function JoinProjectContent() {
               onClick={() => void submitJoin(shareCode, displayName)}
               style={{ width: '100%', marginTop: 18 }}
             >
-              {joining ? '加入中...' : '確認加入此專案'}
+              {joining ? '加入中...' : '確認加入並查看任務'}
             </button>
           </div>
         ) : (

@@ -264,8 +264,12 @@ export function evaluatePlanDiagnostics(params: {
     });
   }
 
-  // 9. Already overdue tasks
-  const pastDueTasks = activeTasks.filter((t) => Boolean(t.due_date && t.due_date < today));
+  // 9. Already overdue tasks (excluding tasks awaiting PM review)
+  const pastDueTasks = activeTasks.filter(
+    (t) =>
+      Boolean(t.due_date && t.due_date < today) &&
+      taskStates?.[t.id]?.handoffStage !== 'review'
+  );
   if (pastDueTasks.length > 0) {
     issues.push({
       id: 'already-overdue',
@@ -274,6 +278,23 @@ export function evaluatePlanDiagnostics(params: {
       detail: `點此定位到「${pastDueTasks[0].title}」往右拖曳調整新日期。`,
       targetTaskId: pastDueTasks[0].id,
       affectedTaskIds: pastDueTasks.map((t) => t.id),
+    });
+  }
+
+  // 10. Assigned tasks missing acceptance criteria ("怎樣算做好？")
+  const missingCriteriaTasks = activeTasks.filter((t) => {
+    const hasOwners = getTaskAssigneeIds(t, taskAssignees).length > 0;
+    const hasCriteria = Boolean((taskStates?.[t.id]?.criteria ?? '').trim());
+    return hasOwners && !hasCriteria;
+  });
+  if (missingCriteriaTasks.length > 0) {
+    issues.push({
+      id: 'missing-criteria',
+      severity: 'info',
+      title: `有 ${missingCriteriaTasks.length} 項已指派任務尚未填寫「怎樣算做好？」`,
+      detail: `建議點開「${missingCriteriaTasks[0].title}」補上完成條件，接案人才能對照交件。`,
+      targetTaskId: missingCriteriaTasks[0].id,
+      affectedTaskIds: missingCriteriaTasks.map((t) => t.id),
     });
   }
 

@@ -125,7 +125,7 @@ export async function GET(
     invitations = invRes.data ?? [];
   }
 
-  // Strip shareCode & googleMembers emails from non-PM actors, while keeping member-safe nicknames & task lifecycle states
+  // Strip shareCode & googleMembers emails from non-PM actors, while keeping member-safe nicknames, task lifecycle states & closure status
   const visiblePlanJson =
     auth.actor.role === 'pm'
       ? planJson
@@ -139,6 +139,11 @@ export async function GET(
           taskStates: planJson.taskStates,
           wbsNodes: planJson.wbsNodes,
           projectType: planJson.projectType,
+          ...(planJson.closed ? { closed: true } : {}),
+          ...(planJson.closedAt ? { closedAt: planJson.closedAt } : {}),
+          ...(planJson.verifiedMilestones
+            ? { verifiedMilestones: planJson.verifiedMilestones }
+            : {}),
         };
 
   const emailByMemberId = new Map<string, string>();
@@ -319,6 +324,36 @@ export async function PATCH(
         delete updatedMembers[uidToRemove];
         nextPlan.googleMembers = updatedMembers;
       }
+    }
+
+    if (nextPlan.closed === true && !existingPlan.closed) {
+      const { data: activeRows } = await admin
+        .from('tasks')
+        .select('id, progress_status')
+        .eq('project_id', projectId)
+        .is('archived_at', null);
+
+      const states = nextPlan.taskStates ?? {};
+      const eligible = (activeRows ?? []).filter(
+        (t) => !states[t.id]?.cancelled && !states[t.id]?.trashed
+      );
+      const pending = eligible.filter(
+        (t) => t.progress_status !== 'done' || Boolean(states[t.id]?.handoffStage)
+      );
+
+      if (eligible.length === 0) {
+        return NextResponse.json(
+          { error: '至少需要一項已完成的任務才能結案。' },
+          { status: 400, headers: { 'Cache-Control': 'no-store' } }
+        );
+      }
+      if (pending.length > 0) {
+        return NextResponse.json(
+          { error: `尚有 ${pending.length} 項有效任務未驗收完成，結案前請先處理或取消。` },
+          { status: 409, headers: { 'Cache-Control': 'no-store' } }
+        );
+      }
+      nextPlan.closedAt = nextPlan.closedAt || new Date().toISOString();
     }
 
     updates.plan_json = nextPlan;

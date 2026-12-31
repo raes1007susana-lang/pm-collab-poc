@@ -3,6 +3,7 @@
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AssigneeWorkView } from '@/components/AssigneeWorkView';
 import { CascadeRescheduleModal } from '@/components/CascadeRescheduleModal';
 import {
   IconChev,
@@ -11,6 +12,7 @@ import {
   IconTick,
   IconX,
 } from '@/components/Icons';
+import { ProjectClosurePanel } from '@/components/ProjectClosurePanel';
 import {
   SplitProjectWorkspace,
   type SplitReceiptUndo,
@@ -47,6 +49,7 @@ import {
   getMemberInitial,
   getTaskAssigneeIds,
   resolveMemberDisplayName,
+  type DeliverableFormat,
   type MemberRecord,
   type MemberRoleType,
   type PlanMilestone,
@@ -128,6 +131,14 @@ function makeUuid(): string {
 export default function ProjectHomePage() {
   const params = useParams<{ projectId: string }>();
   const router = useRouter();
+  const [deepLinkTaskId, setDeepLinkTaskId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('task');
+  });
+  useEffect(() => {
+    const t = new URLSearchParams(window.location.search).get('task');
+    if (t) setDeepLinkTaskId(t);
+  }, []);
   const projectId = params.projectId;
 
   const [snapshot, setSnapshot] = useState<ProjectSnapshot | null>(null);
@@ -172,12 +183,29 @@ export default function ProjectHomePage() {
   const [memberDrawerOpen, setMemberDrawerOpen] = useState(false);
   const [milestoneOverviewOpen, setMilestoneOverviewOpen] = useState(false);
   const [milestoneDrawerId, setMilestoneDrawerId] = useState<string | null>(null);
+  const [returnMilestoneDrawerId, setReturnMilestoneDrawerId] = useState<string | null>(null);
+  const [closureOpen, setClosureOpen] = useState(false);
+  const [closureError, setClosureError] = useState('');
+  const [assigneeBoardOpen, setAssigneeBoardOpen] = useState(false);
   const [msChoice, setMsChoice] = useState<'pass' | 'fix' | null>(null);
   const [msNote, setMsNote] = useState('');
   const [switcherProjects, setSwitcherProjects] = useState<SwitcherProjectItem[]>([]);
   const [receiptUndo, setReceiptUndo] = useState<SplitReceiptUndo | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const memberDefaultAppliedRef = useRef(false);
+  const deepLinkAppliedRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!deepLinkTaskId || !snapshot || deepLinkAppliedRef.current === deepLinkTaskId) return;
+    const target = snapshot.tasks.find((t) => t.id === deepLinkTaskId);
+    if (!target) return;
+    deepLinkAppliedRef.current = deepLinkTaskId;
+    if (snapshot.actor.role === 'pm') {
+      setOpenTaskId(target.id);
+      setOpenDrawerPart('');
+      setOpenDrawerMode('edit');
+    }
+  }, [deepLinkTaskId, snapshot]);
 
   // Weekly goal edit (PM)
   const [weekEditing, setWeekEditing] = useState(false);
@@ -916,8 +944,9 @@ export default function ProjectHomePage() {
     }
   }
 
-  function openTaskDrawer(task: TaskRecord, part: DrawerPart = '') {
+  function openTaskDrawer(task: TaskRecord, part: DrawerPart = '', returnToMsId?: string) {
     setCreateDrawerContext(undefined);
+    setReturnMilestoneDrawerId(returnToMsId ?? null);
     setOpenTaskId(task.id);
     setOpenDrawerPart(part);
     setOpenDrawerMode('edit');
@@ -931,6 +960,7 @@ export default function ProjectHomePage() {
     assigneeIds?: string[];
     subtaskTitles?: string[];
   }) {
+    setReturnMilestoneDrawerId(null);
     setOpenTaskId(null);
     setOpenDrawerPart('');
     setCreateDrawerContext(ctx);
@@ -941,6 +971,21 @@ export default function ProjectHomePage() {
     setOpenDrawerMode(null);
     setOpenTaskId(null);
     setCreateDrawerContext(undefined);
+    if (deepLinkTaskId) {
+      setDeepLinkTaskId(null);
+      if (typeof window !== 'undefined') {
+        const url = new URL(window.location.href);
+        if (url.searchParams.has('task')) {
+          url.searchParams.delete('task');
+          window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+        }
+      }
+    }
+    if (returnMilestoneDrawerId) {
+      const targetMs = returnMilestoneDrawerId;
+      setReturnMilestoneDrawerId(null);
+      setMilestoneDrawerId(targetMs);
+    }
   }
 
   async function patchTaskFieldStrict(
@@ -1045,18 +1090,23 @@ export default function ProjectHomePage() {
           ...(curPlan.taskAssignees ?? {}),
           ...(payload.assigneeIds.length > 0 ? { [created.id]: payload.assigneeIds } : {}),
         };
+        const createdState: TaskLifecycleState = {
+          ...(payload.description.trim() ? { description: payload.description.trim() } : {}),
+          format: payload.format,
+          ...(payload.criteria.trim() ? { criteria: payload.criteria.trim() } : {}),
+          history: [
+            payload.saveAsDraftOnly || payload.assigneeIds.length === 0
+              ? `建立草稿 · ${payload.title.trim()}`
+              : `建立並指派 · ${payload.title.trim()}`,
+          ],
+        };
         const nextTaskStates: Record<string, TaskLifecycleState> = {
           ...(curPlan.taskStates ?? {}),
-          ...(payload.description.trim() ? { [created.id]: { description: payload.description.trim() } } : {}),
+          [created.id]: createdState,
         };
         const nextNicknames = payload.memberNicknames ?? curPlan.memberNicknames ?? {};
 
-        if (
-          isPm &&
-          (payload.assigneeIds.length > 0 ||
-            payload.description.trim() ||
-            payload.memberNicknames)
-        ) {
+        if (isPm) {
           const planRes = await fetch(`/api/projects/${projectId}`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
@@ -1076,7 +1126,11 @@ export default function ProjectHomePage() {
         }
 
         setSaveState('saved');
-        setFeedback(`已建立任務「${payload.title.trim()}」。`);
+        setFeedback(
+          payload.saveAsDraftOnly
+            ? `已暫存草稿「${payload.title.trim()}」（尚未指派負責人）。`
+            : `已建立任務「${payload.title.trim()}」。`
+        );
         await fetchSnapshot();
         return { ok: true };
       }
@@ -1191,8 +1245,13 @@ export default function ProjectHomePage() {
           JSON.stringify(payload.memberNicknames) !== JSON.stringify(curPlan.memberNicknames ?? {})
       );
       const descChanged = payload.description !== (curState.description ?? '');
+      const formatChanged = payload.format !== (curState.format ?? '連結');
+      const criteriaChanged = payload.criteria !== (curState.criteria ?? '');
 
-      if (isPm && (assigneesChanged || nicknamesChanged || descChanged)) {
+      if (
+        isPm &&
+        (assigneesChanged || nicknamesChanged || descChanged || formatChanged || criteriaChanged)
+      ) {
         const nextTaskAssignees = {
           ...(curPlan.taskAssignees ?? {}),
           [target.id]: payload.assigneeIds,
@@ -1202,6 +1261,8 @@ export default function ProjectHomePage() {
           [target.id]: {
             ...curState,
             description: payload.description,
+            format: payload.format,
+            criteria: payload.criteria,
           },
         };
         const planRes = await fetch(`/api/projects/${projectId}`, {
@@ -1250,21 +1311,31 @@ export default function ProjectHomePage() {
     setSaveState('saving');
     try {
       const curPlan = snapshot.project.plan_json;
+      const prevCur = curPlan.taskStates?.[task.id] ?? {};
       const nextStates: Record<string, TaskLifecycleState> = {
         ...(curPlan.taskStates ?? {}),
         [task.id]: {
-          ...(curPlan.taskStates?.[task.id] ?? {}),
+          ...prevCur,
           cancelled: true,
           cancelReason: reason,
           trashed: false,
+          history: [
+            ...(prevCur.history ?? []),
+            `已取消 · ${reason || '不再需要這項工作'}`,
+          ].slice(-40),
         },
       };
       for (const linkedId of linkedTaskIds) {
+        const lCur = curPlan.taskStates?.[linkedId] ?? {};
         nextStates[linkedId] = {
-          ...(curPlan.taskStates?.[linkedId] ?? {}),
+          ...lCur,
           cancelled: true,
           cancelReason: reason ? `連帶取消：${reason}` : '連帶取消',
           trashed: false,
+          history: [
+            ...(lCur.history ?? []),
+            `連帶取消 · ${reason || '關聯任務取消'}`,
+          ].slice(-40),
         };
       }
       const res = await fetch(`/api/projects/${projectId}`, {
@@ -1299,12 +1370,17 @@ export default function ProjectHomePage() {
     setSaveState('saving');
     try {
       const curPlan = snapshot.project.plan_json;
+      const cur = curPlan.taskStates?.[task.id] ?? {};
       const nextStates: Record<string, TaskLifecycleState> = {
         ...(curPlan.taskStates ?? {}),
         [task.id]: {
-          ...(curPlan.taskStates?.[task.id] ?? {}),
+          ...cur,
+          trashPreviousCancelled: Boolean(cur.cancelled),
+          trashPreviousCancelReason: cur.cancelReason,
+          trashPreviousStatus: task.progress_status,
           trashed: true,
           trashedAt: new Date().toISOString(),
+          history: [...(cur.history ?? []), '移至垃圾桶'].slice(-40),
         },
       };
       const res = await fetch(`/api/projects/${projectId}`, {
@@ -1337,13 +1413,25 @@ export default function ProjectHomePage() {
     try {
       const curPlan = snapshot.project.plan_json;
       const cur = curPlan.taskStates?.[task.id] ?? {};
+      const restoringFromTrash = Boolean(cur.trashed);
+      // Restore to exact pre-trash state: if it was cancelled before trashing, keep it cancelled!
+      const keepCancelled = restoringFromTrash ? Boolean(cur.trashPreviousCancelled) : false;
       const nextStates: Record<string, TaskLifecycleState> = {
         ...(curPlan.taskStates ?? {}),
         [task.id]: {
           ...cur,
-          cancelled: false,
+          cancelled: keepCancelled,
+          cancelReason: keepCancelled
+            ? cur.trashPreviousCancelReason ?? cur.cancelReason
+            : undefined,
           trashed: false,
           trashedAt: undefined,
+          trashPreviousCancelled: undefined,
+          trashPreviousCancelReason: undefined,
+          history: [
+            ...(cur.history ?? []),
+            keepCancelled ? '從垃圾桶還原為已取消' : '恢復任務',
+          ].slice(-40),
         },
       };
       const res = await fetch(`/api/projects/${projectId}`, {
@@ -1363,11 +1451,216 @@ export default function ProjectHomePage() {
       }
       const stats = computeValidCompletionStats(snapshot.tasks, nextStates);
       setSaveState('saved');
-      setFeedback(`已還原「${task.title}」；目前完成率計算為 ${stats.done} / ${stats.total}。`);
+      setFeedback(
+        keepCancelled
+          ? `已將「${task.title}」還原為原本的「已取消」狀態；目前完成率計算為 ${stats.done} / ${stats.total}。`
+          : `已恢復「${task.title}」；目前完成率計算為 ${stats.done} / ${stats.total}。`
+      );
       await fetchSnapshot();
     } catch {
       setSaveState('error');
       setFeedback('網路中斷，還原任務失敗。');
+    }
+  }
+
+  async function handleHandoffAction(
+    task: TaskRecord,
+    action: 'reply_blocker' | 'request_supplement' | 'accept_deliverable' | 'apply_trial_due' | 'reopen_task',
+    payload?: { text?: string; dueDate?: string }
+  ): Promise<TaskSaveResult> {
+    if (!snapshot) return { ok: false, error: '專案資料尚未載入。' };
+    setSaveState('saving');
+    try {
+      if (action === 'apply_trial_due' && payload?.dueDate) {
+        const res = await patchTaskFieldStrict(
+          task.id,
+          'due_date',
+          baselinesRef.current[task.id]?.due_date ?? task.due_date_version,
+          payload.dueDate
+        );
+        if (!res.ok) {
+          setSaveState('error');
+          return res;
+        }
+        setSaveState('saved');
+        setFeedback(`已單獨改期「${task.title}」至 ${formatMD(payload.dueDate)}（其他任務未更動）。`);
+        await fetchSnapshot();
+        return { ok: true };
+      }
+
+      if (action === 'reopen_task') {
+        const res = await patchTaskFieldStrict(
+          task.id,
+          'progress_status',
+          baselinesRef.current[task.id]?.progress_status ?? task.progress_status_version,
+          'in_progress'
+        );
+        if (!res.ok) {
+          setSaveState('error');
+          return res;
+        }
+        setSaveState('saved');
+        setFeedback(`已重新開啟「${task.title}」。`);
+        await fetchSnapshot();
+        return { ok: true };
+      }
+
+      const res = await fetch(`/api/projects/${projectId}/tasks/${task.id}/handoff`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action,
+          ...(action === 'reply_blocker' ? { reply: payload?.text } : {}),
+          ...(action === 'request_supplement' ? { feedback: payload?.text } : {}),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setSaveState('error');
+        return { ok: false, error: data.error || '操作失敗，請重試。' };
+      }
+      setSaveState('saved');
+      setFeedback(
+        action === 'accept_deliverable'
+          ? `已確認「${task.title}」完成並計入專案進度。`
+          : action === 'request_supplement'
+            ? `已通知負責人補充「${task.title}」。`
+            : `已回覆「${task.title}」的求助。`
+      );
+      await fetchSnapshot();
+      return { ok: true };
+    } catch {
+      setSaveState('error');
+      return { ok: false, error: '網路連線失敗，內容已保留，請重試。' };
+    }
+  }
+
+  async function handleAssigneeWorkAction(
+    task: TaskRecord,
+    action: 'start_working' | 'deliver' | 'report_blocker' | 'unblock',
+    payload?: {
+      kind?: DeliverableFormat;
+      value?: string;
+      fileName?: string;
+      fileSize?: number;
+      note?: string;
+      issue?: string;
+      clientRequestId?: string;
+    }
+  ): Promise<{ ok: boolean; error?: string }> {
+    setSaveState('saving');
+    try {
+      const res = await fetch(`/api/projects/${projectId}/tasks/${task.id}/handoff`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, ...(payload ?? {}) }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setSaveState('error');
+        return { ok: false, error: data.error || '送出失敗，已保留輸入內容，請重試。' };
+      }
+      setSaveState('saved');
+      await fetchSnapshot();
+      return { ok: true };
+    } catch {
+      setSaveState('error');
+      return { ok: false, error: '網路連線失敗，已保留輸入內容，請重試。' };
+    }
+  }
+
+  async function handleVerifyMilestoneForClosure(milestoneId: string) {
+    if (!snapshot || !isPm) return;
+    setClosureError('');
+    setSaveState('saving');
+    try {
+      const curPlan = snapshot.project.plan_json;
+      const nextMiles = curPlan.milestones.map((m) =>
+        m.id === milestoneId ? { ...m, st: 'ok' as const } : m
+      );
+      const nextVerified = { ...(curPlan.verifiedMilestones ?? {}), [milestoneId]: true };
+      const res = await fetch(`/api/projects/${projectId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          planJson: {
+            ...curPlan,
+            milestones: nextMiles,
+            verifiedMilestones: nextVerified,
+          },
+        }),
+      });
+      if (!res.ok) {
+        const d = (await res.json().catch(() => ({}))) as { error?: string };
+        setClosureError(d.error || '核對里程碑失敗，請重試。');
+        setSaveState('error');
+        return;
+      }
+      setSaveState('saved');
+      await fetchSnapshot();
+    } catch {
+      setSaveState('error');
+      setClosureError('網路錯誤，無法核對里程碑。');
+    }
+  }
+
+  async function handleConfirmCloseProject() {
+    if (!snapshot || !isPm) return;
+    setClosureError('');
+    setSaveState('saving');
+    try {
+      const res = await fetch(`/api/projects/${projectId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          planJson: {
+            ...snapshot.project.plan_json,
+            closed: true,
+            closedAt: new Date().toISOString(),
+          },
+        }),
+      });
+      const d = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setSaveState('error');
+        setClosureError(d.error || '尚有未完成或待驗收項目，無法結案。');
+        return;
+      }
+      setSaveState('saved');
+      setFeedback('專案已正式結案，完整成果與歷程已保留。');
+      await fetchSnapshot();
+    } catch {
+      setSaveState('error');
+      setClosureError('網路錯誤，請稍後重試。');
+    }
+  }
+
+  async function handleReopenProject() {
+    if (!snapshot || !isPm) return;
+    setClosureError('');
+    setSaveState('saving');
+    try {
+      const res = await fetch(`/api/projects/${projectId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          planJson: {
+            ...snapshot.project.plan_json,
+            closed: false,
+          },
+        }),
+      });
+      if (!res.ok) {
+        setSaveState('error');
+        setClosureError('重新開啟失敗，請重試。');
+        return;
+      }
+      setSaveState('saved');
+      setFeedback('已重新開啟專案。');
+      await fetchSnapshot();
+    } catch {
+      setSaveState('error');
+      setClosureError('網路錯誤，請重試。');
     }
   }
 
@@ -2170,58 +2463,90 @@ export default function ProjectHomePage() {
         </div>
       )}
 
-      <SplitProjectWorkspace
-        snapshot={snapshot}
-        isPm={isPm}
-        saveState={saveState}
-        switcherProjects={switcherList}
-        receiptUndo={receiptUndo}
-        onDismissReceipt={() => setReceiptUndo(null)}
-        onUndoReceipt={(undo) => void handleUndoReceipt(undo)}
-        onInspectTask={(task, part) => openTaskDrawer(task, part ?? '')}
-        onOpenCreateTaskDrawer={(ctx) => openCreateTaskDrawer(ctx)}
-        onRestoreTask={(task) => void handleRestoreTask(task)}
-        onOpenDelayRescue={(task) => setRescueTask(task)}
-        onTriggerDeliver={(task) => setPendingDeliveryTaskId(task.id)}
-        onReopenTask={(task) => void submitTaskFieldPatch(task, 'progress_status', 'todo')}
-        onToggleSubtask={(st) => void handleToggleSubtask(st)}
-        onToggleWbsNode={async (taskId, nodeId) => {
-          if (!isPm || !snapshot) return;
-          const toggleInTree = (nodes: import('@/lib/types').WbsNode[]): import('@/lib/types').WbsNode[] =>
-            nodes.map((n) => {
-              if (n.id === nodeId) return { ...n, done: !n.done };
-              if (n.children && n.children.length > 0) return { ...n, children: toggleInTree(n.children) };
-              return n;
-            });
-          const curMap = snapshot.project.plan_json?.wbsNodes ?? {};
-          const nextMap = { ...curMap, [taskId]: toggleInTree(curMap[taskId] ?? []) };
-          setSaveState('saving');
-          const res = await fetch(`/api/projects/${projectId}`, {
-            method: 'PATCH',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              planJson: {
-                ...snapshot.project.plan_json,
-                wbsNodes: nextMap,
-              },
-            }),
-          });
-          if (res.ok) {
-            setSaveState('saved');
-            await fetchSnapshot();
-          } else {
-            setSaveState('error');
-          }
-        }}
-        onQuickSaveDates={(task, sDate, dDate) =>
-          void handleQuickSaveDates(task, sDate, dDate)
-        }
-        onCreateInlineTask={handleCreateInlineTask}
-        onOpenMemberDrawer={() => setMemberDrawerOpen(true)}
-        onOpenMilestoneOverview={() => setMilestoneOverviewOpen(true)}
-      />
+      {!isPm && (
+        <AssigneeWorkView
+          snapshot={snapshot}
+          today={today}
+          initialTaskId={deepLinkTaskId}
+          onAction={handleAssigneeWorkAction}
+          boardBelowOpen={assigneeBoardOpen}
+          onToggleBoardBelow={() => setAssigneeBoardOpen((o) => !o)}
+        />
+      )}
 
-      {/* ===== L3: 統一右側任務詳情抽屜（建立 / 編輯 / 負責人 / 排程 / 取消與刪除） ===== */}
+      {(isPm || assigneeBoardOpen) && (
+        <SplitProjectWorkspace
+          snapshot={snapshot}
+          isPm={isPm}
+          saveState={saveState}
+          switcherProjects={switcherList}
+          receiptUndo={receiptUndo}
+          onDismissReceipt={() => setReceiptUndo(null)}
+          onUndoReceipt={(undo) => void handleUndoReceipt(undo)}
+          onInspectTask={(task, part) => openTaskDrawer(task, part ?? '')}
+          onOpenCreateTaskDrawer={(ctx) => openCreateTaskDrawer(ctx)}
+          onRestoreTask={(task) => void handleRestoreTask(task)}
+          onOpenDelayRescue={(task) => setRescueTask(task)}
+          onTriggerDeliver={(task) => setPendingDeliveryTaskId(task.id)}
+          onReopenTask={(task) => void submitTaskFieldPatch(task, 'progress_status', 'todo')}
+          onToggleSubtask={(st) => void handleToggleSubtask(st)}
+          onToggleWbsNode={async (taskId, nodeId) => {
+            if (!isPm || !snapshot) return;
+            const toggleInTree = (nodes: import('@/lib/types').WbsNode[]): import('@/lib/types').WbsNode[] =>
+              nodes.map((n) => {
+                if (n.id === nodeId) return { ...n, done: !n.done };
+                if (n.children && n.children.length > 0) return { ...n, children: toggleInTree(n.children) };
+                return n;
+              });
+            const curMap = snapshot.project.plan_json?.wbsNodes ?? {};
+            const nextMap = { ...curMap, [taskId]: toggleInTree(curMap[taskId] ?? []) };
+            setSaveState('saving');
+            const res = await fetch(`/api/projects/${projectId}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                planJson: {
+                  ...snapshot.project.plan_json,
+                  wbsNodes: nextMap,
+                },
+              }),
+            });
+            if (res.ok) {
+              setSaveState('saved');
+              await fetchSnapshot();
+            } else {
+              setSaveState('error');
+            }
+          }}
+          onQuickSaveDates={(task, sDate, dDate) =>
+            void handleQuickSaveDates(task, sDate, dDate)
+          }
+          onCreateInlineTask={handleCreateInlineTask}
+          onQuickStatusMove={(task, nextStatus) =>
+            void submitTaskFieldPatch(task, 'progress_status', nextStatus)
+          }
+          onOpenMemberDrawer={() => setMemberDrawerOpen(true)}
+          onOpenMilestoneOverview={() => setMilestoneOverviewOpen(true)}
+          onOpenClosurePanel={isPm ? () => setClosureOpen(true) : undefined}
+        />
+      )}
+
+      {/* ===== 結案檢查與成果回看抽屜 ===== */}
+      {closureOpen && (
+        <ProjectClosurePanel
+          snapshot={snapshot}
+          isPm={isPm}
+          saving={saveState === 'saving'}
+          errorMsg={closureError}
+          onClosePanel={() => setClosureOpen(false)}
+          onInspectTask={(task) => openTaskDrawer(task, '')}
+          onVerifyMilestone={handleVerifyMilestoneForClosure}
+          onConfirmCloseProject={handleConfirmCloseProject}
+          onReopenProject={handleReopenProject}
+        />
+      )}
+
+      {/* ===== L3: 統一右側任務詳情抽屜（建立 / 編輯 / 負責人 / 排程 / 驗收 / 取消與刪除） ===== */}
       {(openDrawerMode === 'create' || Boolean(inspectedTask)) && (
         <TaskInspectorDrawer
           mode={openDrawerMode === 'create' ? 'create' : 'edit'}
@@ -2247,11 +2572,15 @@ export default function ProjectHomePage() {
           memberNicknames={snapshot.project.plan_json?.memberNicknames ?? {}}
           actorMemberId={snapshot.actor.memberId}
           isPm={isPm}
+          projectClosed={Boolean(snapshot.project.plan_json?.closed)}
+          projectDeadline={project.deadline}
+          projectDeadlineLabel={project.deadline_label || '正式交付日'}
           today={today}
           initialPart={openDrawerPart}
           initialContext={createDrawerContext}
           onClose={closeTaskDrawer}
           onSaveTaskDraft={handleSaveUnifiedTaskDraft}
+          onHandoffAction={isPm ? handleHandoffAction : undefined}
           onCancelTask={isPm ? handleCancelTask : undefined}
           onTrashTask={isPm ? handleTrashTask : undefined}
           onRestoreTask={
@@ -2887,8 +3216,9 @@ export default function ProjectHomePage() {
                         className="link"
                         style={{ padding: 0, fontSize: 13 }}
                         onClick={() => {
+                          const msId = activeMilestoneDrawer.id;
                           setMilestoneDrawerId(null);
-                          setOpenTaskId(t.id);
+                          openTaskDrawer(t, '', msId);
                         }}
                       >
                         {STATUS_LABELS[t.progress_status]} ›

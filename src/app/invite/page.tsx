@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 
@@ -22,15 +23,21 @@ export default function InviteExchangePage() {
 
     async function runExchange() {
       const token = extractFragmentToken(window.location.hash);
+      const searchParams = new URLSearchParams(window.location.search);
+      const targetTaskId = searchParams.get('task');
 
       if (window.location.hash) {
-        window.history.replaceState(null, '', '/invite');
+        window.history.replaceState(
+          null,
+          '',
+          targetTaskId ? `/invite?task=${encodeURIComponent(targetTaskId)}` : '/invite'
+        );
       }
 
       if (!token) {
         if (!active) return;
         setStatus('error');
-        setMessage('網址中未包含有效的邀請代碼。請使用 PM 提供的完整專屬連結重新開啟。');
+        setMessage('網址中未包含有效的邀請代碼。請向 PM 索取最新邀請連結或分享碼。');
         return;
       }
 
@@ -53,12 +60,15 @@ export default function InviteExchangePage() {
         if (!res.ok || !data.ok || !data.projectId) {
           setStatus('error');
           setMessage(
-            data.error || '此邀請連結無效、已過期或已被 PM 撤銷，無法進入專案。'
+            data.error || '此邀請連結已過期、無效或已被 PM 撤銷，請向 PM 索取新的邀請。'
           );
           return;
         }
 
-        router.replace(`/project/${data.projectId}`);
+        const dest = targetTaskId
+          ? `/project/${data.projectId}?task=${encodeURIComponent(targetTaskId)}`
+          : `/project/${data.projectId}`;
+        router.replace(dest);
       } catch {
         if (!active) return;
         setStatus('error');
@@ -74,15 +84,25 @@ export default function InviteExchangePage() {
   }, [router]);
 
   return (
-    <div className="loginbox">
+    <div className="loginbox" data-testid="invite-exchange-page">
       <div className="sheet">
         <h1 style={{ fontSize: 22, marginBottom: 8 }}>成員專屬連結驗證</h1>
         {status === 'loading' ? (
           <p style={{ color: 'var(--ink3)' }}>{message}</p>
         ) : (
-          <p className="flash fx" style={{ marginTop: 8 }}>
-            {message}
-          </p>
+          <>
+            <p className="flash fx" style={{ marginTop: 8 }}>
+              {message}
+            </p>
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 16 }}>
+              <Link href="/join" className="btn dark" style={{ textDecoration: 'none' }}>
+                改用專案分享碼加入 ›
+              </Link>
+              <Link href="/" className="btn" style={{ textDecoration: 'none' }}>
+                回到首頁登入
+              </Link>
+            </div>
+          </>
         )}
       </div>
     </div>

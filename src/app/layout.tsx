@@ -1,4 +1,5 @@
 import type { Metadata } from 'next';
+import { MobileViewportSync } from '@/components/MobileViewportSync';
 import './globals.css';
 
 export const metadata: Metadata = {
@@ -22,10 +23,13 @@ export default function RootLayout({
         />
         <link
           rel="stylesheet"
-          href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;600;700&display=swap"
+          href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap"
         />
       </head>
-      <body>{children}</body>
+      <body>
+        <MobileViewportSync />
+        {children}
+      </body>
     </html>
   );
 }
