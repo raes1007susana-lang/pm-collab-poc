@@ -178,6 +178,14 @@ export function SplitProjectWorkspace({
   const [split, setSplit] = useState<number>(0.48);
   const [rememberSplit, setRememberSplit] = useState<number>(0.48);
   const [ganttOpen, setGanttOpen] = useState<boolean>(true);
+  const mobileInitRef = useRef(false);
+  useEffect(() => {
+    if (mobileInitRef.current) return;
+    mobileInitRef.current = true;
+    if (typeof window !== 'undefined' && window.innerWidth < 640) {
+      setGanttOpen(false);
+    }
+  }, []);
   const [quietMode, setQuietMode] = useState<boolean>(false);
   const [windowDays, setWindowDays] = useState<number>(16);
   const [axisWidth, setAxisWidth] = useState<number>(520);
@@ -188,6 +196,7 @@ export function SplitProjectWorkspace({
   // Popovers & Filters
   const [projectsOpen, setProjectsOpen] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [mobileSearchOpen, setMobileSearchOpen] = useState<boolean>(false);
   const [suggestOpen, setSuggestOpen] = useState<boolean>(false);
   const [onlyMine, setOnlyMine] = useState<boolean>(
     snapshot.actor.role === 'member' && Boolean(snapshot.actor.memberId)
@@ -1029,6 +1038,7 @@ export function SplitProjectWorkspace({
               <span className="t">
                 我的專案{pendingActionCount > 0 ? ` · ${pendingActionCount} 待處理` : ''} ▾
               </span>
+              <span className="crumb-m" aria-hidden="true">專案 ▾</span>
             </button>
 
             {projectsOpen && (
@@ -1090,7 +1100,10 @@ export function SplitProjectWorkspace({
             </h1>
 
             {/* Search + Lookup Popover */}
-            <div className="find" ref={findWrapRef}>
+            <div
+              className={`find${mobileSearchOpen || searchQuery.trim() ? ' mobile-open' : ''}`}
+              ref={findWrapRef}
+            >
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="m21 21-4.34-4.34" />
                 <circle cx="11" cy="11" r="8" />
@@ -1125,6 +1138,7 @@ export function SplitProjectWorkspace({
                   if (e.key === 'Escape') {
                     setSearchQuery('');
                     setSuggestOpen(false);
+                    setMobileSearchOpen(false);
                     searchInputRef.current?.blur();
                   }
                 }}
@@ -1160,6 +1174,27 @@ export function SplitProjectWorkspace({
                 </div>
               )}
             </div>
+
+            <button
+              type="button"
+              className={`mobile-search-btn duet-btn-subtle${mobileSearchOpen || searchQuery.trim() ? ' on' : ''}`}
+              aria-label="搜尋任務"
+              aria-expanded={mobileSearchOpen || Boolean(searchQuery.trim())}
+              onClick={() => {
+                const next = !(mobileSearchOpen || Boolean(searchQuery.trim()));
+                setMobileSearchOpen(next);
+                if (next) {
+                  window.requestAnimationFrame(() => searchInputRef.current?.focus());
+                } else {
+                  setSuggestOpen(false);
+                }
+              }}
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="m21 21-4.34-4.34" />
+                <circle cx="11" cy="11" r="8" />
+              </svg>
+            </button>
 
             <button
               type="button"
@@ -1259,7 +1294,11 @@ export function SplitProjectWorkspace({
                     <span>
                       {projectOverdueDays > 0
                         ? `· 專案已逾期 ${projectOverdueDays} 天（原 ${formatMD(project.deadline)}）`
-                        : `· ${formatMD(project.deadline)} ${project.deadline_label || '專案截止'}`}
+                        : `· ${formatMD(project.deadline)} ${
+                            project.deadline_label === 'Deadline'
+                              ? '總期限'
+                              : project.deadline_label || '總期限'
+                          }`}
                     </span>
                   )}
                   <button
@@ -1423,142 +1462,146 @@ export function SplitProjectWorkspace({
 
             {/* ===== Utility Bar (.utility) ===== */}
             <div className="utility">
-              <div className="text-no" aria-live="polite" data-testid="workspace-completion-stats">
-                待辦<small className="total">{activeSubsetCount}</small>
-                <small className="total" style={{ marginLeft: 8 }} title="有效任務完成率（已排除取消與刪除任務）">
-                  已完成 {completionStats.done} / {completionStats.total}
-                </small>
-              </div>
-              {actorMemberId && (
-                <label className="mine" data-testid="only-mine-toggle">
-                  <input
-                    type="checkbox"
-                    checked={onlyMine}
-                    onChange={(e) => setOnlyMine(e.target.checked)}
-                  />
-                  只看我的
-                </label>
-              )}
-              {isPm && (
-                <button
-                  type="button"
-                  className={`inline-add-btn inline-add-cta${addOpen ? ' active' : ''}`}
-                  data-testid="inline-add-task-toggle"
-                  aria-expanded={addOpen}
-                  onClick={() => setAddOpen((a) => !a)}
-                >
-                  {addOpen ? '✕ 收起新增工作' : '＋ 新增工作'}
-                </button>
-              )}
-              {isPm && (trashedCount > 0 || showTrash) && (
-                <button
-                  type="button"
-                  className={`inline-add-btn ${showTrash ? 'solid' : 'duet-btn-subtle'}`}
-                  data-testid="toggle-trash-btn"
-                  onClick={() => {
-                    const next = !showTrash;
-                    setShowTrash(next);
-                    if (next) {
-                      setFoldedGroups((prev) => ({ ...prev, 5: false }));
-                    }
-                  }}
-                >
-                  {showTrash ? '返回正常任務' : `垃圾桶 (${trashedCount})`}
-                </button>
-              )}
-
-              <div className="duet-view-switch" role="tablist" aria-label="任務排列方式">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={listMode === 'urgency'}
-                  className={listMode === 'urgency' ? 'on' : ''}
-                  onClick={() => setListMode('urgency')}
-                >
-                  依到期順序
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={listMode === 'wbs'}
-                  data-testid="workspace-wbs-view-tab"
-                  className={listMode === 'wbs' ? 'on' : ''}
-                  onClick={() => setListMode('wbs')}
-                >
-                  依階段 WBS
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={listMode === 'board'}
-                  data-testid="workspace-board-view-tab"
-                  className={listMode === 'board' ? 'on' : ''}
-                  onClick={() => setListMode('board')}
-                >
-                  看板
-                </button>
-              </div>
-
-              {listMode === 'urgency' && (
-                <>
-                  <div className="period">
-                    <button
-                      type="button"
-                      className="icon back"
-                      aria-label="往前一週"
-                      onClick={() => {
-                        setManualRange(true);
-                        setOriginOffset((o) => clamp(o - 7, -60, 120));
-                      }}
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <path d="m15 18-6-6 6-6" />
-                      </svg>
-                    </button>
-                    <span className="periodtext">
-                      {formatMD(periodStartIso)} – {formatMD(periodEndIso)}
-                    </span>
-                    <button
-                      type="button"
-                      className="icon forward"
-                      aria-label="往後一週"
-                      onClick={() => {
-                        setManualRange(true);
-                        setOriginOffset((o) => clamp(o + 7, -60, 120));
-                      }}
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                        <path d="m9 18 6-6-6-6" />
-                      </svg>
-                    </button>
-                    <button
-                      type="button"
-                      className="tod duet-btn-subtle"
-                      onClick={() => {
-                        setManualRange(false);
-                        setOriginOffset(windowDays === 10 ? -3 : -4);
-                      }}
-                    >
-                      今天
-                    </button>
-                  </div>
-
+              <div className="duet-utility-top">
+                <div className="text-no" aria-live="polite" data-testid="workspace-completion-stats">
+                  待辦<small className="total">{activeSubsetCount}</small>
+                  <small className="total" style={{ marginLeft: 8 }} title="有效任務完成率（已排除取消與刪除任務）">
+                    已完成 {completionStats.done} / {completionStats.total}
+                  </small>
+                </div>
+                {actorMemberId && (
+                  <label className="mine" data-testid="only-mine-toggle">
+                    <input
+                      type="checkbox"
+                      checked={onlyMine}
+                      onChange={(e) => setOnlyMine(e.target.checked)}
+                    />
+                    只看我的
+                  </label>
+                )}
+                {isPm && (
                   <button
                     type="button"
-                    className="toggle"
-                    aria-expanded={ganttOpen}
-                    data-testid="toggle-gantt-btn"
-                    onClick={() => toggleGanttOpen(!ganttOpen)}
+                    className={`inline-add-btn inline-add-cta${addOpen ? ' active' : ''}`}
+                    data-testid="inline-add-task-toggle"
+                    aria-expanded={addOpen}
+                    onClick={() => setAddOpen((a) => !a)}
                   >
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                      <path d="M6 5h12" />
-                      <path d="M4 12h10" />
-                      <path d="M12 19h8" />
-                    </svg>
-                    <span>{ganttOpen ? '收起甘特圖' : '展開甘特圖'}</span>
+                    {addOpen ? '✕ 收起新增工作' : '＋ 新增工作'}
                   </button>
-                </>
-              )}
+                )}
+                {isPm && (trashedCount > 0 || showTrash) && (
+                  <button
+                    type="button"
+                    className={`inline-add-btn ${showTrash ? 'solid' : 'duet-btn-subtle'}`}
+                    data-testid="toggle-trash-btn"
+                    onClick={() => {
+                      const next = !showTrash;
+                      setShowTrash(next);
+                      if (next) {
+                        setFoldedGroups((prev) => ({ ...prev, 5: false }));
+                      }
+                    }}
+                  >
+                    {showTrash ? '返回正常任務' : `垃圾桶 (${trashedCount})`}
+                  </button>
+                )}
+              </div>
+
+              <div className="duet-utility-bottom">
+                <div className="duet-view-switch" role="tablist" aria-label="任務排列方式">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={listMode === 'urgency'}
+                    className={listMode === 'urgency' ? 'on' : ''}
+                    onClick={() => setListMode('urgency')}
+                  >
+                    依到期順序
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={listMode === 'wbs'}
+                    data-testid="workspace-wbs-view-tab"
+                    className={listMode === 'wbs' ? 'on' : ''}
+                    onClick={() => setListMode('wbs')}
+                  >
+                    依階段 WBS
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={listMode === 'board'}
+                    data-testid="workspace-board-view-tab"
+                    className={listMode === 'board' ? 'on' : ''}
+                    onClick={() => setListMode('board')}
+                  >
+                    看板
+                  </button>
+                </div>
+
+                {listMode === 'urgency' && (
+                  <>
+                    <div className="period">
+                      <button
+                        type="button"
+                        className="icon back"
+                        aria-label="往前一週"
+                        onClick={() => {
+                          setManualRange(true);
+                          setOriginOffset((o) => clamp(o - 7, -60, 120));
+                        }}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="m15 18-6-6 6-6" />
+                        </svg>
+                      </button>
+                      <span className="periodtext">
+                        {formatMD(periodStartIso)} – {formatMD(periodEndIso)}
+                      </span>
+                      <button
+                        type="button"
+                        className="icon forward"
+                        aria-label="往後一週"
+                        onClick={() => {
+                          setManualRange(true);
+                          setOriginOffset((o) => clamp(o + 7, -60, 120));
+                        }}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="m9 18 6-6-6-6" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        className="tod duet-btn-subtle"
+                        onClick={() => {
+                          setManualRange(false);
+                          setOriginOffset(windowDays === 10 ? -3 : -4);
+                        }}
+                      >
+                        今天
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      className="toggle"
+                      aria-expanded={ganttOpen}
+                      data-testid="toggle-gantt-btn"
+                      onClick={() => toggleGanttOpen(!ganttOpen)}
+                    >
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <path d="M6 5h12" />
+                        <path d="M4 12h10" />
+                        <path d="M12 19h8" />
+                      </svg>
+                      <span>{ganttOpen ? '收起甘特圖' : '展開甘特圖'}</span>
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
 
             {/* Redesigned High-Contrast Inline Quick-Add Composer Card */}

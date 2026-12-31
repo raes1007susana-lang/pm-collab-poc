@@ -1132,6 +1132,7 @@ async function main() {
       [844, 390],
     ];
     let viewportIssues = [];
+    let mobileFirstTaskTop = 9999;
     for (const [w, h] of viewports) {
       await mPage.setViewportSize({ width: w, height: h });
       await mPage.goto(`${BASE_URL}/project/${mock.projId}`, { waitUntil: 'networkidle' });
@@ -1145,12 +1146,25 @@ async function main() {
                 return el.offsetParent !== null && parseFloat(style.fontSize) < 15.5;
               }).length
             : 0;
-        return { overflow, smallInputs };
+        const firstTask = document.querySelector('#pm-duet .taskrow');
+        const firstTaskTop = firstTask ? firstTask.getBoundingClientRect().top : 9999;
+        return { overflow, smallInputs, firstTaskTop };
       }, w);
+      if (w === 390 && h === 844) {
+        mobileFirstTaskTop = Math.round(metrics.firstTaskTop);
+        await mPage.screenshot({ path: path.join(ARTIFACT_DIR, 'journey-14-mobile-workspace-clean.png') });
+        await mPage.goto(`${BASE_URL}/`, { waitUntil: 'networkidle' });
+        await mPage.screenshot({ path: path.join(ARTIFACT_DIR, 'journey-15-mobile-home-clean.png') });
+      }
       if (metrics.overflow || metrics.smallInputs > 0) {
         viewportIssues.push(`${w}x${h}: overflow=${metrics.overflow}, smallInputs=${metrics.smallInputs}`);
       }
     }
+    check(
+      'Mobile Workspace (390x844) shows first task row above the fold',
+      mobileFirstTaskTop < 520,
+      `firstTaskTop=${mobileFirstTaskTop}px`
+    );
     check(
       'Responsive Viewports (320x568 to 1280x800 + landscape 844x390)',
       viewportIssues.length === 0,
