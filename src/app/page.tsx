@@ -395,24 +395,26 @@ export default function MyProjectsPage() {
             {pmUser.displayName} · 管理我的專案、待驗收工作與參與的協作
           </p>
         </div>
-        <div className="lsth-actions">
-          <button
-            type="button"
-            className="btn"
-            aria-expanded={showSetupGuide}
-            onClick={() => setGuideOpen((o) => !o)}
-          >
-            {showSetupGuide ? '收起新手引導' : '新手 3 步指南'}
-          </button>
-          <Link
-            href="/plan/new"
-            className="btn dark"
-            data-testid="create-new-project-btn"
-            style={{ textDecoration: 'none' }}
-          >
-            ＋ 建立新專案
-          </Link>
-        </div>
+        {(projects.length > 0 || joinedProjects.length > 0) && (
+          <div className="lsth-actions">
+            <button
+              type="button"
+              className="btn"
+              aria-expanded={showSetupGuide}
+              onClick={() => setGuideOpen((o) => !o)}
+            >
+              {showSetupGuide ? '收起新手引導' : '新手 3 步指南'}
+            </button>
+            <Link
+              href="/plan/new"
+              className="btn dark"
+              data-testid="create-new-project-btn"
+              style={{ textDecoration: 'none' }}
+            >
+              ＋ 建立新專案
+            </Link>
+          </div>
+        )}
       </div>
 
       {/* Master UI Setup Guide Block */}
@@ -459,19 +461,19 @@ export default function MyProjectsPage() {
                   {hasProject ? '✓' : '01'}
                 </span>
                 <div className="mu-setup-body">
-                  <p className="mu-setup-title">定出最終成果與期限</p>
+                  <p className="mu-setup-title">定出想完成的成果與時間</p>
                   <p className="mu-setup-desc">
                     {hasProject
-                      ? `已建立 ${projects.length} 個專案，階段與里程碑隨時可調整。`
-                      : '用一句話寫出想交出什麼，或貼入會議 Markdown，系統協助反向拆出階段與任務。'}
+                      ? `已建立 ${projects.length} 個專案，階段與檢查點隨時都能微調。`
+                      : '用一句話寫下你想做出什麼，或貼上會議筆記，系統會幫你拆出步驟與工作清單。'}
                   </p>
                 </div>
                 <span className="mu-setup-end">
                   {hasProject ? (
                     <span className="mu-setup-done-lbl">已完成</span>
                   ) : (
-                    <Link href="/plan/new" className="btn dark" style={{ minHeight: 34, padding: '4px 12px', fontSize: 13, textDecoration: 'none' }}>
-                      建立專案
+                    <Link href="/plan/new" data-testid="create-new-project-btn" className="btn dark" style={{ minHeight: 36, padding: '5px 14px', fontSize: 13.5, textDecoration: 'none' }}>
+                      ＋ 建立第一個專案
                     </Link>
                   )}
                 </span>
@@ -482,9 +484,9 @@ export default function MyProjectsPage() {
                   {hasActiveOrDone ? '✓' : '02'}
                 </span>
                 <div className="mu-setup-body">
-                  <p className="mu-setup-title">說清楚「交什麼」與「怎樣算做好」</p>
+                  <p className="mu-setup-title">說清楚「要交什麼」與「怎樣算做好」</p>
                   <p className="mu-setup-desc">
-                    指定交付格式（連結／文字／檔案）與完成條件，指派前就能預覽夥伴會看到的畫面。
+                    先選好對方要交連結、文字或檔案與檢查條件，派出去前就能預覽夥伴看到的畫面。
                   </p>
                 </div>
                 <span className="mu-setup-end">
@@ -724,11 +726,11 @@ export default function MyProjectsPage() {
         </section>
       )}
 
-      {projects.length === 0 ? (
+      {projects.length === 0 && joinedProjects.length === 0 ? null : projects.length === 0 ? (
         <EmptyStateCard
           icon="folder"
-          title="還沒有建立任何專案"
-          description="只要寫下一句想交付的成果，或貼上會議紀錄 Markdown，我們就會幫你把階段、里程碑與任務先排出來。"
+          title="尚未建立自己主持的專案"
+          description="想自己發起小專案？寫下一句話目標，我們就會幫你把步驟與任務排出來。"
           actions={
             <Link
               href="/plan/new"

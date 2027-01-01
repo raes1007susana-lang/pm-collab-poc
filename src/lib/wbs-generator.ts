@@ -67,14 +67,16 @@ export interface GeneratedWbsDraft {
 }
 
 interface ExtractedSemantics {
-  countLabel: string; // e.g., "5 位玩家", "8 位志工", "60 人"
+  countLabel: string; // e.g., "5 位玩家", "8 位志工", "30 人"
   countNum: number | null;
   subjectLabel: string; // e.g., "玩家", "志工"
   outputArtifact: string; // e.g., "回饋摘要", "通過紀錄"
+  eventTopic: string; // e.g., "新品發表茶會"
   isPlaytest: boolean;
   isTraining: boolean;
   isOralCheck: boolean;
   isInterview: boolean;
+  isEventGathering: boolean;
   isPresentation: boolean;
   isWebsiteOrApp: boolean;
   isSopOrProcurement: boolean;
@@ -124,7 +126,7 @@ function resolveDateToken(token: string, refYear: number): string | null {
 
 function extractGoalSemantics(text: string): ExtractedSemantics {
   const cleaned = text.trim();
-  // Match Chinese or Arabic numbers + classifier + subject (e.g., "5 位玩家", "8位志工", "60人")
+  // Match Chinese or Arabic numbers + classifier + subject (e.g., "5 位玩家", "8位志工", "30人")
   const qtyMatch = cleaned.match(
     /(\d+)\s*(位|名|人|場|次|份|組|頁|家|間|位夥伴|個)\s*([\u4e00-\u9fa5A-Za-z0-9]{1,8})?/
   );
@@ -136,32 +138,60 @@ function extractGoalSemantics(text: string): ExtractedSemantics {
     countNum = Number(qtyMatch[1]);
     const unit = qtyMatch[2] || '';
     let rawSubject = (qtyMatch[3] || '').trim();
+    if (rawSubject.startsWith('的') || rawSubject.startsWith('之')) {
+      rawSubject = '';
+    }
     // Strip trailing verbs if matched too greedily
     rawSubject = rawSubject.replace(
       /(完成|進行|通過|做|來|參加|試玩|導覽|訓練|收案|訪談).*$/,
       ''
     );
-    subjectLabel = rawSubject || (unit === '人' ? '參與者' : '');
-    countLabel = `${countNum} ${unit}${subjectLabel}`.replace(/\s+/g, ' ').trim();
+    subjectLabel = rawSubject || (unit === '人' ? '來賓' : '');
+    countLabel =
+      unit === '人' && !rawSubject
+        ? `${countNum} 人`
+        : `${countNum} ${unit}${rawSubject}`.replace(/\s+/g, ' ').trim();
   }
 
   const outputMatch = cleaned.match(
     /(回饋摘要|試玩報告|改善建議|分析報告|口頭演練|通過紀錄|操作手冊|SOP|流程表單|操作步驟|簡報|網頁|網站|頁面|原型|名單|紀錄)/i
   );
 
+  const eventTopicMatch = cleaned.match(
+    /(?:的|之)?([\u4e00-\u9fa5A-Za-z0-9]{0,8}(?:茶會|派對|發表會|見面會|分享會|講座|沙龍|展覽|市集|開幕|聚餐|餐會|尾牙|春酒|交流會|體驗會))/
+  );
+  const rawEventTopic = (eventTopicMatch?.[1] || '').replace(
+    /^(?:[人位名場次組個之的與和跟及]+)/,
+    ''
+  );
+  const hasEventKeyword =
+    /(茶會|派對|發表會|見面會|分享會|講座|沙龍|展覽|市集|開幕|聚餐|餐會|尾牙|春酒|交流會|體驗會|辦一場|籌辦|活動)/i.test(
+      cleaned
+    );
+  const isTraining = /(訓練|志工|導覽|培訓|教學|上課|工作坊)/i.test(cleaned);
+  const isPlaytest = /(試玩|桌遊|遊戲|測試者|玩家|playtest)/i.test(cleaned);
+  const isInterview = /(訪談|访谈|受訪|人因|易用性|使用者研究)/i.test(cleaned);
+  const isExplicitPresentation = /(簡報|投影片|分組報告|課堂|pitch)/i.test(cleaned);
+  const isEventGathering = hasEventKeyword && !isTraining && !isPlaytest && !isExplicitPresentation;
+  const isPresentation =
+    isExplicitPresentation ||
+    (/(上台|彩排|發表)/.test(cleaned) && !isEventGathering && !isTraining);
+
   return {
     countLabel,
     countNum,
     subjectLabel,
     outputArtifact: outputMatch?.[1] || '',
-    isPlaytest: /(試玩|桌遊|遊戲|測試者|玩家|playtest)/i.test(cleaned),
-    isTraining: /(訓練|志工|導覽|培訓|教學|上課|工作坊)/i.test(cleaned),
+    eventTopic: rawEventTopic || (isEventGathering ? '實體活動' : ''),
+    isPlaytest,
+    isTraining,
     isOralCheck: /(口頭|演練|考核|通過|驗收演練|試講)/i.test(cleaned),
-    isInterview: /(訪談|访谈|受訪|人因|易用性|使用者研究)/i.test(cleaned),
-    isPresentation: /(簡報|分組報告|課堂|上台|彩排|pitch|發表)/i.test(cleaned),
+    isInterview,
+    isEventGathering,
+    isPresentation,
     isWebsiteOrApp: /(網頁|網站|上線|頁面|功能|開發|串接|系統|App|MVP)/i.test(cleaned),
     isSopOrProcurement: /(核銷|採購|合約|法務|SOP|流程|表單|簽核|報帳)/i.test(cleaned),
-    hasExplicitVenueNeed: /(場地|會議室|教室|現場|線下|場次)/.test(cleaned),
+    hasExplicitVenueNeed: /(場地|會議室|教室|現場|線下|場次|茶會|活動|講座|展覽)/.test(cleaned),
   };
 }
 
@@ -770,12 +800,116 @@ export function generateReverseWbsDraft(input: GenerateWbsInput): GeneratedWbsDr
         },
       ],
     };
-  } else if (sem.isPresentation) {
-    const durationMatch = semanticSource.match(/(\d+)\s*分鐘/);
-    const duration = durationMatch ? `${durationMatch[1]} 分鐘` : '指定時間';
+  } else if (sem.isEventGathering) {
+    const guestTarget = sem.countLabel || '受邀來賓';
+    const topic = sem.eventTopic || '本次活動';
+    const isTeaOrRefreshment = /(茶會|茶點|餐會|聚餐|派對|尾牙|春酒)/.test(semanticSource);
+    const cateringTaskTitle = isTeaOrRefreshment
+      ? `預訂茶點、飲品與現場佈置物料（對齊 ${partnerLabel}）`
+      : `備齊活動物料、展示品與現場設備（對齊 ${partnerLabel}）`;
     bp = {
       phases: [
-        { key: 'ph-1', name: '階段一：主軸大綱與時間分配', goal: `把 ${duration} 明確分給每位講者` },
+        { key: 'ph-1', name: '階段一：場地與名單定案', goal: `敲定 ${guestTarget} 名單、日期與場地空間` },
+        { key: 'ph-2', name: '階段二：茶點物資與流程準備', goal: '預訂餐點物料並確認當天動線與分工' },
+        { key: 'ph-3', name: `階段三：現場執行與會後紀錄`, goal: `順利辦完「${topic}」並保留現場回饋` },
+      ],
+      milestones: [
+        {
+          key: 'ms-1',
+          phaseKey: 'ph-1',
+          name: `${guestTarget}與場地空間敲定`,
+          frac: 0.34,
+          criteria: `場地已付訂確認，${sem.countNum ? `掌握 ${sem.countNum} 人預估出席名單` : '完成邀請名單確認'}`,
+        },
+        {
+          key: 'ms-2',
+          phaseKey: 'ph-2',
+          name: '物資、餐點與當天流程就緒',
+          frac: 0.78,
+          criteria: '餐點／展示品已下訂，現場接待、拍照與控場分工確定',
+        },
+        {
+          key: 'ms-3',
+          phaseKey: 'ph-3',
+          name: `順利完成「${topic}」與會後整理`,
+          frac: 1.0,
+          criteria: '活動順利結束，現場照片、簽到與來賓回饋皆已留存',
+        },
+      ],
+      tasks: [
+        {
+          key: 't1',
+          milestoneKey: 'ms-1',
+          title: `確認日期預算，並預訂可容納 ${guestTarget} 的場地`,
+          startFrac: 0,
+          endFrac: 0.28,
+          role: 'doer1',
+          preds: [],
+          subtasks: [
+            `比較 2–3 間可容納 ${guestTarget} 的場地與設備（投影、音響）`,
+            '確認場租預算並完成訂金保留',
+          ],
+        },
+        {
+          key: 't2',
+          milestoneKey: 'ms-1',
+          title: `整理邀請名單並發出報名確認（追蹤 ${guestTarget} 回覆）`,
+          startFrac: 0.08,
+          endFrac: 0.34,
+          role: 'doer2',
+          preds: [],
+          subtasks: [
+            '列出名單並發出時間地點通知（含報名表單）',
+            '統計實際出席人數與飲食禁忌／需求',
+          ],
+        },
+        {
+          key: 't3',
+          milestoneKey: 'ms-2',
+          title: cateringTaskTitle,
+          startFrac: 0.35,
+          endFrac: 0.65,
+          role: 'partner',
+          preds: ['t1', 't2'],
+          subtasks: [
+            '依最終確認人數抓份量並確認送達／進場時間',
+            '準備簽到表、名牌、展示樣品或伴手禮',
+          ],
+        },
+        {
+          key: 't4',
+          milestoneKey: 'ms-2',
+          title: '排定當天流程表與現場接待、拍照、控場分工',
+          startFrac: 0.45,
+          endFrac: 0.78,
+          role: 'approver',
+          preds: ['t2'],
+          subtasks: [
+            '寫出分鐘級 Rundown（報到、開場、互動體驗、交流）',
+            '行前發送最後提醒給每位來賓與工作人員',
+          ],
+        },
+        {
+          key: 't5',
+          milestoneKey: 'ms-3',
+          title: `活動執行「${topic}」並整理現場照片與來賓回饋`,
+          startFrac: 0.82,
+          endFrac: 1.0,
+          role: 'approver',
+          preds: ['t3', 't4'],
+          subtasks: [
+            '提早進場完成設備與茶點擺設總確認',
+            '會後整理活動照片、簽到紀錄與來賓意見',
+          ],
+        },
+      ],
+    };
+  } else if (sem.isPresentation) {
+    const durationMatch = semanticSource.match(/(\d+)\s*分鐘/);
+    const duration = durationMatch ? `${durationMatch[1]} 分鐘` : '';
+    bp = {
+      phases: [
+        { key: 'ph-1', name: '階段一：主軸大綱與時間分配', goal: duration ? `把 ${duration} 明確分給每位講者` : '確認每位講者段落與時間' },
         { key: 'ph-2', name: '階段二：分頭製作與合併簡報', goal: '對齊版面風格並整合為同一份檔案' },
         { key: 'ph-3', name: '階段三：計時彩排與正式發表', goal: '確保每人順利上台且不超時' },
       ],
@@ -785,7 +919,7 @@ export function generateReverseWbsDraft(input: GenerateWbsInput): GeneratedWbsDr
           phaseKey: 'ph-1',
           name: '簡報架構與每人段落定案',
           frac: 0.28,
-          criteria: `每段都有明確講者、負責頁數與 ${duration} 內的時間上限`,
+          criteria: duration ? `每段都有明確講者、負責頁數與 ${duration} 內的時間上限` : '每段都有明確講者、負責頁數與時間上限',
         },
         {
           key: 'ms-2',
@@ -799,14 +933,14 @@ export function generateReverseWbsDraft(input: GenerateWbsInput): GeneratedWbsDr
           phaseKey: 'ph-3',
           name: '完成全員計時彩排與正式上台報告',
           frac: 1.0,
-          criteria: `全員一起計時彩排通過，簡報於 ${duration} 內順利報告完畢`,
+          criteria: duration ? `全員一起計時彩排通過，簡報於 ${duration} 內順利報告完畢` : '全員一起計時彩排通過並順利報告完畢',
         },
       ],
       tasks: [
         {
           key: 't1',
           milestoneKey: 'ms-1',
-          title: `確認簡報核心重點與 ${duration} 分段時間表`,
+          title: duration ? `確認簡報核心重點與 ${duration} 分段時間表` : '確認簡報核心重點與分段時間表',
           startFrac: 0,
           endFrac: 0.28,
           role: 'approver',
@@ -841,7 +975,7 @@ export function generateReverseWbsDraft(input: GenerateWbsInput): GeneratedWbsDr
           endFrac: 0.9,
           role: 'partner',
           preds: ['t3'],
-          subtasks: [`實際拿碼錶計時確認壓在 ${duration} 內`, '微調交棒話術與簡報頁數'],
+          subtasks: [duration ? `實際拿碼錶計時確認壓在 ${duration} 內` : '實際拿碼錶計時確認不超時', '微調交棒話術與簡報頁數'],
         },
         {
           key: 't5',

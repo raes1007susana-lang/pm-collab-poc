@@ -136,30 +136,20 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
   const [activeProjectId, setActiveProjectId] = useState<string | null>(projectId);
   const [planned, setPlanned] = useState<boolean>(false);
   const [step1Tab, setStep1Tab] = useState<'goal' | 'markdown'>('goal');
-  const [selectedPresetIdx, setSelectedPresetIdx] = useState<number>(
-    projectId ? -1 : 0
-  );
-  const [goal, setGoal] = useState<string>(
-    projectId ? '' : PLAN_GOAL_PRESETS[0].goal
-  );
-  const [name, setName] = useState<string>(
-    projectId ? '' : PLAN_GOAL_PRESETS[0].name
-  );
+  const [selectedPresetIdx, setSelectedPresetIdx] = useState<number>(-1);
+  const [goal, setGoal] = useState<string>('');
+  const [name, setName] = useState<string>('');
   const [customName, setCustomName] = useState<boolean>(Boolean(projectId));
-  const [deliverable, setDeliverable] = useState<string>(
-    projectId ? '' : PLAN_GOAL_PRESETS[0].goal
-  );
+  const [deliverable, setDeliverable] = useState<string>('');
   const [customProof, setCustomProof] = useState<boolean>(Boolean(projectId));
   const [purpose, setPurpose] = useState<string>('');
   const [scopeIn, setScopeIn] = useState<string>('');
   const [scopeOut, setScopeOut] = useState<string>('');
-  const [deadline, setDeadline] = useState<string>(
-    projectId ? '' : PLAN_GOAL_PRESETS[0].deadline
-  );
+  const [deadline, setDeadline] = useState<string>('');
   const [noDeadline, setNoDeadline] = useState<boolean>(false);
-  const [deadlineLabel, setDeadlineLabel] = useState<string>('Deadline');
+  const [deadlineLabel, setDeadlineLabel] = useState<string>('目標交付日');
   const [projectType, setProjectType] = useState<ProjectTemplateType>(
-    projectId ? 'pilot' : PLAN_GOAL_PRESETS[0].projectType
+    projectId ? 'pilot' : 'custom'
   );
 
   // Step 01 helpers: 3-question scaffold, criteria editor, stakeholders & Markdown
@@ -2485,36 +2475,15 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                 data-testid="planner-journey-status"
               >
                 {step < 4 ? (
-                  <>
-                    <span>
-                      進度 <b>{step}/4</b> · {step === 3 ? '下一步即可送出' : `還差 ${4 - step} 步準備送出`}
-                    </span>
-                    {readyToSubmit && (
-                      <button
-                        type="button"
-                        className="pc-journey-jump"
-                        onClick={() => void goToStep(4)}
-                      >
-                        直接去送出 →
-                      </button>
-                    )}
-                  </>
+                  <span>
+                    進度 <b>{step}/4</b> · {step === 3 ? '下一步即可送出' : `還差 ${4 - step} 步準備送出`}
+                  </span>
                 ) : (
-                  <>
-                    <span>
-                      {diagnosticReport.issues.length === 0
-                        ? '✓ 已完成檢核・可立即送出'
-                        : `最後一步 · ${diagnosticReport.issues.length} 項提醒可調整`}
-                    </span>
-                    <button
-                      type="button"
-                      className="pc-journey-submit"
-                      disabled={saving}
-                      onClick={() => void handleFinishPlan()}
-                    >
-                      {planned ? '儲存並返回 ✓' : '送出開始執行 ✓'}
-                    </button>
-                  </>
+                  <span>
+                    {diagnosticReport.issues.length === 0
+                      ? '✓ 檢查通過・可於下方送出'
+                      : `最後一步 · ${diagnosticReport.issues.length} 項提醒・可於下方送出`}
+                  </span>
                 )}
               </div>
               <span className="pc-saved" data-testid="plan-saved-label">
@@ -2640,30 +2609,30 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
               <div className="pc-head-row">
                 <div>
                   <h1 className="pc-title">專案結束時，你想交出什麼？</h1>
-                  <p className="pc-intro guide">
-                    先用一句話說說看，要幫誰做什麼、最後會留下什麼成果。階段、里程碑與細節工作下一步再一起拆。
-                  </p>
-                </div>
-                <div className="pc-mode-switch" role="tablist" aria-label="輸入方式">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={step1Tab === 'goal'}
-                    className={step1Tab === 'goal' ? 'on' : ''}
-                    onClick={() => setStep1Tab('goal')}
-                  >
-                    目標一句話（推薦）
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={step1Tab === 'markdown'}
-                    className={step1Tab === 'markdown' ? 'on' : ''}
-                    onClick={() => setStep1Tab('markdown')}
-                  >
-                    匯入會議紀錄 Markdown
-                  </button>
-                </div>
+                    <p className="pc-intro guide">
+                      先用一句話說說看，要辦什麼事、最後想完成什麼成果。步驟與細節工作下一步再一起拆。
+                    </p>
+                  </div>
+                  <div className="pc-mode-switch" role="tablist" aria-label="輸入方式">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={step1Tab === 'goal'}
+                      className={step1Tab === 'goal' ? 'on' : ''}
+                      onClick={() => setStep1Tab('goal')}
+                    >
+                      目標一句話（推薦）
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={step1Tab === 'markdown'}
+                      className={step1Tab === 'markdown' ? 'on' : ''}
+                      onClick={() => setStep1Tab('markdown')}
+                    >
+                      貼上筆記／會議大綱
+                    </button>
+                  </div>
               </div>
 
               {step1Tab === 'goal' ? (
@@ -2930,25 +2899,17 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                       </span>
                       <span className={`onb-win-status${goal.trim() || name.trim() ? ' ready' : ''}`}>
                         <span className="onb-status-dot" aria-hidden="true" />
-                        {goal.trim() || name.trim() ? '專案藍圖已就緒' : '即時拼裝中'}
+                        {goal.trim() || name.trim() ? '專案藍圖已就緒' : '輸入目標後即時整理'}
                       </span>
-                      <button
-                        type="button"
-                        className="pc-link"
-                        style={{ marginLeft: 'auto', fontSize: 12 }}
-                        onClick={() => void goToStep(2)}
-                      >
-                        略過引導，直接去拆工作 →
-                      </button>
                     </div>
 
                     <label className="pc-mini" htmlFor="pc-name-live" style={{ marginTop: 12, display: 'block' }}>
                       專案名稱
                     </label>
-                    <input
+                    <textarea
                       id="pc-name-live"
                       data-testid="step1-project-name"
-                      type="text"
+                      rows={2}
                       className="pc-namefield"
                       value={name}
                       maxLength={100}
@@ -3844,7 +3805,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                     className="pc-btn-outline"
                     onClick={() => void handleAutoDistributeDates()}
                   >
-                    依期限自動試排
+                    自動排日期
                   </button>
                 </div>
 
@@ -3946,7 +3907,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                 <div>
                   <h1 className="pc-title">最後檢查：整個計畫準備送出了嗎？</h1>
                   <p className="pc-intro guide">
-                    你已經走到最後一步！點選下方任一健檢提醒即可直接在甘特圖修正；確認沒問題後，點擊右上或右下「送出」就能正式開始管理專案。
+                    你已經走到最後一步！點選下方任一提醒即可直接在甘特圖修正；確認沒問題後，點擊下方「確認送出」就能正式開始執行。
                   </p>
                 </div>
                 <div className="pc-wbs-stats">

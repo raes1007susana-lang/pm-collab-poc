@@ -888,13 +888,13 @@ export function SharedWbsGanttSheet({
                             {formatMD(grpStart)}–{formatMD(grpEnd)}
                           </span>
                         )}
-                        {!grp.isDirect && !grp.isUngrouped && onEditPhaseStructure && (
+                        {!grp.isDirect && !grp.isUngrouped && mode !== 'preview' && onEditPhaseStructure && (
                           <button
                             type="button"
                             className="swg-phase-edit"
                             onClick={() => onEditPhaseStructure(grp.id)}
                           >
-                            拆解階段
+                            調整階段
                           </button>
                         )}
                       </div>
@@ -1161,6 +1161,12 @@ export function SharedWbsGanttSheet({
                                               </span>
                                             </button>
                                             <div className="swg-task-badges">
+                                              {mode === 'execute' &&
+                                                !isDone &&
+                                                task.due_date &&
+                                                task.due_date < today && (
+                                                  <span className="swg-tag err">逾期</span>
+                                                )}
                                               {isLateVsMs && (
                                                 <span className="swg-tag err">晚於里程碑</span>
                                               )}
@@ -1172,7 +1178,7 @@ export function SharedWbsGanttSheet({
                                               )}
                                               {predIds.length > 0 && (
                                                 <span className="swg-tag muted">
-                                                  前置 {predIds.length}
+                                                  需等 {predIds.length} 項
                                                 </span>
                                               )}
                                               {mode === 'assign' &&
@@ -1181,14 +1187,18 @@ export function SharedWbsGanttSheet({
                                                 visibleWbsTasks.length > 1 && (
                                                   <button
                                                     type="button"
-                                                    className="swg-pred-btn"
+                                                    className={`swg-pred-btn${predIds.length === 0 && !isPredOpen ? ' is-empty' : ''}`}
                                                     onClick={() =>
                                                       setOpenPredTaskId((prev) =>
                                                         prev === task.id ? null : task.id
                                                       )
                                                     }
                                                   >
-                                                    {isPredOpen ? '收起前置' : '前置設定'}
+                                                    {isPredOpen
+                                                      ? '收起順序'
+                                                      : predIds.length > 0
+                                                        ? '調整順序'
+                                                        : '等誰做完'}
                                                   </button>
                                                 )}
                                             </div>

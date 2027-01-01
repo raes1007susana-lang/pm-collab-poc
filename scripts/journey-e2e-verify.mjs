@@ -675,6 +675,25 @@ async function main() {
         Boolean(genPlay.draft?.tasks?.[0]?.criteria),
       `play=${playTitles.slice(0, 45)} vs train=${trainTitles.slice(0, 45)}`
     );
+    mock.state.currentRole = 'unauth';
+    await page.goto(`${BASE_URL}/plan/new`, { waitUntil: 'networkidle' });
+    await page.fill('#pc-goal-input', '下個月要辦一場 30 人的新品發表茶會');
+    await page.click('[data-testid="plan-next-btn"]');
+    await page.waitForSelector('[data-testid="step2-wbs-workspace"]', { timeout: 10000 });
+    await page.click('[data-testid="plan-next-btn"]');
+    await page.waitForSelector('[data-testid="step3-assign-workspace"]', { timeout: 10000 });
+    const teaStep3Text = await page.textContent('[data-testid="step3-assign-workspace"]');
+    mock.state.currentRole = 'pm';
+    check(
+      'Novice Event WBS: 30-person product tea party generates event tasks instead of slides',
+      teaStep3Text.includes('30 人') &&
+        teaStep3Text.includes('場地') &&
+        teaStep3Text.includes('茶點') &&
+        teaStep3Text.includes('「新品發表茶會」') &&
+        !teaStep3Text.includes('人的新品發表茶會') &&
+        !teaStep3Text.includes('投影片'),
+      teaStep3Text.slice(0, 120).replace(/\s+/g, ' ')
+    );
 
     // 2. Entry 01: Expired invite + unauthorized guard + share code join
     await page.goto(`${BASE_URL}/invite#token=expired-token-123`, { waitUntil: 'networkidle' });

@@ -675,7 +675,7 @@ export function AssigneeWorkView({
                     rows={2}
                     data-testid="assignee-deliver-memo-input"
                     value={currentDraft.memo}
-                    placeholder="例如：已補上新帳號測試步驟，請參考首頁註冊。"
+                    placeholder="例如：檔案已放上雲端硬碟，或補充需要提醒的事。"
                     onChange={(e) => updateDraft({ memo: e.target.value })}
                   />
                 </label>

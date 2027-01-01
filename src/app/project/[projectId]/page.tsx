@@ -2720,8 +2720,8 @@ export default function ProjectHomePage() {
               <details className="member-fold-card" open>
                 <summary className="member-fold-summary">
                   <div className="member-fold-title">
-                    <strong>方式 1：Google 帳號＋分享碼</strong>
-                    <span className="member-fold-sub">推薦 · 永久有效</span>
+                    <strong>方式 1：Google 帳號加入</strong>
+                    <span className="member-fold-sub">推薦 · 全隊共用同一組分享碼</span>
                   </div>
                   <span className="member-fold-meta">
                     {shareCode ? `代碼 ${shareCode}` : '未產生'} · 已綁定 {googleMembersEntries.length} 位
@@ -2887,11 +2887,12 @@ export default function ProjectHomePage() {
                                 className="btn"
                                 data-testid={`generate-invite-${m.display_name}`}
                                 aria-label={`為 ${m.display_name} 產生免登入連結`}
+                                title="僅給不用 Google 登入的外部窗口使用"
                                 style={{ minHeight: 32, padding: '3px 11px', fontSize: 12.5 }}
                                 onClick={() => void handleGenerateInvite(m)}
                                 disabled={saveState === 'saving'}
                               >
-                                產生連結
+                                免登入連結
                               </button>
                             </div>
                           </div>
@@ -2909,8 +2910,8 @@ export default function ProjectHomePage() {
               >
                 <summary className="member-fold-summary">
                   <div className="member-fold-title">
-                    <strong>方式 2：免登入限時連結</strong>
-                    <span className="member-fold-sub">給不用 Google 的窗口</span>
+                    <strong>方式 2：免登入限時連結管理</strong>
+                    <span className="member-fold-sub">不用 Google 的窗口專用</span>
                   </div>
                   <span className="member-fold-meta">
                     效期 {inviteTtlOption === 'deadline' ? '交付日' : `${inviteTtlOption} 天`} · {activeInviteCount} 筆有效

@@ -964,7 +964,7 @@ export function SplitProjectWorkspace({
               <button
                 type="button"
                 className={`duet-rail-item${listMode === 'wbs' ? ' active' : ''}`}
-                title="依階段 WBS 檢視"
+                title="階段時間軸檢視"
                 onClick={() => {
                   setShowTrash(false);
                   setListMode('wbs');
@@ -973,7 +973,7 @@ export function SplitProjectWorkspace({
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <path d="M3 5h6M3 12h12M3 19h18" />
                 </svg>
-                {shellRailOpen && <span className="duet-rail-lbl">階段與甘特圖</span>}
+                {shellRailOpen && <span className="duet-rail-lbl">階段時間軸</span>}
               </button>
 
               <button
@@ -1230,7 +1230,12 @@ export function SplitProjectWorkspace({
                 {onOpenClosurePanel && (
                   <button
                     type="button"
-                    className="helpkey duet-btn-outlined"
+                    className={`helpkey ${
+                      project.plan_json?.closed ||
+                      (completionStats.total > 0 && completionStats.done >= completionStats.total)
+                        ? 'duet-btn-outlined'
+                        : 'duet-btn-subtle'
+                    }`}
                     data-testid="open-closure-panel-btn"
                     onClick={onOpenClosurePanel}
                   >
@@ -1527,7 +1532,7 @@ export function SplitProjectWorkspace({
                     className={listMode === 'wbs' ? 'on' : ''}
                     onClick={() => setListMode('wbs')}
                   >
-                    依階段 WBS
+                    階段時間軸
                   </button>
                   <button
                     type="button"
@@ -1983,7 +1988,7 @@ export function SplitProjectWorkspace({
               <div className="srow head">
                 <div className="left">
                   <div className="cell head-cell">
-                    <span>交付 / 任務名稱（點列可操作）</span>
+                    <span>工作項目</span>
                     <span className="owner">負責人</span>
                     <span className="state">狀態</span>
                     <span className="datecell">截止日</span>
@@ -2366,19 +2371,33 @@ export function SplitProjectWorkspace({
                                         >
                                           還原
                                         </button>
+                                      ) : isPm && isLate ? (
+                                        <button
+                                          type="button"
+                                          className="row-rescue-btn"
+                                          data-testid={`task-rescue-open-${task.id}`}
+                                          aria-label={`延誤急救或改期：${task.title}`}
+                                          title="開啟延誤急救選項"
+                                          onClick={(ev) => {
+                                            ev.stopPropagation();
+                                            onOpenDelayRescue(task);
+                                          }}
+                                        >
+                                          急救
+                                        </button>
                                       ) : (
                                         <button
                                           type="button"
                                           className="row-more-btn"
                                           data-testid={`task-more-open-${task.id}`}
-                                          aria-label={`更多操作：${task.title}`}
-                                          title="開啟詳細與更多操作"
+                                          aria-label={`任務詳情：${task.title}`}
+                                          title="開啟任務詳情與更多操作"
                                           onClick={(ev) => {
                                             ev.stopPropagation();
-                                            onInspectTask(task, 'more');
+                                            onInspectTask(task, '');
                                           }}
                                         >
-                                          ⋯
+                                          詳情
                                         </button>
                                       )}
                                     </div>
