@@ -1757,41 +1757,67 @@ export function SplitProjectWorkspace({
             )}
 
             {listMode === 'wbs' ? (
-              <SharedWbsGanttSheet
-                mode="execute"
-                defaultSplit={0.55}
-                phases={project.plan_json?.phases ?? []}
-                milestones={milestones}
-                tasks={visibleTasks}
-                subtasks={snapshot.subtasks}
-                wbsNodes={project.plan_json?.wbsNodes}
-                assignees={snapshot.assignees}
-                taskAssignees={taskAssignees}
-                dependencies={dependencies}
-                taskStates={taskStates}
-                memberNicknames={memberNicknames}
-                actorMemberId={actorMemberId}
-                projectDeadline={project.deadline}
-                projectDeadlineLabel={project.deadline_label}
-                canEditSchedule={isPm}
-                onPatchTaskField={(t, field, val) => {
-                  if (field === 'due_date') {
-                    void onQuickSaveDates(t, t.start_date, val);
-                  } else if (field === 'start_date') {
-                    void onQuickSaveDates(t, val || null, t.due_date || today);
+              visibleTasks.length === 0 && (searchQuery.trim() || onlyMine || showTrash) ? (
+                <EmptyStateCard
+                  compact
+                  icon={searchQuery.trim() || onlyMine ? 'search' : 'checklist'}
+                  title={showTrash ? '垃圾桶目前是空的' : '找不到符合條件的工作'}
+                  description="試著清除搜尋關鍵字或切換檢視條件，即可查看全部階段與任務。"
+                  actions={
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        setOnlyMine(false);
+                        setSearchQuery('');
+                        setShowTrash(false);
+                      }}
+                    >
+                      顯示全部任務
+                    </button>
                   }
-                }}
-                onToggleSubtask={onToggleSubtask}
-                onToggleWbsNode={onToggleWbsNode}
-                onTriggerDeliver={onTriggerDeliver}
-                onReopenTask={onReopenTask}
-                onInspectTask={onInspectTask}
-                onEditPhaseStructure={
-                  isPm
-                    ? () => router.push(`/project/${project.id}/plan?step=2`)
-                    : undefined
-                }
-              />
+                />
+              ) : (
+                <SharedWbsGanttSheet
+                  mode="execute"
+                  defaultSplit={0.55}
+                  phases={project.plan_json?.phases ?? []}
+                  milestones={milestones}
+                  tasks={visibleTasks}
+                  subtasks={snapshot.subtasks}
+                  wbsNodes={project.plan_json?.wbsNodes}
+                  assignees={snapshot.assignees}
+                  taskAssignees={taskAssignees}
+                  dependencies={dependencies}
+                  taskStates={taskStates}
+                  memberNicknames={memberNicknames}
+                  actorMemberId={actorMemberId}
+                  projectDeadline={project.deadline}
+                  projectDeadlineLabel={project.deadline_label}
+                  canEditSchedule={isPm}
+                  hideEmptyMilestones={Boolean(searchQuery.trim() || onlyMine || showTrash)}
+                  onPatchTaskField={(t, field, val) => {
+                    if (field === 'due_date') {
+                      void onQuickSaveDates(t, t.start_date, val);
+                    } else if (field === 'start_date') {
+                      void onQuickSaveDates(t, val || null, t.due_date || today);
+                    }
+                  }}
+                  onPatchTaskDates={(t, startIso, dueIso) => {
+                    void onQuickSaveDates(t, startIso, dueIso || t.due_date || today);
+                  }}
+                  onToggleSubtask={onToggleSubtask}
+                  onToggleWbsNode={onToggleWbsNode}
+                  onTriggerDeliver={onTriggerDeliver}
+                  onReopenTask={onReopenTask}
+                  onInspectTask={onInspectTask}
+                  onEditPhaseStructure={
+                    isPm
+                      ? () => router.push(`/project/${project.id}/plan?step=2`)
+                      : undefined
+                  }
+                />
+              )
             ) : listMode === 'board' ? (
               /* ===== Master UI Kanban Board (.kanban) ===== */
               <div
@@ -1819,7 +1845,7 @@ export function SplitProjectWorkspace({
                   return (
                     <section
                       key={col.key}
-                      className={`kanban-column${dragOverCol === col.key ? ' drag-over' : ''}`}
+                      className={`kanban-column col-${col.key}${dragOverCol === col.key ? ' drag-over' : ''}`}
                       data-testid={`kanban-col-${col.key}`}
                       onDragOver={(e) => {
                         if (!isPm || projectCompleted || col.key === 'review_blocked') return;
@@ -1844,7 +1870,10 @@ export function SplitProjectWorkspace({
                       }}
                     >
                       <header className="kanban-header">
-                        <h2 className="kanban-title">{col.title}</h2>
+                        <h2 className="kanban-title">
+                          <span className="kanban-col-dot" aria-hidden="true" />
+                          {col.title}
+                        </h2>
                         <span className="kanban-count">{colTasks.length}</span>
                       </header>
                       <ol className="kanban-items">

@@ -144,7 +144,7 @@ export function ProjectClosurePanel({
             return (
               <div key={m.id} className="closure-ms-card" data-testid={`closure-ms-${m.id}`}>
                 <div className="pa-expand-head">
-                  <strong>◆ {m.name}</strong>
+                  <strong>{m.name}</strong>
                   {verified ? (
                     <span className="pa-positive" style={{ fontSize: 13 }}>
                       ✓ 已核對

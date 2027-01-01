@@ -716,6 +716,24 @@ async function main() {
     await page.waitForSelector('[data-testid="step2-wbs-workspace"]', { timeout: 10000 });
     await page.click('[data-testid="plan-next-btn"]');
     await page.waitForSelector('[data-testid="step3-assign-workspace"]', { timeout: 10000 });
+    const step3Metrics = await page.evaluate(() => {
+      const root = document.querySelector('#pm-create');
+      const diamondCount = (root?.textContent || '').split('◆').length - 1;
+      const titleBtn = document.querySelector('[data-testid="step3-assign-workspace"] .swg-title-btn');
+      const borderWidth = titleBtn ? getComputedStyle(titleBtn).borderTopWidth : 'missing';
+      return { diamondCount, borderWidth };
+    });
+    const firstRangeTrigger = page.locator('[data-testid="step3-assign-workspace"] [data-testid^="swg-date-range-"]').first();
+    await firstRangeTrigger.click();
+    await page.waitForSelector('.drc-popover', { timeout: 5000 });
+    await page.screenshot({ path: path.join(ARTIFACT_DIR, 'journey-16-step3-range-calendar.png') });
+    await page.locator('.drc-presets button', { hasText: '1 週' }).click();
+    await page.keyboard.press('Escape');
+    check(
+      'Step 3 single-calendar range popover & borderless titles without diamonds',
+      step3Metrics.diamondCount === 0 && step3Metrics.borderWidth === '0px',
+      `diamonds=${step3Metrics.diamondCount}, titleBorder=${step3Metrics.borderWidth}`
+    );
     await page.click('[data-testid="plan-next-btn"]');
     await page.waitForSelector('[data-testid="step4-preview-workspace"]', { timeout: 10000 });
     const newGanttMetrics = await page.evaluate(() => {
@@ -1019,6 +1037,37 @@ async function main() {
       'Master UI App Shell + Kanban Board view renders 4 status columns',
       boardCols === 4,
       `cols=${boardCols}`
+    );
+
+    // 9.6. WBS Panoramic Gantt, Green Checkmarks & Clean Empty Search State
+    await page.click('[data-testid="workspace-wbs-view-tab"]');
+    await page.waitForSelector('[data-testid="shared-gantt-execute"]', { timeout: 10000 });
+    await page.screenshot({ path: path.join(ARTIFACT_DIR, 'journey-17-wbs-panoramic-gantt.png') });
+    const wbsMetrics = await page.evaluate(() => {
+      const doneChk = document.querySelector('[data-testid="shared-gantt-execute"] .swg-deliver-chk.done');
+      const doneBg = doneChk ? getComputedStyle(doneChk).backgroundColor : 'none';
+      const titleBtn = document.querySelector('[data-testid="shared-gantt-execute"] .swg-title-btn');
+      const titleBorder = titleBtn ? getComputedStyle(titleBtn).borderTopWidth : 'missing';
+      const offscreenJumpCount = document.querySelectorAll('[data-testid="shared-gantt-execute"] .swg-offscreen-jump').length;
+      return { doneBg, titleBorder, offscreenJumpCount };
+    });
+    const searchInput = page.locator('[data-testid="split-search-input"]');
+    await searchInput.fill('待驗收');
+    await page.waitForTimeout(250);
+    const emptySearchMetrics = await page.evaluate(() => {
+      const msRows = document.querySelectorAll('[data-testid="shared-gantt-execute"] .swg-ms-row').length;
+      const hasEmptyState = Boolean(document.querySelector('.mu-empty-state'));
+      return { msRows, hasEmptyState };
+    });
+    await searchInput.fill('');
+    await page.waitForTimeout(200);
+    check(
+      'WBS panoramic Gantt checkmarks, borderless titles, and clean empty search state',
+      wbsMetrics.titleBorder === '0px' &&
+        (wbsMetrics.doneBg === 'none' || !wbsMetrics.doneBg.includes('0, 0, 0, 0')) &&
+        emptySearchMetrics.msRows === 0 &&
+        emptySearchMetrics.hasEmptyState,
+      `doneBg=${wbsMetrics.doneBg}, titleBorder=${wbsMetrics.titleBorder}, offscreen=${wbsMetrics.offscreenJumpCount}, emptyMs=${emptySearchMetrics.msRows}, emptyCard=${emptySearchMetrics.hasEmptyState}`
     );
 
     // 9.6. Collapsible Member & Share Info Cards Drawer

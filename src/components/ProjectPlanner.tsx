@@ -1372,6 +1372,62 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
     if (updated) markSaved(planned ? '草稿暫存' : '已儲存');
   }
 
+  async function handlePatchTaskDates(
+    task: TaskRecord,
+    nextStart: string | null,
+    nextDue: string | null
+  ) {
+    const startChanged = (nextStart || null) !== (task.start_date || null);
+    const dueChanged = (nextDue || null) !== (task.due_date || null);
+    if (!startChanged && !dueChanged) return;
+
+    if (dueChanged) {
+      const effDl = noDeadline ? null : deadline.trim() || null;
+      const impact = computeCascadeImpact({
+        changedTaskId: task.id,
+        newStartDate: nextStart,
+        newDueDate: nextDue,
+        tasks,
+        dependencies,
+        milestones: validMilestones,
+        projectDeadline: effDl,
+        projectDeadlineLabel: deadlineLabel || '總期限',
+        assigneeMap,
+        taskAssignees,
+      });
+      if (impact && impact.impactedTasks.length > 0) {
+        if (startChanged) {
+          const afterStart = await patchTaskRaw(task, 'start_date', nextStart || '');
+          if (afterStart) {
+            setPendingCascade({
+              task: afterStart,
+              field: 'due_date',
+              value: nextDue || '',
+              impact,
+            });
+            return;
+          }
+        }
+        setPendingCascade({
+          task,
+          field: 'due_date',
+          value: nextDue || '',
+          impact,
+        });
+        return;
+      }
+    }
+
+    let cur: TaskRecord | null = task;
+    if (startChanged) {
+      cur = await patchTaskRaw(cur, 'start_date', nextStart || '');
+    }
+    if (cur && dueChanged) {
+      cur = await patchTaskRaw(cur, 'due_date', nextDue || '');
+    }
+    if (cur) markSaved(planned ? '草稿暫存' : '已儲存');
+  }
+
   async function handleConfirmCascade(selectedItems: ImpactedTaskItem[]) {
     if (!pendingCascade) return;
     const { task, field, value } = pendingCascade;
@@ -3013,7 +3069,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                     <strong className="pc-cap">自動解析提示</strong>
                     <ul className="pc-md-tips">
                       <li>`## 標題` 會轉成一個「階段」</li>
-                      <li>`### 標題` 會轉成該階段下的「里程碑 ◆」</li>
+                      <li>`### 標題` 會轉成該階段下的「里程碑」</li>
                       <li>`- 項目` 會轉成主要任務（有 `@名字` 會自動帶入負責人）</li>
                       <li>縮排 `  - 子項目` 會自動保留成下層子任務</li>
                     </ul>
@@ -3119,7 +3175,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                     把這件事分成階段、定好里程碑，再拆出具體工作
                   </h1>
                   <p className="pc-intro guide">
-                    一個畫面上完成三層思考：左邊先切出「階段」，右上方寫下該階段要看到的「里程碑 ◆」，右下方拆出「主要任務」與可無限往下拆的「子任務」。
+                    一個畫面上完成三層思考：左邊先切出「階段」，右上方寫下該階段要看到的「里程碑」，右下方拆出「主要任務」與可無限往下拆的「子任務」。
                   </p>
                 </div>
                 <div className="pc-wbs-stats">
@@ -3177,7 +3233,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                           {phMiles.map((m) => (
                             <div key={m.id} className="pc-ov-ms">
                               <div className="pc-ov-ms-title">
-                                <em>◆</em> {m.name}
+                                {m.name}
                               </div>
                               {tasks
                                 .filter((t) => t.milestone_id === m.id)
@@ -3341,7 +3397,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                             data-testid={`step2-ms-pill-${ms.id}`}
                             onClick={() => setSelMilestoneId(ms.id)}
                           >
-                            <span className="pc-ms-dia" aria-hidden="true">◆</span>
+                            <span className="pc-ms-dot" aria-hidden="true" />
                             <span className="pc-ms-pill-txt">
                               {ms.name || '未命名里程碑'}
                             </span>
@@ -3375,7 +3431,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                     {currentMilestoneObj && (
                       <div className="pc-ms-card">
                         <div className="pc-ms-card-top">
-                          <span className="pc-ms-dia lg" aria-hidden="true">◆</span>
+                          <span className="pc-ms-dot lg" aria-hidden="true" />
                           <input
                             type="text"
                             className="pc-ms-name-inp"
@@ -3863,6 +3919,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                 projectDeadlineLabel={deadlineLabel}
                 canEditSchedule
                 onPatchTaskField={handlePatchTask}
+                onPatchTaskDates={handlePatchTaskDates}
                 onPatchMilestoneDate={(msId, dateVal) =>
                   handleUpdateMilestone(msId, 'date', dateVal)
                 }
@@ -3997,7 +4054,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
 
               <SharedWbsGanttSheet
                 mode="preview"
-                defaultSplit={0.35}
+                defaultSplit={0.42}
                 phases={phases}
                 milestones={milestones}
                 tasks={tasks}
@@ -4015,6 +4072,7 @@ export function ProjectPlanner({ projectId }: ProjectPlannerProps) {
                 highlightedTaskId={highlightedTaskId}
                 flaggedTaskIds={flaggedTaskIds}
                 onPatchTaskField={handlePatchTask}
+                onPatchTaskDates={handlePatchTaskDates}
                 onPatchMilestoneDate={(msId, dateVal) =>
                   handleUpdateMilestone(msId, 'date', dateVal)
                 }

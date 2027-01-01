@@ -33,13 +33,14 @@ import {
 } from '@/lib/types';
 import { MemberAvatarStack } from '@/components/MemberIdentity';
 import { MultiAssigneePicker } from '@/components/MultiAssigneePicker';
+import { DateRangeCalendarPopover } from '@/components/DateRangeCalendarPopover';
 import type { DrawerPart } from '@/components/TaskInspectorDrawer';
 
 export type SharedGanttMode = 'assign' | 'preview' | 'execute';
 
 export interface SharedWbsGanttSheetProps {
   mode: SharedGanttMode;
-  defaultSplit?: number; // e.g. 0.55 (assign), 0.35 (preview), 0.52 (execute)
+  defaultSplit?: number; // e.g. 0.55 (assign), 0.42 (preview), 0.52 (execute)
   phases: PlanPhase[];
   milestones: PlanMilestone[];
   tasks: TaskRecord[];
@@ -54,12 +55,18 @@ export interface SharedWbsGanttSheetProps {
   projectDeadline: string | null;
   projectDeadlineLabel?: string;
   canEditSchedule?: boolean;
+  hideEmptyMilestones?: boolean;
   highlightedTaskId?: string | null;
   flaggedTaskIds?: Set<string>;
   onPatchTaskField?: (
     task: TaskRecord,
     field: 'start_date' | 'due_date' | 'title',
     value: string
+  ) => Promise<void> | void;
+  onPatchTaskDates?: (
+    task: TaskRecord,
+    nextStart: string | null,
+    nextDue: string | null
   ) => Promise<void> | void;
   onPatchMilestoneDate?: (milestoneId: string, date: string) => void;
   onSetTaskAssignees?: (
@@ -103,11 +110,13 @@ export function SharedWbsGanttSheet({
   taskAssignees,
   dependencies,
   projectDeadline,
-  projectDeadlineLabel = '專案截止日',
+  projectDeadlineLabel = '總期限',
   canEditSchedule = true,
+  hideEmptyMilestones = false,
   highlightedTaskId = null,
   flaggedTaskIds,
   onPatchTaskField,
+  onPatchTaskDates,
   onPatchMilestoneDate,
   onSetTaskAssignees,
   onUpdateNickname,
@@ -121,7 +130,7 @@ export function SharedWbsGanttSheet({
   onEditPhaseStructure,
 }: SharedWbsGanttSheetProps) {
   const resolvedDefaultSplit =
-    defaultSplit ?? (mode === 'preview' ? 0.35 : mode === 'assign' ? 0.55 : 0.52);
+    defaultSplit ?? (mode === 'preview' ? 0.42 : mode === 'assign' ? 0.55 : 0.52);
 
   const today = todayIso();
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -134,9 +143,9 @@ export function SharedWbsGanttSheet({
   const [ganttOpen, setGanttOpen] = useState<boolean>(true);
   const [resizing, setResizing] = useState<boolean>(false);
 
-  // When mode switches (e.g. Step 03 55/45 -> Step 04 35/65), adopt that screen's default ratio cleanly
+  // When mode switches (e.g. Step 03 -> Step 04), adopt that screen's default ratio cleanly
   useEffect(() => {
-    const target = defaultSplit ?? (mode === 'preview' ? 0.35 : mode === 'assign' ? 0.55 : 0.52);
+    const target = defaultSplit ?? (mode === 'preview' ? 0.42 : mode === 'assign' ? 0.55 : 0.52);
     setSplit(target);
     setRememberSplit(target);
     setGanttOpen(true);
@@ -147,8 +156,8 @@ export function SharedWbsGanttSheet({
   const [expandedTaskSubs, setExpandedTaskSubs] = useState<Record<string, boolean>>({});
   const [openPredTaskId, setOpenPredTaskId] = useState<string | null>(null);
 
-  // Gantt window controls
-  const [windowDays, setWindowDays] = useState<number>(21);
+  // Gantt window controls: default to 'fit' so all project bars are visible at once
+  const [zoomMode, setZoomMode] = useState<'fit' | 14 | 30 | 60>('fit');
   const [axisWidth, setAxisWidth] = useState<number>(540);
   const [manualRange, setManualRange] = useState<boolean>(false);
   const [dragFlight, setDragFlight] = useState<{ taskId: string; dueIso: string } | null>(null);
@@ -160,24 +169,34 @@ export function SharedWbsGanttSheet({
     [tasks, taskStates]
   );
 
-  // Compute smart default timeline origin based on tasks
-  const autoOriginOffset = useMemo(() => {
-    const allDates = visibleWbsTasks
-      .flatMap((t) => [t.start_date, t.due_date])
+  // Auto-fit timeline origin & span covering active tasks + milestones so bars render instead of offscreen links
+  const fitBounds = useMemo(() => {
+    const allDates = [
+      ...visibleWbsTasks.flatMap((t) => [t.start_date, t.due_date]),
+      ...milestones.map((m) => m.date),
+    ]
       .filter((d): d is string => Boolean(d))
       .sort();
-    if (allDates.length === 0) return -2;
-    const minOff = diffDays(today, allDates[0]);
-    return Math.min(-1, minOff - 1);
-  }, [visibleWbsTasks, today]);
+    if (allDates.length === 0) {
+      return { origin: -2, days: 21 };
+    }
+    const minIso = allDates[0];
+    const maxIso = allDates[allDates.length - 1];
+    const minOff = diffDays(today, minIso) - 2;
+    const maxOff = diffDays(today, maxIso) + 3;
+    const rawSpan = maxOff - minOff + 1;
+    const days = clamp(rawSpan, 14, 150);
+    return { origin: minOff, days };
+  }, [milestones, today, visibleWbsTasks]);
 
-  const [originOffset, setOriginOffset] = useState<number>(autoOriginOffset);
+  const windowDays = zoomMode === 'fit' ? fitBounds.days : zoomMode;
+  const [originOffset, setOriginOffset] = useState<number>(fitBounds.origin);
 
   useEffect(() => {
     if (!manualRange) {
-      setOriginOffset(autoOriginOffset);
+      setOriginOffset(zoomMode === 'fit' ? fitBounds.origin : Math.min(-2, fitBounds.origin));
     }
-  }, [autoOriginOffset, manualRange]);
+  }, [fitBounds.origin, manualRange, zoomMode]);
 
   // Responsive axis width observation
   useEffect(() => {
@@ -265,29 +284,38 @@ export function SharedWbsGanttSheet({
     }> = [];
 
     phases.forEach((ph, idx) => {
-      const phMs = validMilestones.filter((m) => m.ph === ph.id);
+      const phMs = validMilestones
+        .filter((m) => m.ph === ph.id)
+        .map((m) => ({
+          milestone: m,
+          tasks: visibleWbsTasks.filter((t) => t.milestone_id === m.id),
+        }))
+        .filter((item) => !hideEmptyMilestones || item.tasks.length > 0);
+      if (hideEmptyMilestones && phMs.length === 0) return;
       groups.push({
         id: ph.id,
         title: ph.name.trim() || `階段 ${String(idx + 1).padStart(2, '0')}`,
         goal: ph.goal || '',
-        milestones: phMs.map((m) => ({
-          milestone: m,
-          tasks: visibleWbsTasks.filter((t) => t.milestone_id === m.id),
-        })),
+        milestones: phMs,
       });
     });
 
     if (directMilestones.length > 0) {
-      groups.push({
-        id: '__direct__',
-        title: phases.length > 0 ? '未歸類到階段的里程碑' : '專案里程碑與工作項目',
-        goal: '',
-        isDirect: true,
-        milestones: directMilestones.map((m) => ({
+      const directList = directMilestones
+        .map((m) => ({
           milestone: m,
           tasks: visibleWbsTasks.filter((t) => t.milestone_id === m.id),
-        })),
-      });
+        }))
+        .filter((item) => !hideEmptyMilestones || item.tasks.length > 0);
+      if (directList.length > 0) {
+        groups.push({
+          id: '__direct__',
+          title: phases.length > 0 ? '未歸類到階段的里程碑' : '專案里程碑與工作項目',
+          goal: '',
+          isDirect: true,
+          milestones: directList,
+        });
+      }
     }
 
     if (ungroupedTasks.length > 0) {
@@ -301,7 +329,7 @@ export function SharedWbsGanttSheet({
     }
 
     return groups;
-  }, [phases, validMilestones, visibleWbsTasks, directMilestones, ungroupedTasks]);
+  }, [phases, validMilestones, visibleWbsTasks, directMilestones, ungroupedTasks, hideEmptyMilestones]);
 
   const effectiveDates = useCallback(
     (task: TaskRecord): { startIso: string; dueIso: string; hasDates: boolean; isTrial: boolean } => {
@@ -325,10 +353,11 @@ export function SharedWbsGanttSheet({
     [dragFlight, trialEdit, today]
   );
 
-  // Axis days
+  // Axis days with adaptive stride for panoramic multi-month views
   const axisDays = useMemo(() => {
-    const pxPerDay = axisWidth / windowDays;
-    const stride = pxPerDay >= 20 ? 1 : pxPerDay >= 12 ? 2 : 3;
+    const pxPerDay = axisWidth / Math.max(1, windowDays);
+    const stride =
+      pxPerDay >= 22 ? 1 : pxPerDay >= 12 ? 2 : pxPerDay >= 7 ? 5 : pxPerDay >= 4 ? 7 : 14;
     const arr: Array<{
       offset: number;
       iso: string;
@@ -350,16 +379,17 @@ export function SharedWbsGanttSheet({
       const isMonthFirst = dayNum === 1;
       const isDeadline = Boolean(projectDeadline && iso === projectDeadline);
       const visible =
-        offset === 0 ||
-        isMonthFirst ||
-        isDeadline ||
-        offset % stride === 0;
+        stride >= 5
+          ? isMonthFirst || i % stride === 0 || isDeadline
+          : offset === 0 || isMonthFirst || isDeadline || i % stride === 0;
       const topLabel =
-        offset === 0
+        offset === 0 && pxPerDay >= 10
           ? '今'
-          : isMonthFirst && pxPerDay >= 18
+          : isMonthFirst
             ? `${monthNum}月`
-            : WEEKDAY_ZH[wd];
+            : stride >= 5
+              ? `${monthNum}月`
+              : WEEKDAY_ZH[wd];
       arr.push({
         offset,
         iso,
@@ -604,11 +634,6 @@ export function SharedWbsGanttSheet({
       {/* Shared Utility Toolbar */}
       <div className="swg-toolbar">
         <div className="swg-toolbar-l">
-          <span className="swg-ratio-badge">
-            {ganttOpen
-              ? `清單 ${Math.round(split * 100)}% ／ 甘特圖 ${Math.round((1 - split) * 100)}%`
-              : '僅顯示任務清單（可右側拉出甘特圖）'}
-          </span>
           <button
             type="button"
             className="swg-btn-ghost"
@@ -616,6 +641,9 @@ export function SharedWbsGanttSheet({
           >
             {allPhasesCollapsed ? '全部展開階段' : '全部收合階段'}
           </button>
+          <span className="swg-toolbar-tip">
+            {ganttOpen ? '拖曳中線可調寬度，點日期用單一日曆拉起訖區間' : '僅顯示任務清單'}
+          </span>
         </div>
 
         <div className="swg-toolbar-r">
@@ -626,6 +654,7 @@ export function SharedWbsGanttSheet({
                 className="swg-nav-btn"
                 aria-label="時間軸往左一週"
                 onClick={() => {
+                  if (zoomMode === 'fit') setZoomMode(30);
                   setManualRange(true);
                   setOriginOffset((o) => o - 7);
                 }}
@@ -640,6 +669,7 @@ export function SharedWbsGanttSheet({
                 className="swg-nav-btn"
                 aria-label="時間軸往右一週"
                 onClick={() => {
+                  if (zoomMode === 'fit') setZoomMode(30);
                   setManualRange(true);
                   setOriginOffset((o) => o + 7);
                 }}
@@ -650,21 +680,32 @@ export function SharedWbsGanttSheet({
                 type="button"
                 className="swg-btn-ghost"
                 onClick={() => {
-                  setManualRange(false);
-                  setOriginOffset(-2);
+                  setManualRange(true);
+                  if (zoomMode === 'fit') setZoomMode(30);
+                  setOriginOffset(-4);
                 }}
               >
-                今天
+                看今天
               </button>
               <select
-                aria-label="甘特圖天數範圍"
+                aria-label="甘特圖檢視範圍"
                 className="swg-zoom-sel"
-                value={windowDays}
-                onChange={(e) => setWindowDays(Number(e.target.value))}
+                value={String(zoomMode)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === 'fit') {
+                    setZoomMode('fit');
+                    setManualRange(false);
+                  } else {
+                    setZoomMode(Number(val) as 14 | 30 | 60);
+                    setManualRange(false);
+                  }
+                }}
               >
-                <option value={14}>14 天</option>
-                <option value={21}>21 天</option>
-                <option value={30}>30 天</option>
+                <option value="fit">全景（全部）</option>
+                <option value="14">14 天</option>
+                <option value="30">30 天</option>
+                <option value="60">60 天</option>
               </select>
             </div>
           )}
@@ -770,16 +811,9 @@ export function SharedWbsGanttSheet({
         <div className="swg-row swg-head">
           <div className="swg-left">
             <div className={`swg-fields fields-${mode}`}>
-              <span>工作項目（階段 › 里程碑 › 任務）</span>
+              <span>工作項目</span>
               <span>負責人</span>
-              {mode === 'assign' ? (
-                <>
-                  <span>開始日</span>
-                  <span>完成日</span>
-                </>
-              ) : (
-                <span>截止日</span>
-              )}
+              <span>{mode === 'assign' ? '日期區間' : '時程 / 截止'}</span>
             </div>
           </div>
 
@@ -914,25 +948,25 @@ export function SharedWbsGanttSheet({
                             <div className="swg-row swg-ms-row">
                               <div className="swg-left">
                                 <div className="swg-ms-inner">
-                                  <span className="swg-ms-dia" aria-hidden="true">◆</span>
+                                  <span className="swg-ms-dot" aria-hidden="true" />
                                   <span className="swg-ms-name">
                                     {milestone.name}
                                   </span>
                                   <div className="swg-ms-date-box">
-                                    <span className="swg-tiny-lbl">目標</span>
                                     {canEditSchedule && onPatchMilestoneDate ? (
-                                      <input
-                                        type="date"
-                                        className="swg-date-inp sm"
-                                        aria-label={`${milestone.name} 目標日期`}
-                                        value={milestone.date}
-                                        onChange={(e) =>
-                                          onPatchMilestoneDate(milestone.id, e.target.value)
+                                      <DateRangeCalendarPopover
+                                        mode="single"
+                                        startDate={milestone.date || null}
+                                        dueDate={milestone.date || null}
+                                        label={`${milestone.name} 目標日期`}
+                                        triggerClassName="swg-ms-date-btn"
+                                        onChangeRange={(_, nextDate) =>
+                                          onPatchMilestoneDate(milestone.id, nextDate || '')
                                         }
                                       />
                                     ) : (
                                       <span className="swg-date-txt">
-                                        {milestone.date ? formatMD(milestone.date) : '待定'}
+                                        目標 {milestone.date ? formatMD(milestone.date) : '待定'}
                                       </span>
                                     )}
                                   </div>
@@ -1119,12 +1153,12 @@ export function SharedWbsGanttSheet({
                                           <div className="swg-title-main">
                                             <button
                                               type="button"
-                                              className={`swg-task-title-btn${
-                                                isDone ? ' done' : ''
-                                              }`}
+                                              className="swg-title-btn"
                                               onClick={() => onInspectTask?.(task, '')}
                                             >
-                                              {task.title}
+                                              <span className={`swg-task-title${isDone ? ' done' : ''}`}>
+                                                {task.title}
+                                              </span>
                                             </button>
                                             <div className="swg-task-badges">
                                               {isLateVsMs && (
@@ -1205,70 +1239,61 @@ export function SharedWbsGanttSheet({
                                           )}
                                         </div>
 
-                                        {/* Column 3 & 4: Dates */}
-                                        {mode === 'assign' ? (
-                                          <>
-                                            <input
-                                              type="date"
-                                              className={`swg-date-inp${isInverse ? ' err' : ''}`}
-                                              aria-label={`${task.title} 開始日`}
+                                        {/* Column 3: Unified Single-Calendar Date Range */}
+                                        <div className="swg-due-col">
+                                          {canEditSchedule && (onPatchTaskDates || onPatchTaskField) ? (
+                                            <DateRangeCalendarPopover
+                                              mode="range"
+                                              startDate={task.start_date}
+                                              dueDate={isTrial ? dueIso : task.due_date}
                                               disabled={!canEditSchedule}
-                                              value={task.start_date ?? ''}
-                                              onChange={(e) =>
-                                                onPatchTaskField?.(
-                                                  task,
-                                                  'start_date',
-                                                  e.target.value
-                                                )
-                                              }
+                                              isError={isLateVsMs || isOverDeadline || isInverse}
+                                              isTrial={isTrial}
+                                              milestoneDate={milestone?.date || null}
+                                              label={`設定「${task.title}」起訖區間`}
+                                              testId={`swg-date-range-${task.id}`}
+                                              onChangeRange={(nextStart, nextDue) => {
+                                                if (onPatchTaskDates) {
+                                                  void onPatchTaskDates(task, nextStart, nextDue);
+                                                } else if (onPatchTaskField) {
+                                                  if ((nextStart || '') !== (task.start_date || '')) {
+                                                    void onPatchTaskField(task, 'start_date', nextStart || '');
+                                                  }
+                                                  if ((nextDue || '') !== (task.due_date || '')) {
+                                                    void onPatchTaskField(task, 'due_date', nextDue || '');
+                                                  }
+                                                }
+                                              }}
                                             />
-                                            <input
-                                              type="date"
-                                              className={`swg-date-inp${
-                                                isLateVsMs || isOverDeadline || isInverse
-                                                  ? ' err'
-                                                  : ''
+                                          ) : onInspectTask ? (
+                                            <button
+                                              type="button"
+                                              className={`swg-date-trigger${
+                                                isLateVsMs || isOverDeadline ? ' err' : ''
                                               }${isTrial ? ' proposed' : ''}`}
-                                              aria-label={`${task.title} 完成日`}
-                                              disabled={!canEditSchedule}
-                                              value={
-                                                isTrial
-                                                  ? dueIso
-                                                  : task.due_date ?? ''
-                                              }
-                                              onChange={(e) =>
-                                                onPatchTaskField?.(
-                                                  task,
-                                                  'due_date',
-                                                  e.target.value
-                                                )
-                                              }
-                                            />
-                                          </>
-                                        ) : (
-                                          <div className="swg-due-col">
-                                            {onInspectTask ? (
-                                              <button
-                                                type="button"
-                                                className={`swg-date-trigger${
-                                                  isLateVsMs || isOverDeadline ? ' err' : ''
-                                                }${isTrial ? ' proposed' : ''}`}
-                                                aria-label={`調整 ${task.title} 排程`}
-                                                onClick={() => onInspectTask(task, 'dates')}
-                                              >
-                                                {hasDates ? formatMD(dueIso) : '未排'}
-                                              </button>
-                                            ) : (
-                                              <span
-                                                className={`swg-date-txt${
-                                                  isLateVsMs || isOverDeadline ? ' err' : ''
-                                                }`}
-                                              >
-                                                {hasDates ? formatMD(dueIso) : '未排'}
-                                              </span>
-                                            )}
-                                          </div>
-                                        )}
+                                              aria-label={`調整 ${task.title} 排程`}
+                                              onClick={() => onInspectTask(task, 'dates')}
+                                            >
+                                              {hasDates
+                                                ? startIso !== dueIso
+                                                  ? `${formatMD(startIso)}–${formatMD(dueIso)}`
+                                                  : formatMD(dueIso)
+                                                : '未排'}
+                                            </button>
+                                          ) : (
+                                            <span
+                                              className={`swg-date-txt${
+                                                isLateVsMs || isOverDeadline ? ' err' : ''
+                                              }`}
+                                            >
+                                              {hasDates
+                                                ? startIso !== dueIso
+                                                  ? `${formatMD(startIso)}–${formatMD(dueIso)}`
+                                                  : formatMD(dueIso)
+                                                : '未排'}
+                                            </span>
+                                          )}
+                                        </div>
                                       </div>
 
                                       {/* Optional inline predecessor picker inside assign mode */}
@@ -1460,7 +1485,10 @@ export function SharedWbsGanttSheet({
                                         ) : (
                                           <button
                                             type="button"
-                                            className="swg-offscreen-jump"
+                                            className={`swg-offscreen-jump ${
+                                              dueOff < originOffset ? 'left' : 'right'
+                                            }`}
+                                            title={`此任務落在目前時間範圍外（${formatMD(startIso)}–${formatMD(dueIso)}），點此跳轉`}
                                             onClick={() => {
                                               setManualRange(true);
                                               setOriginOffset(
@@ -1468,7 +1496,9 @@ export function SharedWbsGanttSheet({
                                               );
                                             }}
                                           >
-                                            移至 {formatMD(dueIso)} →
+                                            {dueOff < originOffset
+                                              ? `‹ ${formatMD(dueIso)}`
+                                              : `${formatMD(dueIso)} ›`}
                                           </button>
                                         )}
                                       </div>
